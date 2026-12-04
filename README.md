@@ -1,0 +1,156 @@
+# Codeforces Browser Extension ↔ Python Bridge
+
+A Chromium Manifest V3 browser extension (`extension/`) paired with a Python bridge application (`python_app/`).  
+Your Python app instructs the extension to execute HTTP requests against `codeforces.com` endpoints with any HTTP method, optional payload (`data`), headers, and automatic Codeforces CSRF token injection—using your browser's live Codeforces session and cookies.
+
+## Project Structure
+
+```text
+cf-to-pc2/
+├── extension/              # Load this folder as an unpacked Chrome/Edge extension
+│   ├── manifest.json
+│   ├── background.js       # WebSocket client, keepalive, tab/background dispatcher
+│   ├── content.js          # Same-origin Codeforces fetch + DOM CSRF/handle reader
+│   ├── request_utils.js    # Shared URL validation, payload encoding, fetch wrapper
+│   ├── popup.html / .css / .js
+│   └── icons/
+├── python_app/             # Python desktop GUI, WebSocket/HTTP bridge, parser & dumper
+│   ├── gui.py              # Modern dark desktop GUI (detect & dump contests/gyms)
+│   ├── cf_parser.py        # Codeforces contest/gym/problem HTML + sample parser
+│   ├── dumper.py           # Async contest/gym detector & dumper
+│   ├── server.py           # CodeforcesBridgeServer (async WebSocket + HTTP API)
+│   ├── client.py           # CodeforcesBridgeClient (sync HTTP client)
+│   ├── models.py           # ExtensionRequest / ExtensionResponse / exceptions
+│   └── main.py             # Entrypoint (`gui` default, `serve`, `--interactive`, `send`)
+├── config.json             # Local config (API key, model, bridge host/port)
+├── config.example.json     # Safe config template
+├── prompts/                # AI prompt templates (Antigravity SDK)
+│   ├── detect_problem_type.md
+│   └── README.md
+├── examples/
+│   ├── example_requests.py
+│   └── detect_problem_type_ai.py
+├── tests/
+│   ├── test_server.py
+│   └── test_extension_utils.js
+└── requirements.txt
+```
+
+## Setup
+
+### 1. Install Python dependencies
+
+```powershell
+pip install -r requirements.txt
+```
+
+### 2. Start the Python app (Modern GUI or Headless Server)
+
+Launch the **desktop GUI app** (automatically starts the extension WebSocket bridge at `ws://127.0.0.1:8765/ws`):
+
+```powershell
+python -m python_app
+# or directly:
+python python_app/main.py
+```
+
+Or run headless server mode / interactive terminal mode:
+
+```powershell
+python -m python_app serve
+python -m python_app -i
+```
+
+In the GUI you can:
+1. Enter a Contest ID (`1950`), Gym ID (`104857`), or any full URL (`/contest/...`, `/gym/...`, `/group/.../contest/...`), or click **Active CF Tab**.
+2. Click **Detect Problems** to list every problem with its live status and step flow path on the main screen.
+3. Click any problem row to open its **Problem Details** window (**Statement**, **Samples**, **Steps & Status**, and **Files & Info** tabs).
+4. Click **Dump** to process selected problems strictly one by one in order (`Fetch Statement → Save Files → Save Samples → Download Images`, extensible via `PipelineStep`) into `<output_dir>/<contest_or_gym_id>/<index>/`.
+
+### 3. Load the Chrome / Edge extension
+
+1. Open `chrome://extensions` (or `edge://extensions`).
+2. Enable **Developer mode**.
+3. Click **Load unpacked** and select the `extension` folder inside this workspace.
+4. Click the extension icon to verify the badge shows **Connected** (green `ON`).
+5. Open a tab on `https://codeforces.com` (and log in if your endpoints require authentication).
+
+> **How execution works:** If an open `codeforces.com` tab matches the request origin, the extension runs `fetch()` inside that tab's content script (true same-origin with cookies and `X-Csrf-Token` access). Otherwise it falls back to the extension service worker with `credentials: "include"`.
+
+## Usage from Python
+
+### Option A: Synchronous client (while `python -m python_app` is running)
+
+```python
+from python_app import CodeforcesBridgeClient
+
+cf = CodeforcesBridgeClient("http://127.0.0.1:8765")
+
+# GET request with query parameters
+res = cf.request("/api/user.info", method="GET", data={"handles": "tourist"})
+print(res.status, res.json)
+
+# POST form request with automatic Codeforces CSRF token injection
+res = cf.request(
+    endpoint="/data/customtest",
+    method="POST",
+    data={"action": "check", "sourceCode": "int main(){}", "programTypeId": "54"},
+    data_type="form",       # "auto" (defaults to form), "form", "json", "multipart", "text"
+    include_csrf=True,
+)
+print(res.status, res.body)
+```
+
+### Option B: Async in-process server
+
+```python
+import asyncio
+from python_app import CodeforcesBridgeServer
+
+async def main():
+    async with CodeforcesBridgeServer("127.0.0.1", 8765) as bridge:
+        await bridge.wait_for_extension()
+        res = await bridge.request("/api/contest.list", method="GET", data={"gym": "false"})
+        print(res.status, len(res.json["result"]))
+
+asyncio.run(main())
+```
+
+### Option C: CLI `send` command or HTTP `POST /request`
+
+```powershell
+python -m python_app send -m GET -e "/api/user.info?handles=tourist"
+```
+
+Or HTTP JSON request to `http://127.0.0.1:8765/request`:
+
+```json
+{
+  "endpoint": "/data/customtest",
+  "method": "POST",
+  "data": { "action": "check" },
+  "data_type": "form",
+  "include_csrf": true
+}
+```
+
+## Request Options
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `endpoint` | *(required)* | Relative path (`/api/user.info`) or `https://*.codeforces.com/...` URL |
+| `method` | `"GET"` | HTTP method (`GET`, `POST`, `PUT`, `DELETE`, `PATCH`, etc.) |
+| `data` | `null` | Dict or string; on `GET`/`HEAD` dicts become query params; on `POST`+ dicts are encoded per `data_type` |
+| `params` | `null` | Optional dict always appended to URL query string |
+| `headers` | `{}` | Optional request headers |
+| `data_type` | `"auto"` | `"auto"` (defaults to form-urlencoded), `"form"`, `"json"`, `"multipart"`, `"text"` |
+| `include_csrf` | `false` | Reads `csrf_token` from Codeforces and injects into `data` and `X-Csrf-Token` header |
+| `response_type` | `"auto"` | `"auto"`, `"text"`, or `"base64"` |
+| `timeout_ms` | `30000` | Request timeout in milliseconds |
+
+## Running Tests
+
+```powershell
+pytest -v
+node --test tests/test_extension_utils.js
+```

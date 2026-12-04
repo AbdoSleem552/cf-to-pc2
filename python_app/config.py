@@ -1,0 +1,98 @@
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CONFIG_PATH = REPO_ROOT / "config.json"
+
+_PLACEHOLDER_KEYS = {"", "YOUR_API_KEY", "YOUR_GEMINI_API_KEY", "PASTE_API_KEY_HERE"}
+
+
+@dataclass
+class AppConfig:
+    """Application settings loaded from config.json."""
+
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-4-hydrogen"
+    ai_max_api_retries: int = 20
+    ai_busy_retry_attempts: int = 8
+    ai_busy_retry_initial_delay_s: float = 4.0
+    bridge_host: str = "127.0.0.1"
+    bridge_port: int = 8765
+    output_dir: str = "dumps"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def load_config(config_path: Path | None = None) -> AppConfig:
+    path = config_path or CONFIG_PATH
+    if not path.is_file():
+        return AppConfig()
+
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise TypeError(f"Expected JSON object in {path}")
+
+    return AppConfig(
+        gemini_api_key=str(raw.get("gemini_api_key") or "").strip(),
+        gemini_model=str(raw.get("gemini_model") or "gemini-4-hydrogen").strip(),
+        ai_max_api_retries=max(0, int(raw.get("ai_max_api_retries", 20))),
+        ai_busy_retry_attempts=max(1, int(raw.get("ai_busy_retry_attempts", 8))),
+        ai_busy_retry_initial_delay_s=max(
+            0.5, float(raw.get("ai_busy_retry_initial_delay_s", 4.0))
+        ),
+        bridge_host=str(raw.get("bridge_host") or "127.0.0.1").strip(),
+        bridge_port=int(raw.get("bridge_port") or 8765),
+        output_dir=str(raw.get("output_dir") or "dumps").strip(),
+    )
+
+
+def save_config(cfg: AppConfig, config_path: Path | None = None) -> Path:
+    path = config_path or CONFIG_PATH
+    path.write_text(
+        json.dumps(cfg.to_dict(), indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def resolve_gemini_api_key(
+    explicit_key: str | None = None,
+    config_path: Path | None = None,
+) -> str:
+    """Resolve Gemini API key from explicit arg -> config.json -> GEMINI_API_KEY."""
+    if explicit_key and explicit_key.strip():
+        return explicit_key.strip()
+
+    cfg = load_config(config_path)
+    if cfg.gemini_api_key and cfg.gemini_api_key not in _PLACEHOLDER_KEYS:
+        return cfg.gemini_api_key
+
+    env_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if env_key and env_key not in _PLACEHOLDER_KEYS:
+        return env_key
+
+    target = config_path or CONFIG_PATH
+    raise RuntimeError(
+        f'Gemini API key is not configured. Put your key in "gemini_api_key" inside {target} '
+        "or set $env:GEMINI_API_KEY."
+    )
+
+
+def resolve_gemini_model(
+    explicit_model: str | None = None,
+    config_path: Path | None = None,
+) -> str:
+    if explicit_model and explicit_model.strip():
+        return explicit_model.strip()
+
+    env_model = os.environ.get("GEMINI_MODEL", "").strip()
+    if env_model:
+        return env_model
+
+    return load_config(config_path).gemini_model or "gemini-4-hydrogen"

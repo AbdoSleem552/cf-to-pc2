@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Codeforces Python Bridge</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="container">
+      <header class="header">
+        <div class="brand">
+          <div class="logo-bars" aria-hidden="true">
+            <span class="bar yellow"></span>
+            <span class="bar blue"></span>
+            <span class="bar red"></span>
+          </div>
+          <div>
+            <h1>CF Python Bridge</h1>
+            <p class="subtitle">Codeforces &harr; Python App</p>
+          </div>
+        </div>
+        <span id="statusBadge" class="badge badge-disconnected">Disconnected</span>
+      </header>
+
+      <section class="card">
+        <div class="field">
+          <label for="wsUrlInput">Python WebSocket URL</label>
+          <input
+            id="wsUrlInput"
+            type="text"
+            placeholder="ws://127.0.0.1:8765/ws"
+            spellcheck="false"
+          />
+        </div>
+
+        <label class="checkbox-row">
+          <input id="autoConnectInput" type="checkbox" checked />
+          <span>Auto-connect &amp; keep alive</span>
+        </label>
+
+        <div class="button-row">
+          <button id="saveBtn" class="btn btn-primary">Save &amp; Connect</button>
+          <button id="disconnectBtn" class="btn btn-secondary">Disconnect</button>
+        </div>
+
+        <div id="metaRow" class="meta-row">
+          <span id="cfTabsText">CF tabs: 0</span>
+          <span id="errorText" class="error-text"></span>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-header">
+          <h2>Recent Requests</h2>
+          <div class="header-actions">
+            <button id="testBtn" class="btn-link" title="Test GET /api/user.info">Test CF</button>
+            <button id="clearLogsBtn" class="btn-link">Clear</button>
+          </div>
+        </div>
+        <div id="logsContainer" class="logs-list">
+          <div class="empty-state">No requests yet. Waiting for Python app...</div>
+        </div>
+      </section>
+    </div>
+    <script src="popup.js"></script>
+  </body>
+</html>
