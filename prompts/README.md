@@ -5,6 +5,7 @@ This folder stores reusable instruction prompts loaded by the Antigravity Python
 ## Available Prompts
 
 - [detect_problem_type.md](detect_problem_type.md) — Classifies a dumped Codeforces problem (`interactive`, `custom_checker`, `float_tolerance`, `standard`, etc.), checks multi-test format, I/O mode, and outputs structured JSON (`problem_type.json`).
+- [generate_tests_standard.md](generate_tests_standard.md) — Analyzes failure corner cases for a **standard** problem, generates a Python `generator.py` script covering small/edge/adversarial/large stress tests, and runs it to populate `inputs/*.in`.
 
 ## Usage
 

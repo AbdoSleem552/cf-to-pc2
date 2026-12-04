@@ -215,7 +215,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run prompts/detect_problem_type.md on a dumped problem folder using Antigravity SDK",
     )
     ai_p.add_argument("problem_dir", help="Path to dumped problem folder (e.g. dumps/106733/A)")
-    ai_p.add_argument("--model", default=None, help="Model override (default: GEMINI_MODEL or gemini-4-hydrogen)")
+    ai_p.add_argument("--model", default=None, help="Model override (default: config.json / GEMINI_MODEL)")
+
+    gen_p = sub.add_parser(
+        "generate-tests",
+        help="Run prompts/generate_tests_standard.md to create generator.py and inputs/*.in",
+    )
+    gen_p.add_argument("problem_dir", help="Path to dumped problem folder (e.g. dumps/106733/A)")
+    gen_p.add_argument("--model", default=None, help="Model override (default: config.json / GEMINI_MODEL)")
 
     return parser
 
@@ -250,6 +257,25 @@ def main(argv: list[str] | None = None) -> int:
                 detect_problem_type_with_ai(Path(args.problem_dir), model=args.model)
             )
             print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+    if args.command == "generate-tests":
+        from python_app.ai_agent import generate_standard_tests_with_ai
+        from python_app.dumper import SkipStep
+
+        try:
+            result = asyncio.run(
+                generate_standard_tests_with_ai(
+                    Path(args.problem_dir), model=args.model
+                )
+            )
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
+        except SkipStep as exc:
+            print(f"Skipped: {exc}")
             return 0
         except (OSError, RuntimeError, ValueError, TypeError) as exc:
             print(f"Error: {exc}", file=sys.stderr)

@@ -1,9 +1,11 @@
 from .ai_agent import (
     detect_problem_type_with_ai,
+    generate_standard_tests_with_ai,
     is_transient_busy_error,
     list_prompts,
     load_prompt,
     make_detect_type_pipeline_step,
+    make_generate_tests_pipeline_step,
     run_prompt_with_agent,
 )
 from .cf_parser import (
@@ -31,6 +33,9 @@ from .dumper import (
     ProblemFlowState,
     SkipStep,
     StepRecord,
+    clear_contest_step_cache,
+    load_problem_step_cache,
+    save_problem_step_cache,
 )
 from .models import (
     BridgeError,
@@ -64,14 +69,19 @@ __all__ = [
     "SampleTest",
     "SkipStep",
     "StepRecord",
+    "clear_contest_step_cache",
     "detect_problem_type_with_ai",
+    "generate_standard_tests_with_ai",
     "is_transient_busy_error",
     "list_prompts",
     "load_config",
+    "load_problem_step_cache",
     "load_prompt",
     "make_detect_type_pipeline_step",
+    "make_generate_tests_pipeline_step",
     "resolve_gemini_api_key",
     "resolve_gemini_model",
     "run_prompt_with_agent",
     "save_config",
+    "save_problem_step_cache",
 ]

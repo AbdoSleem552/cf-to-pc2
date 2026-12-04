@@ -15,7 +15,12 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, Literal
 
-from .ai_agent import detect_problem_type_with_ai, make_detect_type_pipeline_step
+from .ai_agent import (
+    detect_problem_type_with_ai,
+    generate_standard_tests_with_ai,
+    make_detect_type_pipeline_step,
+    make_generate_tests_pipeline_step,
+)
 from .cf_parser import DetectedContest, DetectedProblem
 from .config import REPO_ROOT, load_config
 from .dumper import (
@@ -23,7 +28,10 @@ from .dumper import (
     DumpOptions,
     PipelineStep,
     ProblemFlowState,
+    SkipStep,
     StepRecord,
+    clear_contest_step_cache,
+    save_problem_step_cache,
 )
 from .models import BridgeError, ExtensionNotConnectedError
 from .server import CodeforcesBridgeServer
@@ -229,11 +237,13 @@ class ProblemDetailWindow:
         flow: ProblemFlowState,
         on_close: Callable[[str], None],
         on_run_ai_detect: Callable[[str], None] | None = None,
+        on_run_ai_generate: Callable[[str], None] | None = None,
     ) -> None:
         self.problem = problem
         self.flow = flow
         self._on_close_cb = on_close
         self._on_run_ai_detect = on_run_ai_detect
+        self._on_run_ai_generate = on_run_ai_generate
         self._last_chat_sig: tuple[int, int] = (-1, -1)
         self._last_stmt_content: str | None = None
         self._last_samples_content: str | None = None
@@ -304,7 +314,18 @@ class ProblemDetailWindow:
                 hover_bg=PALETTE["accent_hover"],
                 padx=10,
                 pady=4,
-            ).pack(side="left", padx=(0, 8))
+            ).pack(side="left", padx=(0, 6))
+
+        if self._on_run_ai_generate is not None:
+            _make_button(
+                right,
+                "Generate Tests (AI)",
+                self._trigger_ai_generate,
+                bg=PALETTE["success"],
+                hover_bg=PALETTE["success_hover"],
+                padx=10,
+                pady=4,
+            ).pack(side="left", padx=(0, 6))
 
         _make_button(
             right,
@@ -423,6 +444,11 @@ class ProblemDetailWindow:
         if self._on_run_ai_detect is not None:
             self.show_live_chat_tab()
             self._on_run_ai_detect(self.problem.index)
+
+    def _trigger_ai_generate(self) -> None:
+        if self._on_run_ai_generate is not None:
+            self.show_live_chat_tab()
+            self._on_run_ai_generate(self.problem.index)
 
     def show_live_chat_tab(self) -> None:
         self.notebook.select(self.chat_tab)
@@ -610,6 +636,7 @@ class CodeforcesDumperApp:
 
         self.dump_options = DumpOptions()
         self.enable_ai_detect_type = False
+        self.enable_ai_generate_tests = False
         self._setup_styles()
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -1082,19 +1109,29 @@ class CodeforcesDumperApp:
         self.runtime.submit(coro, self.root, _ok, _err)
 
     def _extra_steps(self) -> list[PipelineStep]:
+        steps: list[PipelineStep] = []
         if self.enable_ai_detect_type:
-            return [make_detect_type_pipeline_step()]
-        return []
+            steps.append(make_detect_type_pipeline_step())
+        if self.enable_ai_generate_tests:
+            steps.append(make_generate_tests_pipeline_step())
+        return steps
+
+    def _rebuild_flows(self) -> None:
+        if not self.current_contest:
+            return
+        self.problem_flows = self.runtime.dumper.build_initial_flows(
+            self.current_contest,
+            self._current_output_dir(),
+            selected_indices=self.selected_indices,
+            extra_steps=self._extra_steps(),
+            options=self.dump_options,
+            use_cache=self.dump_options.use_cache,
+        )
 
     def _apply_detected_contest(self, contest: DetectedContest) -> None:
         self.current_contest = contest
         self.selected_indices = {p.index for p in contest.problems}
-        self.problem_flows = self.runtime.dumper.build_initial_flows(
-            contest,
-            self._current_output_dir(),
-            selected_indices=self.selected_indices,
-            extra_steps=self._extra_steps(),
-        )
+        self._rebuild_flows()
 
         badge_color = (
             PALETTE["warn"]
@@ -1192,12 +1229,7 @@ class CodeforcesDumperApp:
         else:
             self.selected_indices.add(index)
 
-        self.problem_flows = self.runtime.dumper.build_initial_flows(
-            self.current_contest,
-            self._current_output_dir(),
-            selected_indices=self.selected_indices,
-            extra_steps=self._extra_steps(),
-        )
+        self._rebuild_flows()
         self._refresh_problem_tree()
 
     def _open_problem_detail(self, index: str) -> None:
@@ -1225,26 +1257,79 @@ class CodeforcesDumperApp:
             flow,
             _on_detail_close,
             on_run_ai_detect=self._run_ai_detect_for_problem,
+            on_run_ai_generate=self._run_ai_generate_for_problem,
         )
 
     def _run_ai_detect_for_problem(self, index: str) -> None:
+        def _coro(
+            prob_dir: Path, on_chat: Callable[[str, str, bool], None]
+        ) -> Coroutine[Any, Any, dict[str, Any]]:
+            return detect_problem_type_with_ai(prob_dir, on_chat_event=on_chat)
+
+        def _finish(result: dict[str, Any], flow: ProblemFlowState) -> str:
+            if "problem_type.json" not in flow.saved_files:
+                flow.saved_files.append("problem_type.json")
+            ptype = str(result.get("problem_type") or "unknown")
+            interactive = bool(result.get("is_interactive"))
+            return f"{ptype}{' [INTERACTIVE]' if interactive else ''}"
+
+        self._run_single_ai_step(
+            index=index,
+            step_key="detect_type",
+            step_label="Detect Type (AI)",
+            coro_factory=_coro,
+            finish_handler=_finish,
+        )
+
+    def _run_ai_generate_for_problem(self, index: str) -> None:
+        def _coro(
+            prob_dir: Path, on_chat: Callable[[str, str, bool], None]
+        ) -> Coroutine[Any, Any, dict[str, Any]]:
+            return generate_standard_tests_with_ai(prob_dir, on_chat_event=on_chat)
+
+        def _finish(result: dict[str, Any], flow: ProblemFlowState) -> str:
+            if "generator.py" not in flow.saved_files:
+                flow.saved_files.append("generator.py")
+            for fname in result.get("files") or []:
+                rel = f"inputs/{fname}"
+                if rel not in flow.saved_files:
+                    flow.saved_files.append(rel)
+            return f"Generated {result.get('count', 0)} test(s) in inputs/"
+
+        self._run_single_ai_step(
+            index=index,
+            step_key="generate_tests",
+            step_label="Generate Tests (AI)",
+            coro_factory=_coro,
+            finish_handler=_finish,
+        )
+
+    def _run_single_ai_step(
+        self,
+        *,
+        index: str,
+        step_key: str,
+        step_label: str,
+        coro_factory: Callable[
+            [Path, Callable[[str, str, bool], None]],
+            Coroutine[Any, Any, dict[str, Any]],
+        ],
+        finish_handler: Callable[[dict[str, Any], ProblemFlowState], str],
+    ) -> None:
         if self._busy or not self.current_contest:
             messagebox.showinfo(
                 "Busy",
-                "Wait for the current operation to finish before running AI detection.",
+                "Wait for the current operation to finish before running this AI step.",
             )
             return
-        prob = next(
-            (p for p in self.current_contest.problems if p.index == index), None
-        )
+        contest = self.current_contest
+        prob = next((p for p in contest.problems if p.index == index), None)
         flow = self.problem_flows.get(index)
         if prob is None or flow is None:
             return
 
         prob_dir = flow.output_dir or (
-            self.runtime.dumper.contest_output_dir(
-                self.current_contest, self._current_output_dir()
-            )
+            self.runtime.dumper.contest_output_dir(contest, self._current_output_dir())
             / index
         )
         prob_dir.mkdir(parents=True, exist_ok=True)
@@ -1264,22 +1349,20 @@ class CodeforcesDumperApp:
             if "statement.md" not in flow.saved_files:
                 flow.saved_files.append("statement.md")
 
-        step_rec = next(
-            (s for s in flow.steps if s.key == "detect_type"), None
-        )
+        step_rec = next((s for s in flow.steps if s.key == step_key), None)
         if step_rec is None:
-            step_rec = StepRecord(key="detect_type", label="Detect Type (AI)")
+            step_rec = StepRecord(key=step_key, label=step_label)
             flow.steps.append(step_rec)
 
         step_rec.status = "running"
-        step_rec.detail = "Running AI classification..."
+        step_rec.detail = f"Running {step_label}..."
         flow.overall_status = "running"
-        flow.current_step_label = "Detect Type (AI)"
+        flow.current_step_label = step_label
         flow.error = None
-        flow.append_chat("step", "Detect Type (AI)", "Started AI problem-type detection...")
+        flow.append_chat("step", step_label, f"Started {step_label}...")
         self._update_single_problem_row(index, flow.copy())
 
-        self._set_busy(True, f"[{index}] AI detecting problem type...")
+        self._set_busy(True, f"[{index}] {step_label}...")
         self.progress.configure(mode="indeterminate")
         self.progress.start(12)
 
@@ -1287,7 +1370,7 @@ class CodeforcesDumperApp:
 
         def _on_chat(role: str, text: str, append: bool) -> None:
             def _apply() -> None:
-                flow.append_chat(role, "Detect Type (AI)", text, append_to_last=append)
+                flow.append_chat(role, step_label, text, append_to_last=append)
                 now = time.monotonic()
                 if not append or (now - last_emit[0]) >= 0.06:
                     last_emit[0] = now
@@ -1296,45 +1379,50 @@ class CodeforcesDumperApp:
             self.root.after(0, _apply)
 
         t0 = time.perf_counter()
-        coro = detect_problem_type_with_ai(prob_dir, on_chat_event=_on_chat)
+        coro = coro_factory(prob_dir, _on_chat)
 
         def _ok(result: dict[str, Any]) -> None:
             self.progress.stop()
             self.progress.configure(mode="determinate", value=100)
             elapsed = int((time.perf_counter() - t0) * 1000)
-            ptype = str(result.get("problem_type") or "unknown")
-            interactive = bool(result.get("is_interactive"))
-            summary = f"{ptype}{' [INTERACTIVE]' if interactive else ''}"
+            summary = finish_handler(result, flow)
 
             step_rec.status = "done"
             step_rec.duration_ms = elapsed
             step_rec.detail = summary
             flow.overall_status = "done"
             flow.current_step_label = f"Completed ({summary})"
-            if "problem_type.json" not in flow.saved_files:
-                flow.saved_files.append("problem_type.json")
-            flow.append_chat(
-                "step",
-                "Detect Type (AI)",
-                f"Done ({elapsed} ms): saved problem_type.json -> {summary}",
-            )
+            flow.append_chat("step", step_label, f"Done ({elapsed} ms): {summary}")
+            save_problem_step_cache(contest.contest_id, prob_dir, flow)
             self._update_single_problem_row(index, flow.copy())
-            self._set_busy(False, f"[{index}] Type: {summary}")
+            self._set_busy(False, f"[{index}] {summary}")
 
         def _err(exc: Exception) -> None:
             self.progress.stop()
             self.progress.configure(mode="determinate", value=0)
             elapsed = int((time.perf_counter() - t0) * 1000)
+            if isinstance(exc, SkipStep):
+                step_rec.status = "skipped"
+                step_rec.duration_ms = elapsed
+                step_rec.detail = str(exc)
+                flow.overall_status = "done"
+                flow.current_step_label = f"Skipped {step_label}"
+                flow.append_chat("step", step_label, f"Skipped: {exc}")
+                save_problem_step_cache(contest.contest_id, prob_dir, flow)
+                self._update_single_problem_row(index, flow.copy())
+                self._set_busy(False, f"[{index}] Skipped {step_label}")
+                return
+
             step_rec.status = "failed"
             step_rec.duration_ms = elapsed
             step_rec.detail = str(exc)
             flow.overall_status = "failed"
             flow.error = str(exc)
-            flow.current_step_label = "Failed at Detect Type (AI)"
-            flow.append_chat("error", "Detect Type (AI)", f"Failed: {exc}")
+            flow.current_step_label = f"Failed at {step_label}"
+            flow.append_chat("error", step_label, f"Failed: {exc}")
             self._update_single_problem_row(index, flow.copy())
-            self._set_busy(False, f"[{index}] AI detection failed")
-            messagebox.showerror("AI Detection Error", str(exc))
+            self._set_busy(False, f"[{index}] {step_label} failed")
+            messagebox.showerror(f"{step_label} Error", str(exc))
 
         self.runtime.submit(coro, self.root, _ok, _err)
 
@@ -1365,24 +1453,14 @@ class CodeforcesDumperApp:
         if self._busy or not self.current_contest:
             return
         self.selected_indices = {p.index for p in self.current_contest.problems}
-        self.problem_flows = self.runtime.dumper.build_initial_flows(
-            self.current_contest,
-            self._current_output_dir(),
-            selected_indices=self.selected_indices,
-            extra_steps=self._extra_steps(),
-        )
+        self._rebuild_flows()
         self._refresh_problem_tree()
 
     def _select_none(self) -> None:
         if self._busy or not self.current_contest:
             return
         self.selected_indices.clear()
-        self.problem_flows = self.runtime.dumper.build_initial_flows(
-            self.current_contest,
-            self._current_output_dir(),
-            selected_indices=self.selected_indices,
-            extra_steps=self._extra_steps(),
-        )
+        self._rebuild_flows()
         self._refresh_problem_tree()
 
     def _browse_output(self) -> None:
@@ -1390,11 +1468,7 @@ class CodeforcesDumperApp:
         if chosen:
             self.output_var.set(chosen)
             if self.current_contest and not self._busy:
-                self.problem_flows = self.runtime.dumper.build_initial_flows(
-                    self.current_contest,
-                    self._current_output_dir(),
-                    selected_indices=self.selected_indices,
-                )
+                self._rebuild_flows()
                 self._refresh_problem_tree()
 
     def _open_output_folder(self) -> None:
@@ -1412,8 +1486,8 @@ class CodeforcesDumperApp:
     def _open_options_dialog(self) -> None:
         dlg = tk.Toplevel(self.root)
         _enable_windows_polish(dlg)
-        dlg.title("Dump Options")
-        dlg.geometry("390x265")
+        dlg.title("Dump & Pipeline Options")
+        dlg.geometry("430x335")
         dlg.resizable(False, False)
         dlg.configure(bg=PALETTE["card"])
         dlg.transient(self.root)
@@ -1428,7 +1502,9 @@ class CodeforcesDumperApp:
             ("Save sample tests (.in/.ans)", tk.BooleanVar(value=self.dump_options.save_samples)),
             ("Download attachments / PDFs", tk.BooleanVar(value=self.dump_options.download_attachments)),
             ("Download statement images", tk.BooleanVar(value=self.dump_options.download_images)),
-            ("Detect problem type via AI (prompts/detect_problem_type.md)", tk.BooleanVar(value=self.enable_ai_detect_type)),
+            ("Cache completed steps by contest/gym ID", tk.BooleanVar(value=self.dump_options.use_cache)),
+            ("Detect problem type via AI (detect_problem_type.md)", tk.BooleanVar(value=self.enable_ai_detect_type)),
+            ("Generate standard tests via AI (generate_tests_standard.md)", tk.BooleanVar(value=self.enable_ai_generate_tests)),
         ]
         for label, var in vars_map:
             tk.Checkbutton(
@@ -1446,6 +1522,23 @@ class CodeforcesDumperApp:
                 anchor="w",
             ).pack(fill="x", pady=3)
 
+        btn_row = tk.Frame(frame, bg=PALETTE["card"])
+        btn_row.pack(fill="x", pady=(12, 0))
+
+        def _clear_cache() -> None:
+            if not self.current_contest:
+                return
+            removed = clear_contest_step_cache(
+                self.current_contest.contest_id, self._current_output_dir()
+            )
+            self._rebuild_flows()
+            self._refresh_problem_tree()
+            messagebox.showinfo(
+                "Cache Cleared",
+                f"Cleared {removed} cached problem step file(s) for #{self.current_contest.contest_id}.",
+                parent=dlg,
+            )
+
         def _save() -> None:
             self.dump_options = DumpOptions(
                 save_html=vars_map[0][1].get(),
@@ -1453,25 +1546,23 @@ class CodeforcesDumperApp:
                 save_samples=vars_map[2][1].get(),
                 download_attachments=vars_map[3][1].get(),
                 download_images=vars_map[4][1].get(),
+                use_cache=vars_map[5][1].get(),
             )
-            self.enable_ai_detect_type = vars_map[5][1].get()
+            self.enable_ai_detect_type = vars_map[6][1].get()
+            self.enable_ai_generate_tests = vars_map[7][1].get()
             if self.current_contest and not self._busy:
-                self.problem_flows = self.runtime.dumper.build_initial_flows(
-                    self.current_contest,
-                    self._current_output_dir(),
-                    selected_indices=self.selected_indices,
-                    extra_steps=self._extra_steps(),
-                )
+                self._rebuild_flows()
                 self._refresh_problem_tree()
             dlg.destroy()
 
+        _make_button(btn_row, "Clear Gym Cache", _clear_cache).pack(side="left")
         _make_button(
-            frame,
+            btn_row,
             "Save",
             _save,
             bg=PALETTE["accent"],
             hover_bg=PALETTE["accent_hover"],
-        ).pack(anchor="e", pady=(10, 0))
+        ).pack(side="right")
 
     def _show_attachments_dialog(self) -> None:
         atts = self.current_contest.attachments if self.current_contest else []

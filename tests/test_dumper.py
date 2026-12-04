@@ -15,6 +15,7 @@ from python_app import (
     PipelineStep,
     ProblemContext,
     ProblemFlowState,
+    clear_contest_step_cache,
 )
 from python_app.cf_parser import (
     parse_contest_input,
@@ -277,6 +278,30 @@ async def test_contest_dumper_detects_and_dumps_to_disk(tmp_path: Path) -> None:
             # Problem A completed all its steps (including custom hook) before Problem B started.
             assert execution_trace == ["start:A", "custom:A", "start:B", "custom:B"]
             assert any(idx == "A" and status.startswith("done:") for idx, status in updates)
+            assert (prob_a_dir / "step_cache.json").is_file()
+
+            # Second run with cache enabled skips custom_post_step on A & B.
+            execution_trace.clear()
+            await dumper.dump_contest(
+                contest,
+                tmp_path,
+                selected_indices={"A", "B"},
+                extra_steps=extra,
+                use_cache=True,
+            )
+            assert execution_trace == []
+
+            # Clearing cache causes steps to execute again.
+            removed = clear_contest_step_cache(1950, tmp_path)
+            assert removed == 2
+            await dumper.dump_contest(
+                contest,
+                tmp_path,
+                selected_indices={"A"},
+                extra_steps=extra,
+                use_cache=True,
+            )
+            assert execution_trace == ["custom:A"]
         finally:
             await ws.close()
             worker_task.cancel()

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 import re
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -345,3 +347,306 @@ def make_detect_type_pipeline_step(
         return f"{ptype}{interactive_tag}"
 
     return PipelineStep("detect_type", "Detect Type (AI)", _step_detect_type)
+
+
+STANDARD_COMPATIBLE_TYPES = {"standard", "custom_checker", "float_tolerance"}
+
+
+def extract_python_code(raw_text: str) -> str:
+    """Extract and syntax-check Python generator code from model output."""
+    candidates: list[str] = []
+
+    # 1. Prefer line-anchored fenced blocks (including unclosed trailing fence at EOF).
+    lines = raw_text.splitlines()
+    in_fence = False
+    current_lines: list[str] = []
+    for line in lines:
+        stripped_line = line.strip()
+        if not in_fence:
+            if re.match(r"^```(?:python|py)?\s*$", stripped_line, re.IGNORECASE):
+                in_fence = True
+                current_lines = []
+        else:
+            if re.match(r"^```\s*$", stripped_line):
+                candidates.append("\n".join(current_lines).strip())
+                in_fence = False
+                current_lines = []
+            else:
+                current_lines.append(line)
+    if in_fence and current_lines:
+        candidates.append("\n".join(current_lines).strip())
+
+    # 2. Fallback inline/fenced regex if opening fence had extra trailing text.
+    if not candidates:
+        regex_blocks = re.findall(
+            r"```(?:python|py)?[^\n]*\r?\n(.*?)(?:\r?\n```|$)",
+            raw_text,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+        candidates.extend(b.strip() for b in regex_blocks if b.strip())
+
+    valid_blocks: list[str] = []
+    first_syntax_err: SyntaxError | None = None
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            ast.parse(candidate)
+            valid_blocks.append(candidate)
+        except SyntaxError as exc:
+            if first_syntax_err is None:
+                first_syntax_err = exc
+
+    if valid_blocks:
+        return max(valid_blocks, key=len) + "\n"
+
+    if first_syntax_err is not None:
+        raise ValueError(
+            f"Python code block does not contain valid Python: {first_syntax_err}"
+        ) from first_syntax_err
+
+    # 3. Last resort: check if raw_text itself (or from first import/def line) is Python.
+    stripped = raw_text.strip()
+    if stripped:
+        try:
+            ast.parse(stripped)
+            return stripped + "\n"
+        except SyntaxError:
+            pass
+
+        for i, line in enumerate(lines):
+            if re.match(r"^(?:import\s+\w+|from\s+\w+\s+import|def\s+\w+|#!/usr/bin/env\s+python)", line.strip()):
+                tail = "\n".join(lines[i:]).strip()
+                try:
+                    ast.parse(tail)
+                    return tail + "\n"
+                except SyntaxError as exc:
+                    raise ValueError(
+                        f"AI output did not contain valid Python code: {exc}"
+                    ) from exc
+
+    raise ValueError(
+        "AI output did not contain a ```python``` code block (prose only)."
+    )
+
+
+def build_test_generator_message(problem_dir: Path) -> str:
+    """Build the user message for generating standard problem corner & stress test cases."""
+    parts: list[str] = [
+        f"Generate a complete Python 3 test generator for the problem in: {problem_dir}"
+    ]
+
+    problem_json_path = problem_dir / "problem.json"
+    if problem_json_path.is_file():
+        meta = json.loads(problem_json_path.read_text(encoding="utf-8"))
+        compact_meta = {
+            "index": meta.get("index"),
+            "name": meta.get("name"),
+            "url": meta.get("url"),
+            "time_limit": meta.get("time_limit"),
+            "memory_limit": meta.get("memory_limit"),
+            "input_output": meta.get("input_output"),
+        }
+        parts.append(
+            "## problem.json\n" + json.dumps(compact_meta, indent=2, ensure_ascii=False)
+        )
+
+    pt_path = problem_dir / "problem_type.json"
+    if pt_path.is_file():
+        parts.append("## problem_type.json\n" + pt_path.read_text(encoding="utf-8"))
+
+    stmt_md_path = problem_dir / "statement.md"
+    if stmt_md_path.is_file():
+        parts.append("## statement.md\n" + stmt_md_path.read_text(encoding="utf-8"))
+    elif not problem_json_path.is_file():
+        raise FileNotFoundError(
+            f"Neither statement.md nor problem.json found in {problem_dir}"
+        )
+
+    samples_dir = problem_dir / "samples"
+    if samples_dir.is_dir():
+        sample_inputs = sorted(samples_dir.glob("*.in"))[:2]
+        for s_path in sample_inputs:
+            content = s_path.read_text(encoding="utf-8")
+            if len(content) <= 2000:
+                parts.append(f"## samples/{s_path.name}\n```\n{content.rstrip()}\n```")
+
+    parts.append(
+        "Write one complete Python 3 generator script in a ```python``` block that writes 12-20 "
+        ".in files (covering small, corner, adversarial, and max-constraint large cases) into sys.argv[1]."
+    )
+    return "\n\n".join(parts)
+
+
+async def generate_standard_tests_with_ai(
+    problem_dir: Path,
+    *,
+    api_key: str | None = None,
+    model: str | None = None,
+    prompts_dir: Path | None = None,
+    on_token: Callable[[str], None] | None = None,
+    on_chat_event: ChatEventCallback | None = None,
+    timeout_s: float = 60.0,
+    max_code_attempts: int = 3,
+) -> dict[str, Any]:
+    """Generate `generator.py` via AI and execute it to populate `<problem_dir>/inputs/*.in`."""
+    pt_path = problem_dir / "problem_type.json"
+    if pt_path.is_file():
+        try:
+            pt_data = json.loads(pt_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            pt_data = {}
+        ptype = str(pt_data.get("problem_type") or "standard").lower()
+        if pt_data.get("is_interactive") or (
+            ptype and ptype not in STANDARD_COMPATIBLE_TYPES
+        ):
+            raise SkipStep(f"Not a standard-input problem (type={ptype})")
+
+    base_msg = build_test_generator_message(problem_dir)
+    extra_kwargs: dict[str, Any] = {}
+    if on_chat_event is not None:
+        extra_kwargs["on_chat_event"] = on_chat_event
+
+    generator_path = problem_dir / "generator.py"
+    inputs_dir = problem_dir / "inputs"
+    last_error: Exception | None = None
+    current_msg = base_msg
+
+    for attempt in range(1, max(1, max_code_attempts) + 1):
+        raw_output = await run_prompt_with_agent(
+            "generate_tests_standard",
+            current_msg,
+            workspace_dir=problem_dir,
+            api_key=api_key,
+            model=model,
+            allow_write=False,
+            prompts_dir=prompts_dir,
+            on_token=on_token,
+            **extra_kwargs,
+        )
+
+        try:
+            code = extract_python_code(raw_output)
+            generator_path.write_text(code, encoding="utf-8")
+
+            inputs_dir.mkdir(parents=True, exist_ok=True)
+            for stale in inputs_dir.glob("*.in"):
+                stale.unlink(missing_ok=True)
+
+            if on_chat_event is not None:
+                on_chat_event(
+                    "tool",
+                    f"Running {generator_path.name} -> {inputs_dir}",
+                    False,
+                )
+
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable,
+                str(generator_path),
+                str(inputs_dir),
+                cwd=str(problem_dir),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                    proc.communicate(), timeout=timeout_s
+                )
+            except asyncio.TimeoutError as exc:
+                proc.kill()
+                await proc.communicate()
+                raise RuntimeError(
+                    f"generator.py timed out after {timeout_s:.0f}s."
+                ) from exc
+
+            stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
+            stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+
+            if on_chat_event is not None and stdout_text:
+                on_chat_event("tool", f"generator.py output:\n{stdout_text}", False)
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"generator.py failed (exit {proc.returncode}): {stderr_text or stdout_text}"
+                )
+
+            generated_files = sorted(
+                p.name for p in inputs_dir.glob("*.in") if p.is_file()
+            )
+            if not generated_files:
+                raise RuntimeError(
+                    f"generator.py exited cleanly but produced no .in files in {inputs_dir}."
+                )
+
+            return {
+                "generator_path": str(generator_path),
+                "inputs_dir": str(inputs_dir),
+                "files": generated_files,
+                "count": len(generated_files),
+            }
+        except (ValueError, RuntimeError) as exc:
+            last_error = exc
+            if attempt >= max_code_attempts:
+                raise
+            if on_chat_event is not None:
+                on_chat_event(
+                    "retry",
+                    f"Generator invalid ({exc}). Requesting clean Python code "
+                    f"(attempt {attempt + 1}/{max_code_attempts})...",
+                    False,
+                )
+            prev_tail = raw_output.strip()[-1200:]
+            current_msg = (
+                f"{base_msg}\n\n"
+                "## Repair Required\n"
+                f"Your previous response failed with error:\n{exc}\n\n"
+                "Output ONLY ONE complete, valid, self-contained Python 3 script inside "
+                "a ```python ... ``` fenced block (under ~200 lines, closed with ```). "
+                "Do NOT write any prose outside the code block.\n"
+                f"Previous partial output tail:\n{prev_tail}"
+            )
+
+    assert last_error is not None
+    raise last_error
+
+
+def make_generate_tests_pipeline_step(
+    *,
+    api_key: str | None = None,
+    model: str | None = None,
+    prompts_dir: Path | None = None,
+) -> PipelineStep:
+    """Create a PipelineStep that builds `generator.py` and creates `inputs/*.in`."""
+
+    async def _step_generate_tests(ctx: ProblemContext) -> str:
+        if not (ctx.problem_dir / "statement.md").is_file() and not (
+            ctx.problem_dir / "problem.json"
+        ).is_file():
+            raise SkipStep("No dumped statement files to inspect")
+
+        def _forward_chat(role: str, text: str, append: bool) -> None:
+            ctx.emit_chat(
+                role, text, step_label="Generate Tests (AI)", append_to_last=append
+            )
+
+        res = await generate_standard_tests_with_ai(
+            ctx.problem_dir,
+            api_key=api_key,
+            model=model,
+            prompts_dir=prompts_dir,
+            on_chat_event=_forward_chat,
+        )
+        ctx.flow.saved_files.append("generator.py")
+        for fname in res["files"]:
+            rel = f"inputs/{fname}"
+            if rel not in ctx.flow.saved_files:
+                ctx.flow.saved_files.append(rel)
+
+        ctx.emit_chat(
+            "step",
+            f"Generated {res['count']} test(s) in inputs/",
+            step_label="Generate Tests (AI)",
+            force_emit=True,
+        )
+        return f"Generated {res['count']} test(s) in inputs/"
+
+    return PipelineStep("generate_tests", "Generate Tests (AI)", _step_generate_tests)

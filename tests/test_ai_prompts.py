@@ -10,12 +10,16 @@ import pytest
 from python_app.ai_agent import (
     PROMPTS_DIR,
     build_problem_analysis_message,
+    build_test_generator_message,
     detect_problem_type_with_ai,
     extract_json_object,
+    extract_python_code,
+    generate_standard_tests_with_ai,
     is_transient_busy_error,
     list_prompts,
     load_prompt,
     make_detect_type_pipeline_step,
+    make_generate_tests_pipeline_step,
     run_prompt_with_agent,
 )
 from python_app.cf_parser import DetectedContest, DetectedProblem, ParsedTarget
@@ -26,7 +30,7 @@ from python_app.config import (
     resolve_gemini_model,
     save_config,
 )
-from python_app.dumper import DumpOptions, ProblemContext, ProblemFlowState
+from python_app.dumper import DumpOptions, ProblemContext, ProblemFlowState, SkipStep
 from python_app.server import CodeforcesBridgeServer
 
 
@@ -232,3 +236,156 @@ async def test_run_prompt_retries_on_busy_model_and_emits_live_chat(
     assert "retry" in roles
     assert "thought" in roles
     assert "model" in roles
+
+
+def test_standard_test_prompt_and_extract_python_code() -> None:
+    prompts = list_prompts()
+    assert "generate_tests_standard" in prompts
+    prompt_text = load_prompt("generate_tests_standard")
+    assert "sys.argv[1]" in prompt_text
+    assert "inputs" in prompt_text.lower()
+
+    raw = (
+        "Explanation\n```python\n"
+        "import sys\nfrom pathlib import Path\n"
+        "Path(sys.argv[1]).mkdir(parents=True, exist_ok=True)\n"
+        "```\n"
+    )
+    extracted = extract_python_code(raw)
+    assert "Path(sys.argv[1])" in extracted
+
+    with pytest.raises(ValueError, match="valid Python"):
+        extract_python_code("```python\ndef broken(:\n```")
+
+    # Unclosed trailing fence after prose should still extract cleanly.
+    unclosed = (
+        "Here's the overview:\n### Overview\n"
+        "```python\nimport sys\nprint(sys.argv[1])\n"
+    )
+    assert "print(sys.argv[1])" in extract_python_code(unclosed)
+
+    # Prose-only output should raise a clear prose-only error instead of line 1 string error.
+    with pytest.raises(ValueError, match="prose only"):
+        extract_python_code(
+            "Here's the failure modes:\n### Overview of Failure Modes Handled:\n1. Minimum..."
+        )
+
+
+@pytest.mark.asyncio
+async def test_generate_standard_tests_executes_generator_into_inputs_dir(
+    tmp_path: Path,
+) -> None:
+    prob_dir = tmp_path / "106733" / "A"
+    (prob_dir / "samples").mkdir(parents=True)
+    (prob_dir / "problem.json").write_text(
+        json.dumps({"index": "A", "name": "Sum", "samples": [{"index": 1}]}),
+        encoding="utf-8",
+    )
+    (prob_dir / "statement.md").write_text(
+        "# A. Sum\n\nGiven n, output sum.", encoding="utf-8"
+    )
+    (prob_dir / "problem_type.json").write_text(
+        json.dumps({"problem_type": "standard", "is_interactive": False}),
+        encoding="utf-8",
+    )
+    (prob_dir / "samples" / "1.in").write_text("1\n5\n", encoding="utf-8")
+
+    msg = build_test_generator_message(prob_dir)
+    assert "samples/1.in" in msg
+    assert "Sum" in msg
+
+    fake_generator_reply = """```python
+import sys
+from pathlib import Path
+
+out = Path(sys.argv[1])
+out.mkdir(parents=True, exist_ok=True)
+(out / "01_min.in").write_text("1\\n1\\n", encoding="utf-8")
+(out / "02_large.in").write_text("1\\n100000\\n", encoding="utf-8")
+print("Generated 2 tests")
+```"""
+
+    with patch(
+        "python_app.ai_agent.run_prompt_with_agent",
+        new=AsyncMock(return_value=fake_generator_reply),
+    ):
+        res = await generate_standard_tests_with_ai(prob_dir)
+        assert res["count"] == 2
+        assert res["files"] == ["01_min.in", "02_large.in"]
+        assert (prob_dir / "generator.py").is_file()
+        assert (prob_dir / "inputs" / "01_min.in").read_text(encoding="utf-8") == "1\n1\n"
+        assert (prob_dir / "inputs" / "02_large.in").read_text(encoding="utf-8") == "1\n100000\n"
+
+        # Interactive problems should be skipped cleanly by the standard test generator.
+        (prob_dir / "problem_type.json").write_text(
+            json.dumps({"problem_type": "interactive", "is_interactive": True}),
+            encoding="utf-8",
+        )
+        step = make_generate_tests_pipeline_step()
+        ctx = ProblemContext(
+            contest=DetectedContest(
+                contest_id=106733,
+                kind="gym",
+                title="Test Gym",
+                url="https://codeforces.com/gym/106733",
+                base_path="/gym/106733",
+            ),
+            problem=DetectedProblem(
+                index="A",
+                name="Sum",
+                url="https://codeforces.com/gym/106733/problem/A",
+            ),
+            target=ParsedTarget(kind="gym", contest_id=106733),
+            contest_dir=tmp_path / "106733",
+            problem_dir=prob_dir,
+            server=CodeforcesBridgeServer(),
+            options=DumpOptions(),
+            flow=ProblemFlowState(index="A"),
+        )
+        with pytest.raises(SkipStep, match="interactive"):
+            await step.handler(ctx)
+
+
+@pytest.mark.asyncio
+async def test_generate_standard_tests_retries_when_ai_returns_prose_only(
+    tmp_path: Path,
+) -> None:
+    prob_dir = tmp_path / "106733" / "C"
+    prob_dir.mkdir(parents=True)
+    (prob_dir / "problem.json").write_text(
+        json.dumps({"index": "C", "name": "Shortest Path", "samples": []}),
+        encoding="utf-8",
+    )
+    (prob_dir / "statement.md").write_text(
+        "# C. Shortest Path\n\nFind shortest path.", encoding="utf-8"
+    )
+    (prob_dir / "problem_type.json").write_text(
+        json.dumps({"problem_type": "standard", "is_interactive": False}),
+        encoding="utf-8",
+    )
+
+    prose_only = (
+        "### Overview of Failure Modes Handled:\n"
+        "1. **Minimum Constraints (`01_min_edge.in`)**: N=2, S=1.\n"
+        "2. **Large Stress Tests (`11_large_sparse.in`)**: Dijkstra's algorithm."
+    )
+    valid_reply = """```python
+import sys
+from pathlib import Path
+
+out = Path(sys.argv[1])
+out.mkdir(parents=True, exist_ok=True)
+(out / "01_min_edge.in").write_text("2 1\\n1 2 5\\n", encoding="utf-8")
+```"""
+
+    events: list[tuple[str, str, bool]] = []
+    mock_run = AsyncMock(side_effect=[prose_only, valid_reply])
+    with patch("python_app.ai_agent.run_prompt_with_agent", new=mock_run):
+        res = await generate_standard_tests_with_ai(
+            prob_dir,
+            on_chat_event=lambda r, t, a: events.append((r, t, a)),
+        )
+
+    assert mock_run.await_count == 2
+    assert res["files"] == ["01_min_edge.in"]
+    assert any(r == "retry" for r, _, _ in events)

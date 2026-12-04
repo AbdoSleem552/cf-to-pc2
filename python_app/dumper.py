@@ -8,6 +8,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 from urllib.parse import unquote, urlparse
 
 from .cf_parser import (
@@ -95,6 +96,10 @@ class DumpOptions:
     save_samples: bool = True
     download_attachments: bool = True
     download_images: bool = True
+    use_cache: bool = True
+
+
+STEP_CACHE_FILENAME = "step_cache.json"
 
 
 @dataclass
@@ -406,6 +411,206 @@ DEFAULT_STEPS: tuple[PipelineStep, ...] = (
 )
 
 
+def _infer_disk_cache(prob_dir: Path, prob: DetectedProblem) -> dict[str, Any]:
+    """Infer completed step records from pre-existing files on disk when no step_cache.json exists."""
+    if not prob_dir.is_dir():
+        return {}
+    steps: dict[str, dict[str, Any]] = {}
+    saved_files: list[str] = []
+
+    if (prob_dir / "problem.json").is_file():
+        saved_files.append("problem.json")
+        steps["fetch_statement"] = {
+            "status": "done",
+            "detail": "Cached on disk (problem.json)",
+            "duration_ms": 0,
+        }
+        if (prob_dir / "statement.html").is_file():
+            saved_files.append("statement.html")
+        if (prob_dir / "statement.md").is_file():
+            saved_files.append("statement.md")
+        steps["save_files"] = {
+            "status": "done",
+            "detail": "Cached on disk",
+            "duration_ms": 0,
+        }
+
+    samples_dir = prob_dir / "samples"
+    if samples_dir.is_dir():
+        sample_files = sorted(p.name for p in samples_dir.iterdir() if p.is_file())
+        if any(name.endswith(".in") for name in sample_files):
+            saved_files.extend(f"samples/{name}" for name in sample_files)
+            steps["save_samples"] = {
+                "status": "done",
+                "detail": "Cached on disk (samples/)",
+                "duration_ms": 0,
+            }
+
+    images_dir = prob_dir / "images"
+    if images_dir.is_dir():
+        img_files = sorted(p.name for p in images_dir.iterdir() if p.is_file())
+        if img_files:
+            saved_files.extend(f"images/{name}" for name in img_files)
+            steps["download_images"] = {
+                "status": "done",
+                "detail": f"Cached on disk ({len(img_files)} image(s))",
+                "duration_ms": 0,
+            }
+
+    pt_file = prob_dir / "problem_type.json"
+    if pt_file.is_file():
+        saved_files.append("problem_type.json")
+        detail = "Cached on disk"
+        try:
+            pt_data = json.loads(pt_file.read_text(encoding="utf-8"))
+            ptype = str(pt_data.get("problem_type") or "unknown")
+            tag = " [INTERACTIVE]" if pt_data.get("is_interactive") else ""
+            detail = f"{ptype}{tag}"
+        except (OSError, json.JSONDecodeError):
+            pass
+        steps["detect_type"] = {"status": "done", "detail": detail, "duration_ms": 0}
+
+    inputs_dir = prob_dir / "inputs"
+    if (prob_dir / "generator.py").is_file() and inputs_dir.is_dir():
+        in_files = sorted(p.name for p in inputs_dir.glob("*.in") if p.is_file())
+        if in_files:
+            saved_files.append("generator.py")
+            saved_files.extend(f"inputs/{name}" for name in in_files)
+            steps["generate_tests"] = {
+                "status": "done",
+                "detail": f"Generated {len(in_files)} input(s) in inputs/",
+                "duration_ms": 0,
+            }
+
+    if not steps:
+        return {}
+    return {"steps": steps, "saved_files": saved_files, "chat_log": []}
+
+
+def load_problem_step_cache(
+    prob_dir: Path, prob: DetectedProblem | None = None
+) -> dict[str, Any]:
+    cache_path = prob_dir / STEP_CACHE_FILENAME
+    if cache_path.is_file():
+        try:
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, json.JSONDecodeError):
+            pass
+    if prob is not None:
+        return _infer_disk_cache(prob_dir, prob)
+    return {}
+
+
+def save_problem_step_cache(
+    contest_id: int,
+    prob_dir: Path,
+    flow: ProblemFlowState,
+) -> Path:
+    prob_dir.mkdir(parents=True, exist_ok=True)
+    cache_path = prob_dir / STEP_CACHE_FILENAME
+    existing = load_problem_step_cache(prob_dir)
+
+    merged_steps: dict[str, dict[str, Any]] = dict(existing.get("steps") or {})
+    for step in flow.steps:
+        if step.status in {"done", "skipped"}:
+            merged_steps[step.key] = {
+                "label": step.label,
+                "status": step.status,
+                "detail": step.detail,
+                "duration_ms": step.duration_ms,
+            }
+        elif step.status == "failed" and step.key in merged_steps:
+            merged_steps.pop(step.key, None)
+
+    merged_files: list[str] = list(existing.get("saved_files") or [])
+    for fname in flow.saved_files:
+        if fname not in merged_files:
+            merged_files.append(fname)
+
+    payload = {
+        "contest_id": contest_id,
+        "problem_index": flow.index,
+        "updated_at": dt.datetime.now().astimezone().isoformat(),
+        "steps": merged_steps,
+        "saved_files": merged_files,
+        "chat_log": [
+            {
+                "timestamp": c.timestamp,
+                "role": c.role,
+                "step_label": c.step_label,
+                "text": c.text,
+            }
+            for c in flow.chat_log[-80:]
+        ],
+    }
+    cache_path.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    return cache_path
+
+
+def clear_contest_step_cache(contest_id: int, output_dir: Path) -> int:
+    contest_dir = output_dir / sanitize_filename(str(contest_id), fallback=str(contest_id))
+    if not contest_dir.is_dir():
+        return 0
+    removed = 0
+    for cache_file in contest_dir.glob(f"*/{STEP_CACHE_FILENAME}"):
+        cache_file.unlink(missing_ok=True)
+        removed += 1
+    return removed
+
+
+def _is_cached_step_valid(
+    step_key: str,
+    status: str,
+    prob_dir: Path,
+    prob: DetectedProblem,
+    opts: DumpOptions,
+) -> bool:
+    if status not in {"done", "skipped"}:
+        return False
+    if step_key == "fetch_statement":
+        return status == "done" and (
+            prob.has_statement or (prob_dir / "problem.json").is_file()
+        )
+    if step_key == "save_files":
+        if status != "done" or not (prob_dir / "problem.json").is_file():
+            return False
+        if opts.save_html and prob.statement_html and not (prob_dir / "statement.html").is_file():
+            return False
+        return not (
+            opts.save_markdown
+            and prob.statement_text
+            and not (prob_dir / "statement.md").is_file()
+        )
+    if step_key == "save_samples":
+        if status == "skipped":
+            return not prob.samples or not opts.save_samples
+        samples_dir = prob_dir / "samples"
+        return samples_dir.is_dir() and any(samples_dir.glob("*.in"))
+    if step_key == "download_images":
+        if status == "skipped":
+            return True
+        images_dir = prob_dir / "images"
+        return images_dir.is_dir() and any(images_dir.iterdir())
+    if step_key == "detect_type":
+        if status == "skipped":
+            return True
+        return (prob_dir / "problem_type.json").is_file()
+    if step_key == "generate_tests":
+        if status == "skipped":
+            return True
+        inputs_dir = prob_dir / "inputs"
+        return (
+            (prob_dir / "generator.py").is_file()
+            and inputs_dir.is_dir()
+            and any(inputs_dir.glob("*.in"))
+        )
+    return True
+
+
 class ContestDumper:
     """Detects contests/gyms and dumps each problem sequentially through an ordered flow."""
 
@@ -429,26 +634,91 @@ class ContestDumper:
         *,
         selected_indices: set[str] | None = None,
         extra_steps: list[PipelineStep] | None = None,
+        options: DumpOptions | None = None,
+        use_cache: bool = True,
     ) -> dict[str, ProblemFlowState]:
+        opts = options or DumpOptions(use_cache=use_cache)
         contest_dir = self.contest_output_dir(contest, output_dir)
         steps = self.get_pipeline_steps(extra_steps)
         flows: dict[str, ProblemFlowState] = {}
         for prob in contest.problems:
             is_selected = selected_indices is None or prob.index in selected_indices
             prob_dir = contest_dir / sanitize_filename(prob.index, fallback="problem")
+            cache_data = (
+                load_problem_step_cache(prob_dir, prob)
+                if (use_cache and opts.use_cache)
+                else {}
+            )
+            cached_steps: dict[str, Any] = dict(cache_data.get("steps") or {})
+
+            step_records: list[StepRecord] = []
+            for step in steps:
+                c_info = cached_steps.get(step.key)
+                if (
+                    use_cache
+                    and opts.use_cache
+                    and isinstance(c_info, dict)
+                    and _is_cached_step_valid(
+                        step.key,
+                        str(c_info.get("status") or ""),
+                        prob_dir,
+                        prob,
+                        opts,
+                    )
+                ):
+                    step_records.append(
+                        StepRecord(
+                            key=step.key,
+                            label=step.label,
+                            status=str(c_info["status"]),
+                            detail=str(c_info.get("detail") or "Cached"),
+                            duration_ms=c_info.get("duration_ms"),
+                        )
+                    )
+                else:
+                    step_records.append(
+                        StepRecord(
+                            key=step.key,
+                            label=step.label,
+                            status="pending" if is_selected else "skipped",
+                        )
+                    )
+
+            all_cached = bool(step_records) and all(
+                r.status in {"done", "skipped"} for r in step_records
+            )
+            if not is_selected:
+                overall = "skipped"
+                current_lbl = "Skipped"
+            elif all_cached and any(r.status == "done" for r in step_records):
+                overall = "done"
+                current_lbl = "Cached"
+            else:
+                overall = "queued"
+                current_lbl = "Queued"
+
+            raw_chat = cache_data.get("chat_log") or []
+            chat_entries = [
+                ChatEntry(
+                    timestamp=str(c.get("timestamp") or ""),
+                    role=str(c.get("role") or "step"),
+                    step_label=str(c.get("step_label") or ""),
+                    text=str(c.get("text") or ""),
+                )
+                for c in raw_chat
+                if isinstance(c, dict)
+            ]
+
             flows[prob.index] = ProblemFlowState(
                 index=prob.index,
-                overall_status="queued" if is_selected else "skipped",
-                current_step_label="Queued" if is_selected else "Skipped",
-                steps=[
-                    StepRecord(
-                        key=s.key,
-                        label=s.label,
-                        status="pending" if is_selected else "skipped",
-                    )
-                    for s in steps
-                ],
+                overall_status=overall,
+                current_step_label=current_lbl,
+                steps=step_records,
                 output_dir=prob_dir,
+                saved_files=[
+                    str(f) for f in (cache_data.get("saved_files") or [])
+                ],
+                chat_log=chat_entries,
             )
         return flows
 
@@ -640,6 +910,7 @@ class ContestDumper:
         save_samples: bool = True,
         download_attachments: bool = True,
         download_images: bool = True,
+        use_cache: bool = True,
         extra_steps: list[PipelineStep] | None = None,
         stop_on_error: bool = False,
         on_progress: Callable[[str, int, int], None] | None = None,
@@ -651,6 +922,7 @@ class ContestDumper:
             save_samples=save_samples,
             download_attachments=download_attachments,
             download_images=download_images,
+            use_cache=use_cache,
         )
 
         contest_dir = self.contest_output_dir(contest, output_dir)
@@ -662,6 +934,8 @@ class ContestDumper:
             output_dir,
             selected_indices=selected_indices,
             extra_steps=extra_steps,
+            options=opts,
+            use_cache=opts.use_cache,
         )
 
         selected_problems = [
@@ -748,6 +1022,19 @@ class ContestDumper:
                     record.detail = "Skipped due to previous step failure"
                     continue
 
+                if opts.use_cache and _is_cached_step_valid(
+                    step.key, record.status, flow.output_dir, prob, opts
+                ):
+                    flow.current_step_label = f"Cached: {step.label}"
+                    ctx.emit_chat(
+                        "step",
+                        f"Cached ({record.status}): {record.detail or step.label}",
+                        step_label=step.label,
+                        force_emit=True,
+                    )
+                    emit_problem(prob.index)
+                    continue
+
                 record.status = "running"
                 flow.current_step_label = step.label
                 emit_progress(f"[{prob.index}] {step.label}...")
@@ -765,6 +1052,7 @@ class ContestDumper:
                         step_label=step.label,
                         force_emit=True,
                     )
+                    save_problem_step_cache(contest.contest_id, flow.output_dir, flow)
                 except SkipStep as skip_exc:
                     record.duration_ms = int((time.perf_counter() - t0) * 1000)
                     record.status = "skipped"
@@ -775,6 +1063,7 @@ class ContestDumper:
                         step_label=step.label,
                         force_emit=True,
                     )
+                    save_problem_step_cache(contest.contest_id, flow.output_dir, flow)
                 except Exception as exc:
                     record.duration_ms = int((time.perf_counter() - t0) * 1000)
                     record.status = "failed"
