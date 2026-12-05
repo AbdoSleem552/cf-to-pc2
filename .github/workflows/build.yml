@@ -40,7 +40,12 @@ jobs:
         run: node --test tests/test_extension_utils.js
 
       - name: Run pytest suite
-        run: python -m pytest -v
+        run: |
+          $tcl = Join-Path $env:pythonLocation "tcl\tcl8.6"
+          $tk = Join-Path $env:pythonLocation "tcl\tk8.6"
+          if (Test-Path $tcl) { $env:TCL_LIBRARY = $tcl }
+          if (Test-Path $tk) { $env:TK_LIBRARY = $tk }
+          python -m pytest -v
 
       - name: Build single-file EXE
         run: |

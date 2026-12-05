@@ -243,6 +243,38 @@ async def test_run_prompt_fails_fast_on_daily_quota_without_sleeping(
                 "limit: 20, retryDelay:77172s. Please retry in 21h26m12s."
             )
 
+    try:
+        import google.antigravity  # noqa: F401
+    except ImportError:
+        import sys
+        import types
+
+        class _CfgObj:
+            def __init__(self, **_kw: Any) -> None:
+                pass
+
+        google_pkg = sys.modules.get("google") or types.ModuleType("google")
+        ag_types = types.ModuleType("google.antigravity.types")
+        for attr in (
+            "Text",
+            "Thought",
+            "ToolCall",
+            "ToolResult",
+            "ModelAPIRetryConfig",
+            "ModelOutputRetryConfig",
+            "RetryConfig",
+        ):
+            setattr(ag_types, attr, _CfgObj)
+        ag_pkg = types.ModuleType("google.antigravity")
+        ag_pkg.Agent = _FakeAgent  # type: ignore[attr-defined]
+        ag_pkg.CapabilitiesConfig = _CfgObj  # type: ignore[attr-defined]
+        ag_pkg.LocalAgentConfig = _CfgObj  # type: ignore[attr-defined]
+        ag_pkg.types = ag_types  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "google", google_pkg)
+        monkeypatch.setattr(google_pkg, "antigravity", ag_pkg, raising=False)
+        monkeypatch.setitem(sys.modules, "google.antigravity", ag_pkg)
+        monkeypatch.setitem(sys.modules, "google.antigravity.types", ag_types)
+
     async def _fake_sleep(secs: float) -> None:
         sleep_calls.append(secs)
 

@@ -186,7 +186,48 @@ def test_is_transient_busy_error() -> None:
 async def test_run_prompt_retries_on_busy_model_and_emits_live_chat(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from google.antigravity.types import Text, Thought
+    try:
+        from google.antigravity.types import Text, Thought
+    except ImportError:
+        import sys
+        import types
+        from dataclasses import dataclass
+
+        @dataclass
+        class _StubText:
+            step_index: int = 0
+            text: str = ""
+
+        @dataclass
+        class _StubThought:
+            step_index: int = 0
+            text: str = ""
+
+        class _CfgObj:
+            def __init__(self, **_kw: Any) -> None:
+                pass
+
+        google_pkg = sys.modules.get("google") or types.ModuleType("google")
+        ag_types = types.ModuleType("google.antigravity.types")
+        ag_types.Text = _StubText  # type: ignore[attr-defined]
+        ag_types.Thought = _StubThought  # type: ignore[attr-defined]
+        ag_types.ToolCall = _CfgObj  # type: ignore[attr-defined]
+        ag_types.ToolResult = _CfgObj  # type: ignore[attr-defined]
+        ag_types.ModelAPIRetryConfig = _CfgObj  # type: ignore[attr-defined]
+        ag_types.ModelOutputRetryConfig = _CfgObj  # type: ignore[attr-defined]
+        ag_types.RetryConfig = _CfgObj  # type: ignore[attr-defined]
+
+        ag_pkg = types.ModuleType("google.antigravity")
+        ag_pkg.Agent = _CfgObj  # type: ignore[attr-defined]
+        ag_pkg.CapabilitiesConfig = _CfgObj  # type: ignore[attr-defined]
+        ag_pkg.LocalAgentConfig = _CfgObj  # type: ignore[attr-defined]
+        ag_pkg.types = ag_types  # type: ignore[attr-defined]
+
+        monkeypatch.setitem(sys.modules, "google", google_pkg)
+        monkeypatch.setattr(google_pkg, "antigravity", ag_pkg, raising=False)
+        monkeypatch.setitem(sys.modules, "google.antigravity", ag_pkg)
+        monkeypatch.setitem(sys.modules, "google.antigravity.types", ag_types)
+        Text, Thought = _StubText, _StubThought
 
     monkeypatch.setenv("GEMINI_API_KEY", "dummy-key")
     monkeypatch.setenv("GEMINI_MODEL", "gemini-4-hydrogen")

@@ -388,6 +388,17 @@ async def test_graph_cycle_respects_max_repair_cycles_cap(
 
 
 def test_modern_gui_renders_graph_canvas_and_cycle_badges(tmp_path: Path) -> None:
+    import gc
+    import tkinter as tk
+
+    try:
+        probe = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"Tk display unavailable: {exc}")
+    probe.destroy()
+    del probe
+    gc.collect()
+
     from python_app.gui import CodeforcesDumperApp
 
     app = CodeforcesDumperApp(
