@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import time
 import tkinter as tk
 from collections.abc import Callable, Coroutine
@@ -32,6 +33,7 @@ from .ai_agent import (
 )
 from .cf_parser import DetectedContest, DetectedProblem, ParsedTarget
 from .config import (
+    BUNDLE_ROOT,
     CONFIG_PATH,
     PIPELINE_NODE_CONFIG_FIELDS,
     REPO_ROOT,
@@ -129,9 +131,27 @@ class CodeforcesDumperApp:
         default_output_dir: Path | None = None,
         config_path: Path | None = None,
     ) -> None:
+        if os.name == "nt":
+            with contextlib.suppress(Exception):
+                import ctypes
+
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                    "cf_to_pc2.studio.app"
+                )
         self.root = tk.Tk()
         enable_windows_polish(self.root)
         self.root.title("CF → PC^2 Studio")
+        self._app_icon_img: tk.PhotoImage | None = None
+        ico_path = BUNDLE_ROOT / "assets" / "app_icon.ico"
+        png_path = BUNDLE_ROOT / "assets" / "app_icon.png"
+        if os.name == "nt" and ico_path.is_file():
+            with contextlib.suppress(tk.TclError, OSError):
+                self.root.iconbitmap(default=str(ico_path))
+                self.root.iconbitmap(str(ico_path))
+        elif png_path.is_file():
+            with contextlib.suppress(tk.TclError, OSError):
+                self._app_icon_img = tk.PhotoImage(file=str(png_path))
+                self.root.iconphoto(True, self._app_icon_img)
         self.root.geometry("1440x900")
         try:
             self.root.state("zoomed")
@@ -488,7 +508,7 @@ class CodeforcesDumperApp:
         row1.pack(fill="x", pady=(0, 8))
         tk.Label(
             row1,
-            text="Contest / URL",
+            text="Contest / Problem",
             bg=PALETTE["card"],
             fg=PALETTE["muted"],
             font=("Segoe UI", 9, "bold"),
@@ -1041,7 +1061,8 @@ class CodeforcesDumperApp:
         raw = self.input_var.get().strip()
         if not raw:
             messagebox.showwarning(
-                "Missing Input", "Enter a Codeforces contest/gym ID or URL."
+                "Missing Input",
+                "Enter a Codeforces contest, gym, group, or single problem URL / ID.",
             )
             return
         if not self.runtime.server.is_connected:

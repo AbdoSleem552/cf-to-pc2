@@ -3,13 +3,12 @@ from __future__ import annotations
 import json
 import re
 import shutil
-import sys
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .jar_bridge import build_validator_bridge_jar
+from .jar_bridge import build_validator_bridge_jar, resolve_python_exe
 
 _BALLOON_PALETTE: tuple[tuple[str, str], ...] = (
     ("blue", "#0000FF"),
@@ -450,7 +449,7 @@ def build_cdp(
 ) -> list[Path]:
     """Create a single-problem PC^2 Contest Data Package (CDP) from testcases."""
     cdp_config_dir.mkdir(parents=True, exist_ok=True)
-    py_exe = sys.executable.replace("\\", "/")
+    py_exe = resolve_python_exe().replace("\\", "/")
     resolved_mode = execution_mode.strip().lower()
     if resolved_mode == "standard" and interactive_validator is not None:
         resolved_mode = (
@@ -556,7 +555,7 @@ def build_multi_problem_cdp(
         p.execution_mode.strip().lower() in {"interactive", "communication"}
         for p in normalized
     )
-    py_exe = sys.executable.replace("\\", "/")
+    py_exe = resolve_python_exe().replace("\\", "/")
     contest_yaml = _render_contest_yaml(
         py_exe,
         normalized,

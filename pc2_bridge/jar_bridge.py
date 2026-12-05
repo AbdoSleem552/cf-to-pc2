@@ -485,6 +485,13 @@ if __name__ == "__main__":
 '''
 
 
+def resolve_python_exe() -> str:
+    """Return a runnable Python interpreter even when packaged as a frozen .exe."""
+    if not getattr(sys, "frozen", False):
+        return sys.executable
+    return shutil.which("python") or shutil.which("python3") or sys.executable
+
+
 def _ensure_compiled_bridge_class(cache_dir: Path) -> Path:
     src_hash = hashlib.sha256(_BRIDGE_JAVA_SOURCE.encode("utf-8")).hexdigest()[:16]
     cls_dir = cache_dir / f"cls_{src_hash}"
@@ -537,7 +544,7 @@ def build_validator_bridge_jar(
             )
         judge_bytes = f"EPS={float_epsilon!r}\n".encode()
 
-    py_exe = (python_exe or sys.executable).strip()
+    py_exe = (python_exe or resolve_python_exe()).strip()
     cache_root = Path(tempfile.gettempdir()) / "pc2_bridge_jar_cache"
     cls_file = _ensure_compiled_bridge_class(cache_root)
 

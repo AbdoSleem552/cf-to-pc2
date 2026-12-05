@@ -4,7 +4,9 @@ import re
 from collections.abc import Callable
 from pathlib import Path
 
-PROMPTS_DIR = Path(__file__).resolve().parent.parent.parent / "prompts"
+from ..config import BUNDLE_ROOT
+
+PROMPTS_DIR = BUNDLE_ROOT / "prompts"
 
 ChatEventCallback = Callable[[str, str, bool], None]  # (role, text, append_to_last)
 

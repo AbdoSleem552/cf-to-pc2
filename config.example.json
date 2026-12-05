@@ -1,6 +1,6 @@
 {
   "gemini_api_key": "",
-  "gemini_model": "gemini-4-hydrogen",
+  "gemini_model": "gemini-4-live",
   "ai_max_api_retries": 20,
   "ai_busy_retry_attempts": 8,
   "ai_busy_retry_initial_delay_s": 4.0,

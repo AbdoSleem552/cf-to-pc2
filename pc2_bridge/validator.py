@@ -6,7 +6,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -14,6 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import IO
 
+from .jar_bridge import resolve_python_exe
 from .models import (
     DEFAULT_CONFIG_PATH,
     PC2RunResult,
@@ -43,7 +43,7 @@ def run_custom_validator(
             with team_out.open("r", encoding="utf-8", errors="replace") as out_f:
                 proc = subprocess.run(
                     [
-                        sys.executable,
+                        resolve_python_exe(),
                         str(validator_path),
                         str(in_file),
                         str(ans_file),
@@ -86,13 +86,13 @@ def _compile_submission_for_local_exec(
     """Compile `solution_path` using PC^2's configured compilers. Return `(argv, compile_error)`."""
     if language == "Python":
         res = run_cmd(
-            [sys.executable, "-m", "py_compile", str(solution_path)],
+            [resolve_python_exe(), "-m", "py_compile", str(solution_path)],
             cwd=build_dir,
             timeout=20,
         )
         if res.returncode != 0:
             return None, (res.stderr or res.stdout).strip()
-        return [sys.executable, "-u", str(solution_path)], ""
+        return [resolve_python_exe(), "-u", str(solution_path)], ""
 
     if language in {"GNU C++", "GNU C"}:
         exe_path = build_dir / f"{solution_path.stem}.exe"
@@ -183,7 +183,7 @@ def _run_interactive_testcase(
 ) -> tuple[str, str, str]:
     """Run one `(submission, validator)` pipe session and return `(code, judge_msg, transcript)`."""
     val_cmd = [
-        sys.executable,
+        resolve_python_exe(),
         "-u",
         str(validator_path),
         str(in_file),
@@ -322,7 +322,7 @@ def _run_custom_checker_testcase(
 
     chk_proc = subprocess.run(
         [
-            sys.executable,
+            resolve_python_exe(),
             "-u",
             str(checker_path),
             str(in_file),
@@ -375,7 +375,7 @@ def _run_communication_testcase(
     try:
         proc = subprocess.run(
             [
-                sys.executable,
+                resolve_python_exe(),
                 "-u",
                 str(harness_path),
                 str(in_file),

@@ -231,43 +231,80 @@ class ContestDumper:
                         problems.append(prob)
                         by_index[idx] = prob
 
+        if target.problem_index:
+            want = target.problem_index.strip().upper()
+            matched = [p for p in problems if p.index.strip().upper() == want]
+            if matched:
+                problems = matched
+            else:
+                prob_path = f"{target.base_path}/problem/{target.problem_index}"
+                log(f"Fetching single problem page {prob_path}...")
+                p_resp = await self.server.get(prob_path)
+                p_wall = is_cloudflare_or_login_wall(p_resp.body, p_resp.status)
+                if p_wall:
+                    raise BridgeError(p_wall)
+                if p_resp.ok:
+                    p_map = parse_problems_statements_html(
+                        p_resp.body, target, fallback_index=target.problem_index
+                    )
+                    direct = p_map.get(target.problem_index) or next(
+                        (v for k, v in p_map.items() if k.upper() == want),
+                        None,
+                    )
+                    if direct is not None:
+                        problems = [direct]
+                        source_parts.append("problem")
+
         if not problems and not attachments and not resp.ok:
             raise BridgeError(
                 f"Failed to load {target.url} (HTTP {resp.status}: {resp.error or resp.status_text})."
             )
 
         if fetch_statements and problems:
-            log(f"Fetching statements at {target.base_path}/problems...")
-            all_resp = await self.server.get(f"{target.base_path}/problems")
-            parsed_map: dict[str, DetectedProblem] = {}
-            if all_resp.ok and not is_cloudflare_or_login_wall(
-                all_resp.body, all_resp.status
-            ):
-                parsed_map = parse_problems_statements_html(all_resp.body, target)
-
-            by_index = {p.index: p for p in problems}
-            for idx, parsed_prob in parsed_map.items():
-                if idx in by_index:
-                    merge_statement(by_index[idx], parsed_prob)
-
-            missing = [p for p in problems if not p.has_statement]
-            if missing and not parsed_map:
-                if problems and all(not p.has_statement for p in problems):
-                    log(
-                        f"Falling back to per-problem pages for {len(missing)} problem(s)..."
+            if len(problems) == 1 and not problems[0].has_statement:
+                prob = problems[0]
+                log(f"Fetching statement for problem {prob.index}...")
+                p_resp = await self.server.get(
+                    f"{target.base_path}/problem/{prob.index}"
+                )
+                if p_resp.ok:
+                    p_map = parse_problems_statements_html(
+                        p_resp.body, target, fallback_index=prob.index
                     )
-                    for prob in missing:
-                        p_resp = await self.server.get(
-                            f"{target.base_path}/problem/{prob.index}"
+                    if prob.index in p_map:
+                        merge_statement(prob, p_map[prob.index])
+            elif any(not p.has_statement for p in problems):
+                log(f"Fetching statements at {target.base_path}/problems...")
+                all_resp = await self.server.get(f"{target.base_path}/problems")
+                parsed_map: dict[str, DetectedProblem] = {}
+                if all_resp.ok and not is_cloudflare_or_login_wall(
+                    all_resp.body, all_resp.status
+                ):
+                    parsed_map = parse_problems_statements_html(all_resp.body, target)
+
+                by_index = {p.index: p for p in problems}
+                for idx, parsed_prob in parsed_map.items():
+                    if idx in by_index:
+                        merge_statement(by_index[idx], parsed_prob)
+
+                missing = [p for p in problems if not p.has_statement]
+                if missing and not parsed_map:
+                    if problems and all(not p.has_statement for p in problems):
+                        log(
+                            f"Falling back to per-problem pages for {len(missing)} problem(s)..."
                         )
-                        if p_resp.ok:
-                            p_map = parse_problems_statements_html(
-                                p_resp.body, target, fallback_index=prob.index
+                        for prob in missing:
+                            p_resp = await self.server.get(
+                                f"{target.base_path}/problem/{prob.index}"
                             )
-                            if prob.index in p_map:
-                                merge_statement(prob, p_map[prob.index])
-                elif attachments:
-                    log("No HTML statements found (gym appears to use PDF statements).")
+                            if p_resp.ok:
+                                p_map = parse_problems_statements_html(
+                                    p_resp.body, target, fallback_index=prob.index
+                                )
+                                if prob.index in p_map:
+                                    merge_statement(prob, p_map[prob.index])
+                    elif attachments:
+                        log("No HTML statements found (gym appears to use PDF statements).")
 
         return DetectedContest(
             contest_id=target.contest_id,

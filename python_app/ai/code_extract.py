@@ -4,7 +4,6 @@ import ast
 import asyncio
 import json
 import re
-import sys
 import zlib
 from pathlib import Path
 from typing import Any
@@ -254,8 +253,10 @@ async def run_python_generator_file(
     if on_chat_event is not None:
         on_chat_event("tool", f"Running {generator_path.name} -> {inputs_dir}", False)
 
+    from ..config import resolve_python_executable
+
     proc = await asyncio.create_subprocess_exec(
-        sys.executable,
+        resolve_python_executable(),
         str(generator_path),
         str(inputs_dir),
         cwd=str(cwd),

@@ -363,3 +363,51 @@ def test_gui_initializes_and_renders_detected_contest(tmp_path: Path) -> None:
         assert "Part 1 Part 2" in chat_dump
     finally:
         app._on_close()
+
+
+@pytest.mark.asyncio
+async def test_detect_single_problem_url_and_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from python_app.config import BUNDLE_ROOT, AppConfig, resolve_python_executable
+
+    async def _fake_get(path: str, params: dict[str, str] | None = None) -> SimpleNamespace:
+        if path == "/contest/1950":
+            return SimpleNamespace(
+                ok=True, status=200, url="https://codeforces.com/contest/1950", body=SAMPLE_CONTEST_HTML, error="", status_text=""
+            )
+        if path == "/contest/1950/problem/A":
+            return SimpleNamespace(
+                ok=True,
+                status=200,
+                url="https://codeforces.com/contest/1950/problem/A",
+                body=SAMPLE_PROBLEMS_HTML,
+                error="",
+                status_text="",
+            )
+        return SimpleNamespace(ok=False, status=404, url="", body="{}", error="not found", status_text="Not Found")
+
+    server = CodeforcesBridgeServer()
+    server.get = AsyncMock(side_effect=_fake_get)  # type: ignore[method-assign]
+    dumper = ContestDumper(server)
+
+    detected = await dumper.detect_contest(
+        "https://codeforces.com/contest/1950/problem/A",
+        use_api=False,
+    )
+    assert [p.index for p in detected.problems] == ["A"]
+    assert detected.problems[0].has_statement is True
+
+    # Default model matches config.json's gemini-4-live and icon assets exist
+    assert AppConfig().gemini_model == "gemini-4-live"
+    assert (BUNDLE_ROOT / "assets" / "app_icon.ico").is_file()
+    assert (BUNDLE_ROOT / "assets" / "app_icon.png").is_file()
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr("shutil.which", lambda name: r"C:\Python313\python.exe" if name == "python" else None)
+    assert resolve_python_executable() == r"C:\Python313\python.exe"
+

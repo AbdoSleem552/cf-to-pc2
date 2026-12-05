@@ -2,12 +2,31 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import sys
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+BUNDLE_ROOT = (
+    Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+    if IS_FROZEN
+    else Path(__file__).resolve().parent.parent
+)
+REPO_ROOT = (
+    Path(sys.executable).resolve().parent
+    if IS_FROZEN
+    else Path(__file__).resolve().parent.parent
+)
 CONFIG_PATH = REPO_ROOT / "config.json"
+
+
+def resolve_python_executable() -> str:
+    """Return a runnable Python interpreter even when packaged as a frozen .exe."""
+    if not getattr(sys, "frozen", False):
+        return sys.executable
+    return shutil.which("python") or shutil.which("python3") or sys.executable
 
 _PLACEHOLDER_KEYS = {"", "YOUR_API_KEY", "YOUR_GEMINI_API_KEY", "PASTE_API_KEY_HERE"}
 
@@ -184,7 +203,7 @@ class AppConfig:
     """Application settings loaded from config.json."""
 
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-4-hydrogen"
+    gemini_model: str = "gemini-4-live"
     active_model_profile: str = ""
     models: list[ModelProfile] = field(default_factory=default_model_profiles)
     ai_max_api_retries: int = 20
@@ -246,7 +265,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
 
     return AppConfig(
         gemini_api_key=str(raw.get("gemini_api_key") or "").strip(),
-        gemini_model=str(raw.get("gemini_model") or "gemini-4-hydrogen").strip(),
+        gemini_model=str(raw.get("gemini_model") or "gemini-4-live").strip(),
         active_model_profile=str(raw.get("active_model_profile") or "").strip(),
         models=parsed_models,
         ai_max_api_retries=max(0, int(raw.get("ai_max_api_retries", 20))),
@@ -350,7 +369,7 @@ def resolve_active_model_profile(
     target = (
         explicit_model.strip()
         if explicit_model and explicit_model.strip()
-        else env_model or cfg.active_model_profile or cfg.gemini_model or "gemini-4-hydrogen"
+        else env_model or cfg.active_model_profile or cfg.gemini_model or "gemini-4-live"
     )
 
     matched: ModelProfile | None = None
