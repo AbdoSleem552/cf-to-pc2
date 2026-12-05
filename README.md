@@ -31,19 +31,23 @@ cf-to-pc2/
 │   ├── server.py           # CodeforcesBridgeServer (async WebSocket + HTTP API)
 │   ├── client.py           # CodeforcesBridgeClient (sync HTTP client)
 │   ├── models.py           # ExtensionRequest / ExtensionResponse / exceptions
-│   └── main.py             # Entrypoint (`gui`, `serve`, `send`, `detect-type`, `generate-tests`, `setup-interactive`, `run-ac`, `verify-outputs`)
+│   └── main.py             # Entrypoint (`gui`, `serve`, `send`, `detect-type`, `extract-pdf`, `generate-tests`, `setup-checker`, `setup-interactive`, `setup-comm`, `setup-output-only`, `run-ac`, `verify-outputs`)
 ├── pc2_bridge/             # Separated PC^2 contest/judge automation package
 │   ├── models.py           # `SubmissionSpec`, `PC2RunResult`, `resolve_pc2_dir`, language mapping
-│   ├── cdp.py              # Standard & interactive Contest Data Package (CDP) builder
-│   ├── validator.py        # Custom validator runner & live CLICS interactive stdio judge (`42=AC, 43=WA`)
+│   ├── cdp.py              # Standard, custom checker & interactive Contest Data Package (CDP) builder
+│   ├── validator.py        # CLICS special-judge, communication & interactive stdio runner (`42=AC, 43=WA`)
 │   ├── runner.py           # Sequential PC^2 server/auto-judge runner & CLI facade
 │   └── __main__.py         # Standalone PC^2 CLI (`python -m pc2_bridge`)
 ├── config.json             # Local config (API key, model, bridge host/port)
 ├── config.example.json     # Safe config template
 ├── prompts/                # AI prompt templates (Antigravity SDK)
+│   ├── communication_runner.md
+│   ├── custom_checker.md
 │   ├── detect_problem_type.md
+│   ├── extract_pdf_statement.md
 │   ├── generate_standard_tests.md
 │   ├── interactive_validator.md
+│   ├── output_only.md
 │   ├── problem_chat.md
 │   ├── update_generator.md
 │   └── README.md

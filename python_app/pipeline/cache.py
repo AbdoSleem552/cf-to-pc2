@@ -90,6 +90,12 @@ def _infer_disk_cache(prob_dir: Path, _prob: DetectedProblem) -> dict[str, Any]:
             ptype = str(pt_data.get("problem_type") or "unknown")
             tag = " [INTERACTIVE]" if pt_data.get("is_interactive") else ""
             detail = f"{ptype}{tag}"
+            if pt_data.get("extracted_from_pdf") and (prob_dir / "statement.md").is_file():
+                steps["pdf_extract"] = {
+                    "status": "done",
+                    "detail": f"Extracted {ptype} statement from PDF",
+                    "duration_ms": 0,
+                }
         except (OSError, json.JSONDecodeError):
             pass
         steps["detect_type"] = {"status": "done", "detail": detail, "duration_ms": 0}
@@ -196,39 +202,43 @@ def _infer_disk_cache(prob_dir: Path, _prob: DetectedProblem) -> dict[str, Any]:
             pass
         steps[step_key] = {"status": "done", "detail": detail, "duration_ms": 0}
 
-    val_file = prob_dir / "interactive" / "validator.py"
-    igen_file = prob_dir / "interactive" / "generator.py"
-    if val_file.is_file() and igen_file.is_file() and inputs_dir.is_dir():
-        in_files = sorted(p.name for p in inputs_dir.glob("*.in") if p.is_file())
-        if in_files:
-            saved_files.extend(["interactive/generator.py", "interactive/validator.py"])
-            steps["interactive_setup"] = {
-                "status": "done",
-                "detail": f"Validator + {len(in_files)} interactive input(s)",
-                "duration_ms": 0,
-            }
-
-    for fname, step_key, prefix_lbl in (
-        ("ac_summary.json", "interactive_test_ac", "AC"),
-        ("wrong_summary.json", "interactive_test_wrong", "Wrong"),
-    ):
-        isum = prob_dir / "interactive" / fname
-        if isum.is_file():
-            saved_files.append(f"interactive/{fname}")
-            detail = f"Cached interactive {prefix_lbl} runs"
-            try:
-                idata = json.loads(isum.read_text(encoding="utf-8"))
-                matched = int(idata.get("matched_count", 0))
-                total = int(idata.get("checked_count", 0))
-                warn_cnt = int(idata.get("warning_count", 0))
-                detail = (
-                    f"{matched}/{total} {prefix_lbl} passed, {warn_cnt} warning(s)"
-                    if warn_cnt
-                    else f"{matched}/{total} {prefix_lbl} matched"
-                )
-            except (OSError, json.JSONDecodeError, TypeError, ValueError):
-                pass
-            steps[step_key] = {"status": "done", "detail": detail, "duration_ms": 0}
+    scripted_modes: tuple[tuple[str, str, str, str, str, str, str], ...] = (
+        ("interactive", "generator.py", "validator.py", "interactive_setup", "interactive_test_ac", "interactive_test_wrong", "Interactive"),
+        ("custom_checker", "generator.py", "checker.py", "checker_setup", "checker_test_ac", "checker_test_wrong", "Checker"),
+        ("communication", "generator.py", "harness.py", "comm_setup", "comm_test_ac", "comm_test_wrong", "Comm"),
+        ("output_only", "extractor.py", "checker.py", "output_only_setup", "output_only_test_ac", "output_only_test_wrong", "Out-Only"),
+    )
+    for subdir, pfile, jfile, setup_k, ac_k, wr_k, lbl in scripted_modes:
+        if (prob_dir / subdir / jfile).is_file() and (prob_dir / subdir / pfile).is_file() and inputs_dir.is_dir():
+            in_files = sorted(p.name for p in inputs_dir.glob("*.in") if p.is_file())
+            if in_files:
+                saved_files.extend([f"{subdir}/{pfile}", f"{subdir}/{jfile}"])
+                steps[setup_k] = {
+                    "status": "done",
+                    "detail": f"{jfile} + {len(in_files)} {lbl.lower()} input(s)",
+                    "duration_ms": 0,
+                }
+        for fname, step_key, prefix_lbl in (
+            ("ac_summary.json", ac_k, "AC"),
+            ("wrong_summary.json", wr_k, "Wrong"),
+        ):
+            isum = prob_dir / subdir / fname
+            if isum.is_file():
+                saved_files.append(f"{subdir}/{fname}")
+                detail = f"Cached {lbl} {prefix_lbl} runs"
+                try:
+                    idata = json.loads(isum.read_text(encoding="utf-8"))
+                    matched = int(idata.get("matched_count", 0))
+                    total = int(idata.get("checked_count", 0))
+                    warn_cnt = int(idata.get("warning_count", 0))
+                    detail = (
+                        f"{matched}/{total} {prefix_lbl} passed, {warn_cnt} warning(s)"
+                        if warn_cnt
+                        else f"{matched}/{total} {prefix_lbl} matched"
+                    )
+                except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                    pass
+                steps[step_key] = {"status": "done", "detail": detail, "duration_ms": 0}
 
     if not steps:
         return {}
@@ -399,22 +409,37 @@ def is_cached_step_valid(
             return True
         bucket = check_bucket_map[step_key]
         return (prob_dir / "check_outputs" / bucket / "summary.json").is_file()
-    if step_key == "interactive_setup":
+    if step_key == "pdf_extract":
         if status == "skipped":
             return True
-        inputs_dir = prob_dir / "inputs"
-        return (
-            (prob_dir / "interactive" / "validator.py").is_file()
-            and (prob_dir / "interactive" / "generator.py").is_file()
-            and inputs_dir.is_dir()
-            and any(inputs_dir.glob("*.in"))
-        )
-    if step_key == "interactive_test_ac":
+        return (prob_dir / "statement.md").is_file() and (
+            prob_dir / "problem_type.json"
+        ).is_file()
+    scripted_cache_map: dict[str, tuple[str, str, str | None]] = {
+        "interactive_setup": ("interactive", "validator.py", "generator.py"),
+        "interactive_test_ac": ("interactive", "ac_summary.json", None),
+        "interactive_test_wrong": ("interactive", "wrong_summary.json", None),
+        "checker_setup": ("custom_checker", "checker.py", "generator.py"),
+        "checker_test_ac": ("custom_checker", "ac_summary.json", None),
+        "checker_test_wrong": ("custom_checker", "wrong_summary.json", None),
+        "comm_setup": ("communication", "harness.py", "generator.py"),
+        "comm_test_ac": ("communication", "ac_summary.json", None),
+        "comm_test_wrong": ("communication", "wrong_summary.json", None),
+        "output_only_setup": ("output_only", "checker.py", "extractor.py"),
+        "output_only_test_ac": ("output_only", "ac_summary.json", None),
+        "output_only_test_wrong": ("output_only", "wrong_summary.json", None),
+    }
+    if step_key in scripted_cache_map:
         if status == "skipped":
             return True
-        return (prob_dir / "interactive" / "ac_summary.json").is_file()
-    if step_key == "interactive_test_wrong":
-        if status == "skipped":
-            return True
-        return (prob_dir / "interactive" / "wrong_summary.json").is_file()
+        subdir, req_a, req_b = scripted_cache_map[step_key]
+        if req_b is not None:
+            inputs_dir = prob_dir / "inputs"
+            return (
+                (prob_dir / subdir / req_a).is_file()
+                and (prob_dir / subdir / req_b).is_file()
+                and inputs_dir.is_dir()
+                and any(inputs_dir.glob("*.in"))
+            )
+        return (prob_dir / subdir / req_a).is_file()
     return True

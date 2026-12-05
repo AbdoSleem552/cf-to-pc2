@@ -29,7 +29,7 @@ from .models import (
     ProblemFlowState,
     SkipStep,
     StepRecord,
-    is_interactive_problem_dir,
+    resolve_active_branch,
 )
 
 
@@ -37,25 +37,23 @@ def build_pipeline_edges(steps: list[PipelineStep]) -> list[PipelineEdge]:
     """Build directed forward/branch edges and feedback cycle edges for a step list."""
     edges: list[PipelineEdge] = []
     present = {s.key for s in steps}
-    has_branches = any(s.branch == "standard" for s in steps) and any(
-        s.branch == "interactive" for s in steps
-    )
+    branch_names: list[str] = []
+    for s in steps:
+        if s.branch and s.branch not in branch_names:
+            branch_names.append(s.branch)
+    has_branches = len(branch_names) >= 2
 
     if not has_branches:
         for src, dst in itertools.pairwise(steps):
             edges.append(PipelineEdge(source=src.key, target=dst.key, kind="next"))
     else:
         trunk: list[PipelineStep] = []
-        std_branch: list[PipelineStep] = []
-        int_branch: list[PipelineStep] = []
+        lanes: dict[str, list[PipelineStep]] = {name: [] for name in branch_names}
         tail: list[PipelineStep] = []
         seen_branch = False
         for s in steps:
-            if s.branch == "standard":
-                std_branch.append(s)
-                seen_branch = True
-            elif s.branch == "interactive":
-                int_branch.append(s)
+            if s.branch:
+                lanes[s.branch].append(s)
                 seen_branch = True
             elif not seen_branch:
                 trunk.append(s)
@@ -64,7 +62,8 @@ def build_pipeline_edges(steps: list[PipelineStep]) -> list[PipelineEdge]:
 
         for src, dst in itertools.pairwise(trunk):
             edges.append(PipelineEdge(source=src.key, target=dst.key, kind="next"))
-        for lane_name, lane in (("standard", std_branch), ("interactive", int_branch)):
+        for lane_name in branch_names:
+            lane = lanes[lane_name]
             if not lane:
                 continue
             if trunk:
@@ -82,10 +81,6 @@ def build_pipeline_edges(steps: list[PipelineStep]) -> list[PipelineEdge]:
                 edges.append(
                     PipelineEdge(source=lane[-1].key, target=tail[0].key, kind="next")
                 )
-        if not std_branch and not int_branch and trunk and tail:
-            edges.append(
-                PipelineEdge(source=trunk[-1].key, target=tail[0].key, kind="next")
-            )
         for src, dst in itertools.pairwise(tail):
             edges.append(PipelineEdge(source=src.key, target=dst.key, kind="next"))
 
@@ -93,8 +88,14 @@ def build_pipeline_edges(steps: list[PipelineStep]) -> list[PipelineEdge]:
         "check_wa": ("generate_tests", "WA passed"),
         "check_tle": ("generate_tests", "TLE passed"),
         "check_re": ("generate_tests", "RE passed"),
+        "checker_test_ac": ("checker_setup", "AC failed"),
+        "checker_test_wrong": ("checker_setup", "Wrong passed"),
         "interactive_test_ac": ("interactive_setup", "AC failed"),
         "interactive_test_wrong": ("interactive_setup", "Wrong passed"),
+        "comm_test_ac": ("comm_setup", "AC failed"),
+        "comm_test_wrong": ("comm_setup", "Wrong passed"),
+        "output_only_test_ac": ("output_only_setup", "AC failed"),
+        "output_only_test_wrong": ("output_only_setup", "Wrong passed"),
     }
     for step in steps:
         if step.cycle_targets:
@@ -137,13 +138,17 @@ def reset_downstream_for_cycle(
         prob_dir / "check_outputs" / "RE" / "summary.json",
         prob_dir / "interactive" / "ac_summary.json",
         prob_dir / "interactive" / "wrong_summary.json",
+        prob_dir / "custom_checker" / "ac_summary.json",
+        prob_dir / "custom_checker" / "wrong_summary.json",
+        prob_dir / "communication" / "ac_summary.json",
+        prob_dir / "communication" / "wrong_summary.json",
+        prob_dir / "output_only" / "ac_summary.json",
+        prob_dir / "output_only" / "wrong_summary.json",
     ]
     for stale in stale_files:
         stale.unlink(missing_ok=True)
 
-    active_branch = (
-        "interactive" if is_interactive_problem_dir(prob_dir) else "standard"
-    )
+    active_branch = resolve_active_branch(prob_dir)
     for idx in range(target_idx, len(steps)):
         rec = flow.steps[idx]
         step_def = steps[idx]
@@ -158,38 +163,40 @@ def reset_downstream_for_cycle(
 def cached_check_cycle_feedback(
     prob_dir: Path, step_key: str
 ) -> GraphTransition | None:
-    """Return a GraphTransition if a cached check/validator summary needs generator/validator repair."""
-    if step_key == "interactive_test_ac":
-        sum_file = prob_dir / "interactive" / "ac_summary.json"
+    """Return a GraphTransition if a cached check/validator summary needs generator/judge repair."""
+    scripted_specs: dict[str, tuple[str, str, bool, str]] = {
+        "interactive_test_ac": ("interactive", "interactive_setup", True, "Interactive"),
+        "interactive_test_wrong": ("interactive", "interactive_setup", False, "Interactive"),
+        "checker_test_ac": ("custom_checker", "checker_setup", True, "Custom Checker"),
+        "checker_test_wrong": ("custom_checker", "checker_setup", False, "Custom Checker"),
+        "comm_test_ac": ("communication", "comm_setup", True, "Communication"),
+        "comm_test_wrong": ("communication", "comm_setup", False, "Communication"),
+        "output_only_test_ac": ("output_only", "output_only_setup", True, "Output-Only"),
+        "output_only_test_wrong": ("output_only", "output_only_setup", False, "Output-Only"),
+    }
+    if step_key in scripted_specs:
+        subdir, setup_key, expect_ac, lbl = scripted_specs[step_key]
+        sum_name = "ac_summary.json" if expect_ac else "wrong_summary.json"
+        sum_file = prob_dir / subdir / sum_name
         if not sum_file.is_file():
             return None
         try:
             data = json.loads(sum_file.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return None
-        failed = [
-            item
-            for item in (data.get("solutions") or [])
-            if not item.get("matched")
-        ]
-        if not failed:
-            return None
-        names = ", ".join(str(x.get("solution") or "") for x in failed)
-        return GraphTransition(
-            detail=f"{data.get('matched_count', 0)}/{data.get('checked_count', 0)} AC passed",
-            jump_to="interactive_setup",
-            reason=f"Interactive AC failed cached validator: {names}",
-            feedback={"mode": "ac_failed", "solutions": failed},
-        )
-
-    if step_key == "interactive_test_wrong":
-        sum_file = prob_dir / "interactive" / "wrong_summary.json"
-        if not sum_file.is_file():
-            return None
-        try:
-            data = json.loads(sum_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return None
+        if expect_ac:
+            failed = [
+                item for item in (data.get("solutions") or []) if not item.get("matched")
+            ]
+            if not failed:
+                return None
+            names = ", ".join(str(x.get("solution") or "") for x in failed)
+            return GraphTransition(
+                detail=f"{data.get('matched_count', 0)}/{data.get('checked_count', 0)} AC passed",
+                jump_to=setup_key,
+                reason=f"{lbl} AC failed cached judge: {names}",
+                feedback={"mode": "ac_failed", "solutions": failed},
+            )
         escaping = [
             item
             for item in (data.get("solutions") or [])
@@ -200,8 +207,8 @@ def cached_check_cycle_feedback(
         names = ", ".join(str(x.get("solution") or "") for x in escaping)
         return GraphTransition(
             detail=f"{data.get('matched_count', 0)}/{data.get('checked_count', 0)} Wrong rejected",
-            jump_to="interactive_setup",
-            reason=f"Wrong solution(s) passed interactive validator (42): {names}",
+            jump_to=setup_key,
+            reason=f"Wrong solution(s) passed cached {lbl} judge (42): {names}",
             feedback={"mode": "wrong_passed", "solutions": escaping},
         )
 
@@ -475,11 +482,7 @@ async def execute_problem_steps(
         step = steps[step_idx]
         record = flow.steps[step_idx]
 
-        active_branch = (
-            "interactive"
-            if is_interactive_problem_dir(flow.output_dir)
-            else "standard"
-        )
+        active_branch = resolve_active_branch(flow.output_dir)
         if step.branch and step.branch != active_branch:
             record.status = "skipped"
             record.detail = f"Inactive branch ({active_branch} path)"
@@ -638,11 +641,7 @@ async def execute_problem_steps(
                 raise
             break
 
-        post_branch = (
-            "interactive"
-            if is_interactive_problem_dir(flow.output_dir)
-            else "standard"
-        )
+        post_branch = resolve_active_branch(flow.output_dir)
         nxt_key = _next_active_key(step_idx, post_branch)
         flow.active_edge = (step.key, nxt_key) if nxt_key else None
         emit_prob()

@@ -226,14 +226,49 @@ class PipelineStep:
     branch: str = ""  # "" | "standard" | "interactive"
 
 
-def is_interactive_problem_dir(prob_dir: Path) -> bool:
-    """Return True when `problem_type.json` marks the problem as interactive."""
+def resolve_active_branch(prob_dir: Path) -> str:
+    """Resolve the active execution branch ('interactive' | 'custom_checker' | 'communication' | 'output_only' | 'standard')."""
     pt_file = prob_dir / "problem_type.json"
     if not pt_file.is_file():
-        return False
+        return "standard"
     try:
         data = json.loads(pt_file.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return False
-    ptype = str(data.get("problem_type") or "").lower()
-    return bool(data.get("is_interactive")) or ptype == "interactive"
+        return "standard"
+    ptype = str(data.get("problem_type") or "standard").strip().lower()
+    checker = str(data.get("checker_type") or "").strip().lower()
+    if bool(data.get("is_interactive")) or ptype == "interactive" or checker == "custom_interactor":
+        return "interactive"
+    if ptype == "custom_checker" or checker == "any_valid_answer":
+        return "custom_checker"
+    if ptype == "communication":
+        return "communication"
+    if ptype == "output_only":
+        return "output_only"
+    return "standard"
+
+
+def is_interactive_problem_dir(prob_dir: Path) -> bool:
+    """Return True when `problem_type.json` marks the problem as interactive."""
+    return resolve_active_branch(prob_dir) == "interactive"
+
+
+def is_pdf_only_problem_dir(prob_dir: Path) -> bool:
+    """Return True when `problem_type.json` indicates `pdf_only` or statement.md is empty with PDFs present."""
+    pt_file = prob_dir / "problem_type.json"
+    if pt_file.is_file():
+        try:
+            data = json.loads(pt_file.read_text(encoding="utf-8"))
+            if str(data.get("problem_type") or "").strip().lower() == "pdf_only":
+                return True
+        except (OSError, json.JSONDecodeError):
+            pass
+    stmt = prob_dir / "statement.md"
+    has_stmt = stmt.is_file() and bool(
+        stmt.read_text(encoding="utf-8", errors="replace").strip()
+    )
+    has_pdfs = any(
+        root.is_dir() and any(root.glob("*.pdf"))
+        for root in (prob_dir / "attachments", prob_dir.parent / "attachments")
+    )
+    return (not has_stmt) and has_pdfs

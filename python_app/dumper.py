@@ -39,9 +39,11 @@ from .pipeline import (
     is_cached_step_valid,
     is_cf_host_url,
     is_interactive_problem_dir,
+    is_pdf_only_problem_dir,
     load_problem_step_cache,
     merge_statement,
     reset_downstream_for_cycle,
+    resolve_active_branch,
     save_problem_step_cache,
 )
 from .server import CodeforcesBridgeServer
@@ -63,7 +65,9 @@ __all__ = [
     "_is_cached_step_valid",
     "clear_contest_step_cache",
     "is_interactive_problem_dir",
+    "is_pdf_only_problem_dir",
     "load_problem_step_cache",
+    "resolve_active_branch",
     "save_problem_step_cache",
 ]
 

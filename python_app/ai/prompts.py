@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .code_extract import extract_local_pdf_text
+
 
 def _append_problem_sections(
     parts: list[str],
@@ -169,28 +171,35 @@ def build_generator_update_message(
     return "\n\n".join(parts)
 
 
-def build_interactive_validator_message(
+def _build_dual_script_message(
     problem_dir: Path,
+    *,
+    intro: str,
+    subdir_name: str,
+    primary_filename: str,
+    judge_filename: str,
+    fix_ac_msg: str,
+    fix_wrong_msg: str,
     feedback: dict[str, Any] | None = None,
 ) -> str:
-    """Build user prompt message for generating or repairing interactive generator + PC^2 validator."""
-    parts: list[str] = [
-        f"Build/update PC^2 interactive test generator.py and CLICS validator.py for: {problem_dir}"
-    ]
+    """Shared prompt builder for two-script PC^2 problem modes (interactive, custom_checker, communication, output_only)."""
+    parts: list[str] = [f"{intro}: {problem_dir}"]
     _append_problem_sections(
         parts, problem_dir, include_type=True, include_samples=True
     )
 
     if feedback:
-        old_gen = problem_dir / "interactive" / "generator.py"
-        old_val = problem_dir / "interactive" / "validator.py"
-        if old_gen.is_file():
+        old_primary = problem_dir / subdir_name / primary_filename
+        old_judge = problem_dir / subdir_name / judge_filename
+        if old_primary.is_file():
             parts.append(
-                f"## Existing interactive/generator.py\n```python\n{old_gen.read_text(encoding='utf-8').rstrip()}\n```"
+                f"## Existing {subdir_name}/{primary_filename}\n```python\n"
+                f"{old_primary.read_text(encoding='utf-8').rstrip()}\n```"
             )
-        if old_val.is_file():
+        if old_judge.is_file():
             parts.append(
-                f"## Existing interactive/validator.py\n```python\n{old_val.read_text(encoding='utf-8').rstrip()}\n```"
+                f"## Existing {subdir_name}/{judge_filename}\n```python\n"
+                f"{old_judge.read_text(encoding='utf-8').rstrip()}\n```"
             )
 
         mode = str(feedback.get("mode") or "")
@@ -208,18 +217,107 @@ def build_interactive_validator_message(
                 )[:9000]
             fb_blocks.append(
                 f"### {sol_name} (verdict: `{verdict_line}`)\n"
-                + (f"Validator feedback: `{judge_msg}`\n" if judge_msg else "")
+                + (f"Judge feedback: `{judge_msg}`\n" if judge_msg else "")
                 + f"```\n{src.rstrip()}\n```"
             )
         header = (
-            "## REPAIR REQUIRED: Valid AC solution(s) failed against validator.py!\n"
-            "Fix protocol/flush/range bugs in `validator.py` so ALL valid AC solutions exit 42."
+            f"## Cycle Repair Feedback: Valid AC solution(s) failed!\n{fix_ac_msg}"
             if mode == "ac_failed"
-            else "## REPAIR REQUIRED: Wrong solution(s) passed with exit code 42 (Yes)!\n"
-            "Update `generator.py` and/or `validator.py` so these solutions are rejected (exit 43 / TLE / RE)."
+            else f"## Cycle Repair Feedback: Wrong solution(s) passed (exit 42)!\n{fix_wrong_msg}"
         )
         parts.append(header + "\n\n" + "\n\n".join(fb_blocks))
 
+    return "\n\n".join(parts)
+
+
+def build_interactive_validator_message(
+    problem_dir: Path,
+    feedback: dict[str, Any] | None = None,
+) -> str:
+    """Build user prompt message for generating or repairing interactive generator + PC^2 validator."""
+    return _build_dual_script_message(
+        problem_dir,
+        intro="Build/update PC^2 interactive test generator.py and CLICS validator.py for",
+        subdir_name="interactive",
+        primary_filename="generator.py",
+        judge_filename="validator.py",
+        fix_ac_msg="Fix protocol/flush/range bugs in `validator.py` so ALL valid AC solutions exit 42.",
+        fix_wrong_msg="Update `generator.py` and/or `validator.py` so wrong solutions are rejected (exit 43 / TLE / RE).",
+        feedback=feedback,
+    )
+
+
+def build_custom_checker_message(
+    problem_dir: Path,
+    feedback: dict[str, Any] | None = None,
+) -> str:
+    """Build prompt message for multi-valid-answer (`custom_checker`) generator + CLICS output checker."""
+    return _build_dual_script_message(
+        problem_dir,
+        intro="Build/update PC^2 special-judge test generator.py and CLICS output checker.py for",
+        subdir_name="custom_checker",
+        primary_filename="generator.py",
+        judge_filename="checker.py",
+        fix_ac_msg="Fix overly strict checks in `checker.py` so ALL valid AC outputs are accepted with exit 42.",
+        fix_wrong_msg="Update `generator.py` and/or tighten `checker.py` validation so invalid solutions fail (exit 43 / TLE / RE).",
+        feedback=feedback,
+    )
+
+
+def build_communication_runner_message(
+    problem_dir: Path,
+    feedback: dict[str, Any] | None = None,
+) -> str:
+    """Build prompt message for two-run/multi-pass `communication` generator + judge harness."""
+    return _build_dual_script_message(
+        problem_dir,
+        intro="Build/update PC^2 communication test generator.py and two-pass judge harness.py for",
+        subdir_name="communication",
+        primary_filename="generator.py",
+        judge_filename="harness.py",
+        fix_ac_msg="Fix encoding/decoding protocol framing in `harness.py` so valid AC solutions exit 42.",
+        fix_wrong_msg="Strengthen `generator.py` and/or `harness.py` checks so wrong submissions fail with exit 43.",
+        feedback=feedback,
+    )
+
+
+def build_output_only_message(
+    problem_dir: Path,
+    feedback: dict[str, Any] | None = None,
+) -> str:
+    """Build prompt message for `output_only` fixed input extractor + CLICS output checker."""
+    return _build_dual_script_message(
+        problem_dir,
+        intro="Build/update PC^2 output-only fixed input extractor.py and CLICS output checker.py for",
+        subdir_name="output_only",
+        primary_filename="extractor.py",
+        judge_filename="checker.py",
+        fix_ac_msg="Fix input extraction or `checker.py` validation so valid AC outputs exit 42.",
+        fix_wrong_msg="Tighten `extractor.py` and/or `checker.py` so invalid outputs exit 43.",
+        feedback=feedback,
+    )
+
+
+def build_pdf_extract_message(problem_dir: Path) -> str:
+    """Build prompt message with contest PDF attachment text for extracting `pdf_only` problems."""
+    parts: list[str] = [
+        f"Extract the statement, limits, samples, and true problem type for the problem in: {problem_dir}"
+    ]
+    _append_problem_sections(parts, problem_dir, include_extras=True, include_type=True)
+
+    pdf_candidates: list[Path] = []
+    for root in (problem_dir / "attachments", problem_dir.parent / "attachments"):
+        if root.is_dir():
+            pdf_candidates.extend(sorted(root.glob("*.pdf")))
+
+    if pdf_candidates:
+        for pdf_p in pdf_candidates[:3]:
+            extracted = extract_local_pdf_text(pdf_p, max_chars=22000)
+            parts.append(f"## PDF Attachment: {pdf_p.name}\n```text\n{extracted}\n```")
+    else:
+        parts.append("No local *.pdf attachment files were found alongside this problem directory.")
+
+    parts.append("Return ONLY valid JSON following the extract_pdf_statement schema.")
     return "\n\n".join(parts)
 
 
@@ -244,17 +342,29 @@ def build_problem_chat_message(
         )
 
     if "generator" in keys:
-        for rel in ("generator.py", "interactive/generator.py"):
+        for rel in (
+            "generator.py",
+            "interactive/generator.py",
+            "custom_checker/generator.py",
+            "communication/generator.py",
+            "output_only/extractor.py",
+        ):
             gen_p = problem_dir / rel
             if gen_p.is_file():
                 src = gen_p.read_text(encoding="utf-8", errors="replace")[:9000]
                 parts.append(f"## {rel}\n```python\n{src.rstrip()}\n```")
 
     if "validator" in keys:
-        val_p = problem_dir / "interactive" / "validator.py"
-        if val_p.is_file():
-            src = val_p.read_text(encoding="utf-8", errors="replace")[:9000]
-            parts.append(f"## interactive/validator.py\n```python\n{src.rstrip()}\n```")
+        for rel in (
+            "interactive/validator.py",
+            "custom_checker/checker.py",
+            "communication/harness.py",
+            "output_only/checker.py",
+        ):
+            val_p = problem_dir / rel
+            if val_p.is_file():
+                src = val_p.read_text(encoding="utf-8", errors="replace")[:9000]
+                parts.append(f"## {rel}\n```python\n{src.rstrip()}\n```")
 
     if "solutions" in keys:
         sol_root = problem_dir / "solutions"
@@ -278,6 +388,12 @@ def build_problem_chat_message(
             "check_outputs/RE/summary.json",
             "interactive/ac_summary.json",
             "interactive/wrong_summary.json",
+            "custom_checker/ac_summary.json",
+            "custom_checker/wrong_summary.json",
+            "communication/ac_summary.json",
+            "communication/wrong_summary.json",
+            "output_only/ac_summary.json",
+            "output_only/wrong_summary.json",
         )
         for rel in report_candidates:
             rfile = problem_dir / rel

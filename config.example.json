@@ -22,6 +22,7 @@
   "download_images": true,
   "use_cache": true,
   "enable_ai_detect_type": true,
+  "enable_pdf_extract": true,
   "enable_ai_generate_tests": true,
   "enable_dump_solutions": true,
   "enable_run_ac_pc2": true,
@@ -29,5 +30,8 @@
   "enable_check_wa": true,
   "enable_check_tle": true,
   "enable_check_re": true,
-  "enable_interactive_pipeline": true
+  "enable_custom_checker_pipeline": true,
+  "enable_interactive_pipeline": true,
+  "enable_communication_pipeline": true,
+  "enable_output_only_pipeline": true
 }

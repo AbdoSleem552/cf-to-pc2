@@ -1,7 +1,13 @@
 from .interactive import (
     run_interactive_bucket_check,
+    test_communication_ac_for_problem,
+    test_communication_wrong_for_problem,
+    test_custom_checker_ac_for_problem,
+    test_custom_checker_wrong_for_problem,
     test_interactive_ac_for_problem,
     test_interactive_wrong_for_problem,
+    test_output_only_ac_for_problem,
+    test_output_only_wrong_for_problem,
 )
 from .specs import (
     BUCKET_CHECK_SPECS,
@@ -33,7 +39,13 @@ __all__ = [
     "preview_text",
     "resolve_problem_verification_mode",
     "run_interactive_bucket_check",
+    "test_communication_ac_for_problem",
+    "test_communication_wrong_for_problem",
+    "test_custom_checker_ac_for_problem",
+    "test_custom_checker_wrong_for_problem",
     "test_interactive_ac_for_problem",
     "test_interactive_wrong_for_problem",
+    "test_output_only_ac_for_problem",
+    "test_output_only_wrong_for_problem",
     "verify_ac_outputs_for_problem",
 ]

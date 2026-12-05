@@ -259,28 +259,38 @@ def build_parser() -> argparse.ArgumentParser:
         chk_p.add_argument("--max", type=int, default=None, dest="max_solutions", help=f"Max {bucket_label} solutions to run")
         chk_p.add_argument("--pc2-dir", default=None, help="PC^2 install directory (overrides config.json / PC2_DIR)")
 
-    iset_p = sub.add_parser(
-        "setup-interactive",
-        help="Run prompts/interactive_validator.md to generate interactive/generator.py + PC^2 validator.py",
-    )
-    iset_p.add_argument("problem_dir", help="Path to dumped interactive problem folder")
-    iset_p.add_argument("--model", default=None, help="Model override (default: config.json / GEMINI_MODEL)")
+    for cmd_name, help_txt in (
+        ("setup-interactive", "Run prompts/interactive_validator.md -> interactive/generator.py + validator.py"),
+        ("setup-checker", "Run prompts/custom_checker.md -> custom_checker/generator.py + checker.py"),
+        ("setup-comm", "Run prompts/communication_runner.md -> communication/generator.py + harness.py"),
+        ("setup-output-only", "Run prompts/output_only.md -> output_only/extractor.py + checker.py"),
+        ("extract-pdf", "Run prompts/extract_pdf_statement.md for pdf_only problems"),
+    ):
+        sp = sub.add_parser(cmd_name, help=help_txt)
+        sp.add_argument("problem_dir", help="Path to dumped problem folder")
+        sp.add_argument("--model", default=None, help="Model override (default: config.json / GEMINI_MODEL)")
 
-    iac_p = sub.add_parser(
-        "test-interactive-ac",
-        help="Test dumped AC solutions against interactive/validator.py (expect exit 42)",
-    )
-    iac_p.add_argument("problem_dir", help="Path to dumped interactive problem folder")
-    iac_p.add_argument("--max-ac", type=int, default=None, help="Number of AC solutions to test (1..4)")
-    iac_p.add_argument("--pc2-dir", default=None, help="PC^2 install directory")
+    for cmd_name, help_txt in (
+        ("test-interactive-ac", "Test AC solutions against interactive/validator.py (expect exit 42)"),
+        ("test-checker-ac", "Test AC solutions against custom_checker/checker.py (expect exit 42)"),
+        ("test-comm-ac", "Test AC solutions against communication/harness.py (expect exit 42)"),
+        ("test-output-only-ac", "Test AC solutions against output_only/checker.py (expect exit 42)"),
+    ):
+        tac = sub.add_parser(cmd_name, help=help_txt)
+        tac.add_argument("problem_dir", help="Path to dumped problem folder")
+        tac.add_argument("--max-ac", type=int, default=None, help="Number of AC solutions to test (1..4)")
+        tac.add_argument("--pc2-dir", default=None, help="PC^2 install directory")
 
-    iwr_p = sub.add_parser(
-        "test-interactive-wrong",
-        help="Test dumped WA/TLE/RE solutions against interactive/validator.py (expect non-AC)",
-    )
-    iwr_p.add_argument("problem_dir", help="Path to dumped interactive problem folder")
-    iwr_p.add_argument("--max", type=int, default=None, dest="max_solutions", help="Max wrong solutions per bucket")
-    iwr_p.add_argument("--pc2-dir", default=None, help="PC^2 install directory")
+    for cmd_name, help_txt in (
+        ("test-interactive-wrong", "Test WA/TLE/RE solutions against interactive/validator.py (expect non-AC)"),
+        ("test-checker-wrong", "Test WA/TLE/RE solutions against custom_checker/checker.py (expect non-AC)"),
+        ("test-comm-wrong", "Test WA/TLE/RE solutions against communication/harness.py (expect non-AC)"),
+        ("test-output-only-wrong", "Test WA/TLE/RE solutions against output_only/checker.py (expect non-AC)"),
+    ):
+        twr = sub.add_parser(cmd_name, help=help_txt)
+        twr.add_argument("problem_dir", help="Path to dumped problem folder")
+        twr.add_argument("--max", type=int, default=None, dest="max_solutions", help="Max wrong solutions per bucket")
+        twr.add_argument("--pc2-dir", default=None, help="PC^2 install directory")
 
     return parser
 
@@ -427,15 +437,32 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
 
-    if args.command == "setup-interactive":
-        from python_app.ai_agent import generate_interactive_suite_with_ai
+    if args.command in {
+        "setup-interactive",
+        "setup-checker",
+        "setup-comm",
+        "setup-output-only",
+        "extract-pdf",
+    }:
+        from python_app.ai_agent import (
+            extract_pdf_statement_with_ai,
+            generate_communication_suite_with_ai,
+            generate_custom_checker_suite_with_ai,
+            generate_interactive_suite_with_ai,
+            generate_output_only_suite_with_ai,
+        )
         from python_app.dumper import SkipStep
 
+        setup_dispatch = {
+            "setup-interactive": generate_interactive_suite_with_ai,
+            "setup-checker": generate_custom_checker_suite_with_ai,
+            "setup-comm": generate_communication_suite_with_ai,
+            "setup-output-only": generate_output_only_suite_with_ai,
+            "extract-pdf": extract_pdf_statement_with_ai,
+        }
         try:
             result = asyncio.run(
-                generate_interactive_suite_with_ai(
-                    Path(args.problem_dir), model=args.model
-                )
+                setup_dispatch[args.command](Path(args.problem_dir), model=args.model)
             )
             print(json.dumps(result, indent=2, ensure_ascii=False))
             return 0
@@ -446,16 +473,32 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
 
-    if args.command == "test-interactive-ac":
+    if args.command in {
+        "test-interactive-ac",
+        "test-checker-ac",
+        "test-comm-ac",
+        "test-output-only-ac",
+    }:
         from python_app.dumper import SkipStep
-        from python_app.output_verifier import test_interactive_ac_for_problem
+        from python_app.output_verifier import (
+            test_communication_ac_for_problem,
+            test_custom_checker_ac_for_problem,
+            test_interactive_ac_for_problem,
+            test_output_only_ac_for_problem,
+        )
 
+        ac_dispatch = {
+            "test-interactive-ac": test_interactive_ac_for_problem,
+            "test-checker-ac": test_custom_checker_ac_for_problem,
+            "test-comm-ac": test_communication_ac_for_problem,
+            "test-output-only-ac": test_output_only_ac_for_problem,
+        }
         cfg = load_config()
         max_ac = cfg.max_ac_for_verify if args.max_ac is None else args.max_ac
         pc2_path = Path(args.pc2_dir).expanduser() if args.pc2_dir else None
         try:
             result = asyncio.run(
-                test_interactive_ac_for_problem(
+                ac_dispatch[args.command](
                     Path(args.problem_dir),
                     max_ac=max_ac,
                     pc2_dir=pc2_path,
@@ -472,14 +515,30 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
 
-    if args.command == "test-interactive-wrong":
+    if args.command in {
+        "test-interactive-wrong",
+        "test-checker-wrong",
+        "test-comm-wrong",
+        "test-output-only-wrong",
+    }:
         from python_app.dumper import SkipStep
-        from python_app.output_verifier import test_interactive_wrong_for_problem
+        from python_app.output_verifier import (
+            test_communication_wrong_for_problem,
+            test_custom_checker_wrong_for_problem,
+            test_interactive_wrong_for_problem,
+            test_output_only_wrong_for_problem,
+        )
 
+        wrong_dispatch = {
+            "test-interactive-wrong": test_interactive_wrong_for_problem,
+            "test-checker-wrong": test_custom_checker_wrong_for_problem,
+            "test-comm-wrong": test_communication_wrong_for_problem,
+            "test-output-only-wrong": test_output_only_wrong_for_problem,
+        }
         pc2_path = Path(args.pc2_dir).expanduser() if args.pc2_dir else None
         try:
             result = asyncio.run(
-                test_interactive_wrong_for_problem(
+                wrong_dispatch[args.command](
                     Path(args.problem_dir),
                     max_per_bucket=args.max_solutions,
                     pc2_dir=pc2_path,

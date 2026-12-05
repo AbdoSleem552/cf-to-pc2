@@ -674,6 +674,7 @@ def test_gui_branched_canvas_and_interactive_toggle(tmp_path: Path) -> None:
         default_keys = [s.key for s in app._extra_steps()]
         assert default_keys == [
             "detect_type",
+            "pdf_extract",
             "dump_solutions",
             "generate_tests",
             "run_ac_pc2",
@@ -681,20 +682,33 @@ def test_gui_branched_canvas_and_interactive_toggle(tmp_path: Path) -> None:
             "check_wa",
             "check_tle",
             "check_re",
+            "checker_setup",
+            "checker_test_ac",
+            "checker_test_wrong",
             "interactive_setup",
             "interactive_test_ac",
             "interactive_test_wrong",
+            "comm_setup",
+            "comm_test_ac",
+            "comm_test_wrong",
+            "output_only_setup",
+            "output_only_test_ac",
+            "output_only_test_wrong",
             "finish",
         ]
 
-        # Turn off PC^2 & interactive nodes and verify changes persist on disk
+        # Turn off optional nodes & special branches and verify changes persist on disk
         for key in (
+            "enable_pdf_extract",
             "enable_run_ac_pc2",
             "enable_verify_outputs",
             "enable_check_wa",
             "enable_check_tle",
             "enable_check_re",
+            "enable_custom_checker_pipeline",
             "enable_interactive_pipeline",
+            "enable_communication_pipeline",
+            "enable_output_only_pipeline",
         ):
             app._on_node_toggled(key, False)
         assert [s.key for s in app._extra_steps()] == [

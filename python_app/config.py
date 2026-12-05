@@ -13,6 +13,7 @@ _PLACEHOLDER_KEYS = {"", "YOUR_API_KEY", "YOUR_GEMINI_API_KEY", "PASTE_API_KEY_H
 
 PIPELINE_NODE_CONFIG_FIELDS: tuple[str, ...] = (
     "enable_ai_detect_type",
+    "enable_pdf_extract",
     "enable_ai_generate_tests",
     "enable_dump_solutions",
     "enable_run_ac_pc2",
@@ -20,7 +21,10 @@ PIPELINE_NODE_CONFIG_FIELDS: tuple[str, ...] = (
     "enable_check_wa",
     "enable_check_tle",
     "enable_check_re",
+    "enable_custom_checker_pipeline",
     "enable_interactive_pipeline",
+    "enable_communication_pipeline",
+    "enable_output_only_pipeline",
 )
 
 DUMP_OPTION_CONFIG_FIELDS: tuple[str, ...] = (
@@ -76,6 +80,7 @@ class AppConfig:
     download_images: bool = True
     use_cache: bool = True
     enable_ai_detect_type: bool = True
+    enable_pdf_extract: bool = True
     enable_ai_generate_tests: bool = True
     enable_dump_solutions: bool = True
     enable_run_ac_pc2: bool = True
@@ -83,7 +88,10 @@ class AppConfig:
     enable_check_wa: bool = True
     enable_check_tle: bool = True
     enable_check_re: bool = True
+    enable_custom_checker_pipeline: bool = True
     enable_interactive_pipeline: bool = True
+    enable_communication_pipeline: bool = True
+    enable_output_only_pipeline: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -124,6 +132,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         download_images=_parse_bool(raw.get("download_images"), True),
         use_cache=_parse_bool(raw.get("use_cache"), True),
         enable_ai_detect_type=_parse_bool(raw.get("enable_ai_detect_type"), True),
+        enable_pdf_extract=_parse_bool(raw.get("enable_pdf_extract"), True),
         enable_ai_generate_tests=_parse_bool(raw.get("enable_ai_generate_tests"), True),
         enable_dump_solutions=_parse_bool(raw.get("enable_dump_solutions"), True),
         enable_run_ac_pc2=_parse_bool(raw.get("enable_run_ac_pc2"), True),
@@ -131,8 +140,17 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         enable_check_wa=_parse_bool(raw.get("enable_check_wa"), True),
         enable_check_tle=_parse_bool(raw.get("enable_check_tle"), True),
         enable_check_re=_parse_bool(raw.get("enable_check_re"), True),
+        enable_custom_checker_pipeline=_parse_bool(
+            raw.get("enable_custom_checker_pipeline"), True
+        ),
         enable_interactive_pipeline=_parse_bool(
             raw.get("enable_interactive_pipeline"), True
+        ),
+        enable_communication_pipeline=_parse_bool(
+            raw.get("enable_communication_pipeline"), True
+        ),
+        enable_output_only_pipeline=_parse_bool(
+            raw.get("enable_output_only_pipeline"), True
         ),
     )
 

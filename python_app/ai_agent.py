@@ -11,15 +11,21 @@ from typing import Any
 from .ai import (
     PROMPTS_DIR,
     ChatEventCallback,
+    build_communication_runner_message,
+    build_custom_checker_message,
     build_generator_update_message,
     build_interactive_validator_message,
+    build_output_only_message,
+    build_pdf_extract_message,
     build_problem_analysis_message,
     build_problem_chat_message,
     build_test_generator_message,
     collect_escaping_solutions_from_disk,
     extract_interactive_scripts,
     extract_json_object,
+    extract_local_pdf_text,
     extract_python_code,
+    extract_two_python_scripts,
     is_daily_quota_exhausted_error,
     is_transient_busy_error,
     list_prompts,
@@ -29,7 +35,7 @@ from .ai import (
 from .config import load_config, resolve_gemini_api_key, resolve_gemini_model
 from .dumper import PipelineStep, ProblemContext, SkipStep
 
-STANDARD_COMPATIBLE_TYPES = {"standard", "custom_checker", "float_tolerance"}
+STANDARD_COMPATIBLE_TYPES = {"standard", "float_tolerance"}
 
 _run_python_generator_file = run_python_generator_file
 
@@ -37,8 +43,12 @@ __all__ = [
     "PROMPTS_DIR",
     "STANDARD_COMPATIBLE_TYPES",
     "ChatEventCallback",
+    "build_communication_runner_message",
+    "build_custom_checker_message",
     "build_generator_update_message",
     "build_interactive_validator_message",
+    "build_output_only_message",
+    "build_pdf_extract_message",
     "build_problem_analysis_message",
     "build_problem_chat_message",
     "build_test_generator_message",
@@ -46,16 +56,26 @@ __all__ = [
     "detect_problem_type_with_ai",
     "extract_interactive_scripts",
     "extract_json_object",
+    "extract_local_pdf_text",
+    "extract_pdf_statement_with_ai",
     "extract_python_code",
+    "extract_two_python_scripts",
+    "generate_communication_suite_with_ai",
+    "generate_custom_checker_suite_with_ai",
     "generate_interactive_suite_with_ai",
+    "generate_output_only_suite_with_ai",
     "generate_standard_tests_with_ai",
     "is_daily_quota_exhausted_error",
     "is_transient_busy_error",
     "list_prompts",
     "load_prompt",
+    "make_checker_setup_pipeline_step",
+    "make_comm_setup_pipeline_step",
     "make_detect_type_pipeline_step",
     "make_generate_tests_pipeline_step",
     "make_interactive_setup_pipeline_step",
+    "make_output_only_setup_pipeline_step",
+    "make_pdf_extract_pipeline_step",
     "run_prompt_with_agent",
     "update_generator_with_ai",
 ]
@@ -359,6 +379,115 @@ async def _generate_and_run_script(
     raise last_error
 
 
+def _read_problem_type_info(problem_dir: Path) -> tuple[str, str, bool]:
+    pt_path = problem_dir / "problem_type.json"
+    if not pt_path.is_file():
+        return ("", "", False)
+    try:
+        pt_data = json.loads(pt_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ("", "", False)
+    ptype = str(pt_data.get("problem_type") or "").lower()
+    checker = str(pt_data.get("checker_type") or "").lower()
+    is_int = bool(pt_data.get("is_interactive")) or ptype == "interactive"
+    return (ptype, checker, is_int)
+
+
+async def _generate_dual_script_suite_with_ai(
+    problem_dir: Path,
+    *,
+    prompt_name: str,
+    subdir_name: str,
+    primary_filename: str,
+    judge_filename: str,
+    expected_mode_name: str,
+    mode_check: Callable[[str, str, bool], bool],
+    message_builder: Callable[[Path, dict[str, Any] | None], str],
+    feedback: dict[str, Any] | None = None,
+    api_key: str | None = None,
+    model: str | None = None,
+    prompts_dir: Path | None = None,
+    on_token: Callable[[str], None] | None = None,
+    on_chat_event: ChatEventCallback | None = None,
+    timeout_s: float = 60.0,
+    max_code_attempts: int = 3,
+) -> dict[str, Any]:
+    """Shared orchestrator for two-script PC^2 problem modes (interactive, custom_checker, communication, output_only)."""
+    ptype, checker, is_int = _read_problem_type_info(problem_dir)
+    if (ptype or checker or is_int) and not mode_check(ptype, checker, is_int):
+        raise SkipStep(f"Not a {expected_mode_name} problem (type={ptype or 'standard'})")
+
+    sub_dir = problem_dir / subdir_name
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    primary_path = sub_dir / primary_filename
+    judge_path = sub_dir / judge_filename
+    inputs_dir = problem_dir / "inputs"
+
+    base_msg = message_builder(problem_dir, feedback)
+    current_msg = base_msg
+    extra_kwargs: dict[str, Any] = {}
+    if on_chat_event is not None:
+        extra_kwargs["on_chat_event"] = on_chat_event
+
+    last_error: Exception | None = None
+    for attempt in range(1, max(1, max_code_attempts) + 1):
+        raw_output = await run_prompt_with_agent(
+            prompt_name,
+            current_msg,
+            workspace_dir=problem_dir,
+            api_key=api_key,
+            model=model,
+            allow_write=False,
+            prompts_dir=prompts_dir,
+            on_token=on_token,
+            **extra_kwargs,
+        )
+        try:
+            primary_code, judge_code = extract_two_python_scripts(
+                raw_output,
+                primary_name=primary_filename,
+                judge_name=judge_filename,
+            )
+            primary_path.write_text(primary_code, encoding="utf-8")
+            judge_path.write_text(judge_code, encoding="utf-8")
+            generated_files = await _run_python_generator_file(
+                primary_path,
+                inputs_dir,
+                problem_dir,
+                timeout_s=timeout_s,
+                clear_outputs_dir=problem_dir / "outputs",
+                on_chat_event=on_chat_event,
+            )
+            return {
+                "generator_path": str(primary_path),
+                "validator_path": str(judge_path),
+                "inputs_dir": str(inputs_dir),
+                "files": generated_files,
+                "count": len(generated_files),
+            }
+        except (ValueError, RuntimeError) as exc:
+            last_error = exc
+            if attempt >= max_code_attempts:
+                raise
+            if on_chat_event is not None:
+                on_chat_event(
+                    "retry",
+                    f"{expected_mode_name} scripts invalid ({exc}). Retrying ({attempt + 1}/{max_code_attempts})...",
+                    False,
+                )
+            prev_tail = raw_output.strip()[-1200:]
+            current_msg = (
+                f"{base_msg}\n\n"
+                "## Repair Required\n"
+                f"Previous response failed: {exc}\n"
+                f"Output TWO valid self-contained ```python``` fenced blocks: {primary_filename} and {judge_filename}.\n"
+                f"Previous output tail:\n{prev_tail}"
+            )
+
+    assert last_error is not None
+    raise last_error
+
+
 async def generate_interactive_suite_with_ai(
     problem_dir: Path,
     feedback: dict[str, Any] | None = None,
@@ -372,82 +501,225 @@ async def generate_interactive_suite_with_ai(
     max_code_attempts: int = 3,
 ) -> dict[str, Any]:
     """Generate/update `interactive/generator.py`, `interactive/validator.py`, and `inputs/*.in`."""
-    pt_path = problem_dir / "problem_type.json"
-    if pt_path.is_file():
-        try:
-            pt_data = json.loads(pt_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            pt_data = {}
-        ptype = str(pt_data.get("problem_type") or "").lower()
-        is_int = bool(pt_data.get("is_interactive")) or ptype == "interactive"
-        if pt_data and not is_int:
-            raise SkipStep(f"Not an interactive problem (type={ptype or 'standard'})")
+    return await _generate_dual_script_suite_with_ai(
+        problem_dir,
+        prompt_name="interactive_validator",
+        subdir_name="interactive",
+        primary_filename="generator.py",
+        judge_filename="validator.py",
+        expected_mode_name="interactive",
+        mode_check=lambda ptype, checker, is_int: is_int or ptype == "interactive" or checker == "custom_interactor",
+        message_builder=build_interactive_validator_message,
+        feedback=feedback,
+        api_key=api_key,
+        model=model,
+        prompts_dir=prompts_dir,
+        on_token=on_token,
+        on_chat_event=on_chat_event,
+        timeout_s=timeout_s,
+        max_code_attempts=max_code_attempts,
+    )
 
-    inter_dir = problem_dir / "interactive"
-    inter_dir.mkdir(parents=True, exist_ok=True)
-    generator_path = inter_dir / "generator.py"
-    validator_path = inter_dir / "validator.py"
-    inputs_dir = problem_dir / "inputs"
 
-    base_msg = build_interactive_validator_message(problem_dir, feedback=feedback)
-    current_msg = base_msg
+async def generate_custom_checker_suite_with_ai(
+    problem_dir: Path,
+    feedback: dict[str, Any] | None = None,
+    *,
+    api_key: str | None = None,
+    model: str | None = None,
+    prompts_dir: Path | None = None,
+    on_token: Callable[[str], None] | None = None,
+    on_chat_event: ChatEventCallback | None = None,
+    timeout_s: float = 60.0,
+    max_code_attempts: int = 3,
+) -> dict[str, Any]:
+    """Generate/update `custom_checker/generator.py`, `custom_checker/checker.py`, and `inputs/*.in`."""
+    return await _generate_dual_script_suite_with_ai(
+        problem_dir,
+        prompt_name="custom_checker",
+        subdir_name="custom_checker",
+        primary_filename="generator.py",
+        judge_filename="checker.py",
+        expected_mode_name="custom_checker",
+        mode_check=lambda ptype, checker, is_int: (not is_int) and (
+            ptype == "custom_checker" or checker == "any_valid_answer"
+        ),
+        message_builder=build_custom_checker_message,
+        feedback=feedback,
+        api_key=api_key,
+        model=model,
+        prompts_dir=prompts_dir,
+        on_token=on_token,
+        on_chat_event=on_chat_event,
+        timeout_s=timeout_s,
+        max_code_attempts=max_code_attempts,
+    )
+
+
+async def generate_communication_suite_with_ai(
+    problem_dir: Path,
+    feedback: dict[str, Any] | None = None,
+    *,
+    api_key: str | None = None,
+    model: str | None = None,
+    prompts_dir: Path | None = None,
+    on_token: Callable[[str], None] | None = None,
+    on_chat_event: ChatEventCallback | None = None,
+    timeout_s: float = 60.0,
+    max_code_attempts: int = 3,
+) -> dict[str, Any]:
+    """Generate/update `communication/generator.py`, `communication/harness.py`, and `inputs/*.in`."""
+    return await _generate_dual_script_suite_with_ai(
+        problem_dir,
+        prompt_name="communication_runner",
+        subdir_name="communication",
+        primary_filename="generator.py",
+        judge_filename="harness.py",
+        expected_mode_name="communication",
+        mode_check=lambda ptype, _checker, _is_int: ptype == "communication",
+        message_builder=build_communication_runner_message,
+        feedback=feedback,
+        api_key=api_key,
+        model=model,
+        prompts_dir=prompts_dir,
+        on_token=on_token,
+        on_chat_event=on_chat_event,
+        timeout_s=timeout_s,
+        max_code_attempts=max_code_attempts,
+    )
+
+
+async def generate_output_only_suite_with_ai(
+    problem_dir: Path,
+    feedback: dict[str, Any] | None = None,
+    *,
+    api_key: str | None = None,
+    model: str | None = None,
+    prompts_dir: Path | None = None,
+    on_token: Callable[[str], None] | None = None,
+    on_chat_event: ChatEventCallback | None = None,
+    timeout_s: float = 60.0,
+    max_code_attempts: int = 3,
+) -> dict[str, Any]:
+    """Generate/update `output_only/extractor.py`, `output_only/checker.py`, and `inputs/*.in`."""
+    return await _generate_dual_script_suite_with_ai(
+        problem_dir,
+        prompt_name="output_only",
+        subdir_name="output_only",
+        primary_filename="extractor.py",
+        judge_filename="checker.py",
+        expected_mode_name="output_only",
+        mode_check=lambda ptype, _checker, _is_int: ptype == "output_only",
+        message_builder=build_output_only_message,
+        feedback=feedback,
+        api_key=api_key,
+        model=model,
+        prompts_dir=prompts_dir,
+        on_token=on_token,
+        on_chat_event=on_chat_event,
+        timeout_s=timeout_s,
+        max_code_attempts=max_code_attempts,
+    )
+
+
+async def extract_pdf_statement_with_ai(
+    problem_dir: Path,
+    *,
+    api_key: str | None = None,
+    model: str | None = None,
+    prompts_dir: Path | None = None,
+    on_token: Callable[[str], None] | None = None,
+    on_chat_event: ChatEventCallback | None = None,
+) -> dict[str, Any]:
+    """Extract statement.md, samples, and true problem_type.json from contest PDF attachments."""
+    ptype, _checker, _is_int = _read_problem_type_info(problem_dir)
+    stmt_file = problem_dir / "statement.md"
+    has_pdfs = any(
+        root.is_dir() and any(root.glob("*.pdf"))
+        for root in (problem_dir / "attachments", problem_dir.parent / "attachments")
+    )
+    if ptype != "pdf_only" and stmt_file.is_file() and stmt_file.read_text(encoding="utf-8").strip():
+        raise SkipStep(f"Not a pdf_only problem (type={ptype or 'standard'})")
+    if ptype != "pdf_only" and not has_pdfs:
+        raise SkipStep("No contest PDF attachments found for extraction")
+
+    msg = build_pdf_extract_message(problem_dir)
     extra_kwargs: dict[str, Any] = {}
     if on_chat_event is not None:
         extra_kwargs["on_chat_event"] = on_chat_event
 
-    last_error: Exception | None = None
-    for attempt in range(1, max(1, max_code_attempts) + 1):
-        raw_output = await run_prompt_with_agent(
-            "interactive_validator",
-            current_msg,
-            workspace_dir=problem_dir,
-            api_key=api_key,
-            model=model,
-            allow_write=False,
-            prompts_dir=prompts_dir,
-            on_token=on_token,
-            **extra_kwargs,
-        )
-        try:
-            gen_code, val_code = extract_interactive_scripts(raw_output)
-            generator_path.write_text(gen_code, encoding="utf-8")
-            validator_path.write_text(val_code, encoding="utf-8")
-            generated_files = await _run_python_generator_file(
-                generator_path,
-                inputs_dir,
-                problem_dir,
-                timeout_s=timeout_s,
-                clear_outputs_dir=problem_dir / "outputs",
-                on_chat_event=on_chat_event,
-            )
-            return {
-                "generator_path": str(generator_path),
-                "validator_path": str(validator_path),
-                "inputs_dir": str(inputs_dir),
-                "files": generated_files,
-                "count": len(generated_files),
-            }
-        except (ValueError, RuntimeError) as exc:
-            last_error = exc
-            if attempt >= max_code_attempts:
-                raise
-            if on_chat_event is not None:
-                on_chat_event(
-                    "retry",
-                    f"Interactive generator/validator invalid ({exc}). Retrying ({attempt + 1}/{max_code_attempts})...",
-                    False,
-                )
-            prev_tail = raw_output.strip()[-1200:]
-            current_msg = (
-                f"{base_msg}\n\n"
-                "## Repair Required\n"
-                f"Previous response failed: {exc}\n"
-                "Output TWO valid self-contained ```python``` fenced blocks: generator.py and validator.py.\n"
-                f"Previous output tail:\n{prev_tail}"
-            )
+    raw_output = await run_prompt_with_agent(
+        "extract_pdf_statement",
+        msg,
+        workspace_dir=problem_dir,
+        api_key=api_key,
+        model=model,
+        allow_write=False,
+        prompts_dir=prompts_dir,
+        on_token=on_token,
+        **extra_kwargs,
+    )
+    parsed = extract_json_object(raw_output)
 
-    assert last_error is not None
-    raise last_error
+    stmt_md = str(parsed.get("statement_markdown") or "").strip()
+    if stmt_md:
+        stmt_file.write_text(stmt_md + "\n", encoding="utf-8")
+
+    saved_samples: list[str] = []
+    samples_raw = parsed.get("samples") or []
+    if isinstance(samples_raw, list) and samples_raw:
+        samples_dir = problem_dir / "samples"
+        samples_dir.mkdir(parents=True, exist_ok=True)
+        for s_idx, item in enumerate(samples_raw, start=1):
+            if not isinstance(item, dict):
+                continue
+            in_txt = str(item.get("input") or "")
+            out_txt = str(item.get("output") or "")
+            (samples_dir / f"sample_{s_idx}.in").write_text(in_txt, encoding="utf-8")
+            (samples_dir / f"sample_{s_idx}.ans").write_text(out_txt, encoding="utf-8")
+            saved_samples.extend([f"samples/sample_{s_idx}.in", f"samples/sample_{s_idx}.ans"])
+
+    new_ptype = str(parsed.get("problem_type") or "standard")
+    pt_path = problem_dir / "problem_type.json"
+    pt_payload: dict[str, Any] = {}
+    if pt_path.is_file():
+        try:
+            pt_payload = json.loads(pt_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            pt_payload = {}
+    pt_payload.update(
+        {
+            "problem_index": parsed.get("problem_index") or pt_payload.get("problem_index"),
+            "problem_name": parsed.get("problem_name") or pt_payload.get("problem_name"),
+            "problem_type": new_ptype,
+            "is_interactive": bool(parsed.get("is_interactive", new_ptype == "interactive")),
+            "has_multiple_test_cases": bool(parsed.get("has_multiple_test_cases", False)),
+            "checker_type": str(
+                parsed.get("checker_type") or pt_payload.get("checker_type") or "exact_token"
+            ),
+            "float_epsilon": parsed.get("float_epsilon", pt_payload.get("float_epsilon")),
+            "evidence": parsed.get("evidence") or pt_payload.get("evidence") or [],
+            "extracted_from_pdf": True,
+        }
+    )
+    pt_path.write_text(json.dumps(pt_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    pj_path = problem_dir / "problem.json"
+    if pj_path.is_file():
+        try:
+            pj = json.loads(pj_path.read_text(encoding="utf-8"))
+            if parsed.get("time_limit") and not pj.get("time_limit"):
+                pj["time_limit"] = parsed["time_limit"]
+            if parsed.get("memory_limit") and not pj.get("memory_limit"):
+                pj["memory_limit"] = parsed["memory_limit"]
+            if parsed.get("problem_name") and not pj.get("name"):
+                pj["name"] = parsed["problem_name"]
+            pj_path.write_text(json.dumps(pj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    parsed["saved_samples"] = saved_samples
+    return parsed
 
 
 async def generate_standard_tests_with_ai(
@@ -462,17 +734,11 @@ async def generate_standard_tests_with_ai(
     max_code_attempts: int = 3,
 ) -> dict[str, Any]:
     """Generate `generator.py` via AI and execute it to populate `<problem_dir>/inputs/*.in`."""
-    pt_path = problem_dir / "problem_type.json"
-    if pt_path.is_file():
-        try:
-            pt_data = json.loads(pt_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            pt_data = {}
-        ptype = str(pt_data.get("problem_type") or "standard").lower()
-        if pt_data.get("is_interactive") or (
-            ptype and ptype not in STANDARD_COMPATIBLE_TYPES
-        ):
-            raise SkipStep(f"Not a standard-input problem (type={ptype})")
+    ptype, checker, is_int = _read_problem_type_info(problem_dir)
+    if is_int or checker == "any_valid_answer" or (
+        ptype and ptype not in STANDARD_COMPATIBLE_TYPES
+    ):
+        raise SkipStep(f"Not a standard-input problem (type={ptype or checker})")
 
     base_msg = build_test_generator_message(problem_dir)
     return await _generate_and_run_script(
@@ -633,27 +899,26 @@ def make_generate_tests_pipeline_step(
     )
 
 
-def make_interactive_setup_pipeline_step(
+def _make_dual_script_setup_step(
     *,
-    api_key: str | None = None,
-    model: str | None = None,
-    prompts_dir: Path | None = None,
+    step_key: str,
+    step_label: str,
+    branch: str,
+    prompt_file: str,
+    subdir_name: str,
+    primary_filename: str,
+    judge_filename: str,
+    validation_mode: str,
+    runner: Callable[..., Any],
 ) -> PipelineStep:
-    """Create a PipelineStep for interactive problems (AI generator.py + PC^2 CLICS validator.py)."""
-
-    async def _step_interactive_setup(ctx: ProblemContext) -> str:
+    async def _step_fn(ctx: ProblemContext) -> str:
         if not (ctx.problem_dir / "statement.md").is_file() and not (
             ctx.problem_dir / "problem.json"
         ).is_file():
             raise SkipStep("No dumped statement files to inspect")
 
         def _forward_chat(role: str, text: str, append: bool) -> None:
-            ctx.emit_chat(
-                role,
-                text,
-                step_label="Interactive Gen & Validator (AI)",
-                append_to_last=append,
-            )
+            ctx.emit_chat(role, text, step_label=step_label, append_to_last=append)
 
         feedback = ctx.pending_cycle_feedback
         ctx.pending_cycle_feedback = None
@@ -665,36 +930,30 @@ def make_interactive_setup_pipeline_step(
             )
             ctx.emit_chat(
                 "retry",
-                f"Repairing interactive validator/generator ({mode}: {sols}) via prompts/interactive_validator.md",
-                step_label="Interactive Gen & Validator (AI)",
+                f"Repairing {branch} scripts ({mode}: {sols}) via prompts/{prompt_file}",
+                step_label=step_label,
                 force_emit=True,
             )
 
-        res = await generate_interactive_suite_with_ai(
-            ctx.problem_dir,
-            feedback=feedback,
-            api_key=api_key,
-            model=model,
-            prompts_dir=prompts_dir,
-            on_chat_event=_forward_chat,
-        )
+        res = await runner(ctx.problem_dir, feedback=feedback, on_chat_event=_forward_chat)
 
         from pc2_bridge import build_cdp
 
-        cdp_dir = ctx.problem_dir / "interactive" / "cdp" / "config"
-        val_path = Path(str(res["validator_path"]))
+        cdp_dir = ctx.problem_dir / subdir_name / "cdp" / "config"
+        judge_path = Path(str(res["validator_path"]))
         build_cdp(
             cdp_dir,
             ctx.problem_dir / "inputs",
             timeout_sec=5,
             allow_missing_ans=True,
-            interactive_validator=val_path,
+            interactive_validator=judge_path,
+            validation_mode=validation_mode,
         )
 
         for rel in (
-            "interactive/generator.py",
-            "interactive/validator.py",
-            "interactive/cdp/config/custom/problem.yaml",
+            f"{subdir_name}/{primary_filename}",
+            f"{subdir_name}/{judge_filename}",
+            f"{subdir_name}/cdp/config/custom/problem.yaml",
         ):
             if rel not in ctx.flow.saved_files:
                 ctx.flow.saved_files.append(rel)
@@ -704,18 +963,143 @@ def make_interactive_setup_pipeline_step(
                 ctx.flow.saved_files.append(rel)
 
         action_word = "Repaired" if feedback else "Built"
-        detail = f"{action_word} validator + {res['count']} interactive test(s)"
-        ctx.emit_chat(
-            "step",
-            detail,
-            step_label="Interactive Gen & Validator (AI)",
-            force_emit=True,
-        )
+        detail = f"{action_word} {judge_filename} + {res['count']} {branch} test(s)"
+        ctx.emit_chat("step", detail, step_label=step_label, force_emit=True)
         return detail
 
-    return PipelineStep(
-        "interactive_setup",
-        "Interactive Gen & Validator (AI)",
-        _step_interactive_setup,
+    return PipelineStep(step_key, step_label, _step_fn, branch=branch)
+
+
+def make_pdf_extract_pipeline_step(
+    *,
+    api_key: str | None = None,
+    model: str | None = None,
+    prompts_dir: Path | None = None,
+) -> PipelineStep:
+    """Create a trunk PipelineStep extracting statement & samples when `problem_type == 'pdf_only'`."""
+
+    async def _step_pdf_extract(ctx: ProblemContext) -> str:
+        def _forward_chat(role: str, text: str, append: bool) -> None:
+            ctx.emit_chat(
+                role, text, step_label="Extract PDF (AI)", append_to_last=append
+            )
+
+        res = await extract_pdf_statement_with_ai(
+            ctx.problem_dir,
+            api_key=api_key,
+            model=model,
+            prompts_dir=prompts_dir,
+            on_chat_event=_forward_chat,
+        )
+        for rel in ("statement.md", "problem_type.json", *(res.get("saved_samples") or [])):
+            if rel not in ctx.flow.saved_files:
+                ctx.flow.saved_files.append(rel)
+        detail = f"Extracted {res.get('problem_type', 'standard')} statement from PDF"
+        ctx.emit_chat("step", detail, step_label="Extract PDF (AI)", force_emit=True)
+        return detail
+
+    return PipelineStep("pdf_extract", "Extract PDF (AI)", _step_pdf_extract)
+
+
+def make_checker_setup_pipeline_step(
+    *,
+    api_key: str | None = None,
+    model: str | None = None,
+    prompts_dir: Path | None = None,
+) -> PipelineStep:
+    """Create a PipelineStep for multi-answer (`custom_checker`) generator.py + CLICS checker.py."""
+
+    async def _run(prob_dir: Path, **kw: Any) -> dict[str, Any]:
+        return await generate_custom_checker_suite_with_ai(
+            prob_dir, api_key=api_key, model=model, prompts_dir=prompts_dir, **kw
+        )
+
+    return _make_dual_script_setup_step(
+        step_key="checker_setup",
+        step_label="Checker Gen & Judge (AI)",
+        branch="custom_checker",
+        prompt_file="custom_checker.md",
+        subdir_name="custom_checker",
+        primary_filename="generator.py",
+        judge_filename="checker.py",
+        validation_mode="custom",
+        runner=_run,
+    )
+
+
+def make_interactive_setup_pipeline_step(
+    *,
+    api_key: str | None = None,
+    model: str | None = None,
+    prompts_dir: Path | None = None,
+) -> PipelineStep:
+    """Create a PipelineStep for interactive problems (AI generator.py + PC^2 CLICS validator.py)."""
+
+    async def _run(prob_dir: Path, **kw: Any) -> dict[str, Any]:
+        return await generate_interactive_suite_with_ai(
+            prob_dir, api_key=api_key, model=model, prompts_dir=prompts_dir, **kw
+        )
+
+    return _make_dual_script_setup_step(
+        step_key="interactive_setup",
+        step_label="Interactive Gen & Validator (AI)",
         branch="interactive",
+        prompt_file="interactive_validator.md",
+        subdir_name="interactive",
+        primary_filename="generator.py",
+        judge_filename="validator.py",
+        validation_mode="custom interactive",
+        runner=_run,
+    )
+
+
+def make_comm_setup_pipeline_step(
+    *,
+    api_key: str | None = None,
+    model: str | None = None,
+    prompts_dir: Path | None = None,
+) -> PipelineStep:
+    """Create a PipelineStep for communication problems (AI generator.py + two-pass harness.py)."""
+
+    async def _run(prob_dir: Path, **kw: Any) -> dict[str, Any]:
+        return await generate_communication_suite_with_ai(
+            prob_dir, api_key=api_key, model=model, prompts_dir=prompts_dir, **kw
+        )
+
+    return _make_dual_script_setup_step(
+        step_key="comm_setup",
+        step_label="Comm Gen & Harness (AI)",
+        branch="communication",
+        prompt_file="communication_runner.md",
+        subdir_name="communication",
+        primary_filename="generator.py",
+        judge_filename="harness.py",
+        validation_mode="custom",
+        runner=_run,
+    )
+
+
+def make_output_only_setup_pipeline_step(
+    *,
+    api_key: str | None = None,
+    model: str | None = None,
+    prompts_dir: Path | None = None,
+) -> PipelineStep:
+    """Create a PipelineStep for output-only problems (fixed input extractor.py + checker.py)."""
+
+    async def _run(prob_dir: Path, **kw: Any) -> dict[str, Any]:
+        return await generate_output_only_suite_with_ai(
+            prob_dir, api_key=api_key, model=model, prompts_dir=prompts_dir, **kw
+        )
+
+    return _make_dual_script_setup_step(
+        step_key="output_only_setup",
+        step_label="Output-Only Prep & Judge (AI)",
+        branch="output_only",
+        prompt_file="output_only.md",
+        subdir_name="output_only",
+        primary_filename="extractor.py",
+        judge_filename="checker.py",
+        validation_mode="custom",
+        runner=_run,
     )

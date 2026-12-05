@@ -33,6 +33,7 @@ _SHORT_LABELS = {
     "save_samples": "Samples",
     "download_images": "Images",
     "detect_type": "Type (AI)",
+    "pdf_extract": "PDF (AI)",
     "generate_tests": "Gen Tests",
     "dump_solutions": "Dump Sols",
     "run_ac_pc2": "Run AC",
@@ -40,9 +41,18 @@ _SHORT_LABELS = {
     "check_wa": "Check WA",
     "check_tle": "Check TLE",
     "check_re": "Check RE",
+    "checker_setup": "Chk Gen+Val",
+    "checker_test_ac": "Chk AC (42)",
+    "checker_test_wrong": "Chk Wrong",
     "interactive_setup": "Int Gen+Val",
     "interactive_test_ac": "Int AC (42)",
     "interactive_test_wrong": "Int Wrong",
+    "comm_setup": "Com Gen+Run",
+    "comm_test_ac": "Com AC (42)",
+    "comm_test_wrong": "Com Wrong",
+    "output_only_setup": "Out Prep+Chk",
+    "output_only_test_ac": "Out AC (42)",
+    "output_only_test_wrong": "Out Wrong",
     "finish": "End",
 }
 
@@ -52,22 +62,37 @@ _ROW1_KEYS = {
     "save_samples",
     "download_images",
     "detect_type",
+    "pdf_extract",
 }
 
-_STANDARD_LANE_KEYS = {
-    "generate_tests",
-    "run_ac_pc2",
-    "verify_outputs",
-    "check_wa",
-    "check_tle",
-    "check_re",
+_KEY_TO_DEFAULT_LANE: dict[str, str] = {
+    "generate_tests": "standard",
+    "run_ac_pc2": "standard",
+    "verify_outputs": "standard",
+    "check_wa": "standard",
+    "check_tle": "standard",
+    "check_re": "standard",
+    "checker_setup": "custom_checker",
+    "checker_test_ac": "custom_checker",
+    "checker_test_wrong": "custom_checker",
+    "interactive_setup": "interactive",
+    "interactive_test_ac": "interactive",
+    "interactive_test_wrong": "interactive",
+    "comm_setup": "communication",
+    "comm_test_ac": "communication",
+    "comm_test_wrong": "communication",
+    "output_only_setup": "output_only",
+    "output_only_test_ac": "output_only",
+    "output_only_test_wrong": "output_only",
 }
 
-_INTERACTIVE_LANE_KEYS = {
-    "interactive_setup",
-    "interactive_test_ac",
-    "interactive_test_wrong",
-}
+_LANE_META: tuple[tuple[str, str, float], ...] = (
+    ("standard", "STD", 104.0),
+    ("custom_checker", "CHK", 118.0),
+    ("interactive", "INT", 118.0),
+    ("communication", "COM", 118.0),
+    ("output_only", "OUT", 118.0),
+)
 
 
 def _edge_attr(edge: Any, key: str, default: str = "") -> str:
@@ -222,9 +247,12 @@ class PipelineGraphCanvas(tk.Frame):
             return
 
         has_branches = any(_edge_attr(e, "kind") == "branch" for e in flow.edges) or any(
-            s.key in _INTERACTIVE_LANE_KEYS or s.key == "finish" for s in flow.steps
+            (_KEY_TO_DEFAULT_LANE.get(s.key, "standard") != "standard" and s.key in _KEY_TO_DEFAULT_LANE)
+            or s.key == "finish"
+            for s in flow.steps
         )
-        desired_h = 258 if has_branches else 188
+        lane_count = self._count_active_lanes(flow) if has_branches else 0
+        desired_h = max(210, 86 + lane_count * 68) if has_branches else 188
         try:
             current_h = int(float(str(c.cget("height"))))
         except (TypeError, ValueError):
@@ -284,42 +312,58 @@ class PipelineGraphCanvas(tk.Frame):
                 positions[step.key] = (x1, y1, x2, y2)
         return positions
 
-    def _layout_branched(
+    def _partition_branched(
         self, flow: ProblemFlowState
-    ) -> dict[str, tuple[float, float, float, float]]:
-        c = self.canvas
-        w = float(max(640, c.winfo_width() if c.winfo_width() > 20 else 840))
-        node_h = 40.0
-        pad_x = 18.0
-        lane_left = 56.0
-
-        std_keys = set(_STANDARD_LANE_KEYS)
-        int_keys = set(_INTERACTIVE_LANE_KEYS)
+    ) -> tuple[list[StepRecord], list[tuple[str, str, float, list[StepRecord]]], StepRecord | None]:
+        key_lane = dict(_KEY_TO_DEFAULT_LANE)
         for edge in flow.edges:
             if _edge_attr(edge, "kind") == "branch":
                 lbl = _edge_attr(edge, "label").lower()
                 tgt = _edge_attr(edge, "target")
-                if lbl == "interactive":
-                    int_keys.add(tgt)
-                elif lbl == "standard":
-                    std_keys.add(tgt)
+                if lbl and tgt:
+                    key_lane[tgt] = lbl
+
+        step_keys = {s.key for s in flow.steps}
+        for _pass in range(len(flow.steps)):
+            for edge in flow.edges:
+                if _edge_attr(edge, "kind") == "next":
+                    src_k = _edge_attr(edge, "source")
+                    tgt_k = _edge_attr(edge, "target")
+                    if src_k in key_lane and tgt_k in step_keys and tgt_k != "finish":
+                        key_lane.setdefault(tgt_k, key_lane[src_k])
 
         trunk = [
-            s
-            for s in flow.steps
-            if s.key not in std_keys and s.key not in int_keys and s.key != "finish"
+            s for s in flow.steps if s.key not in key_lane and s.key != "finish"
         ]
-        std_lane = [s for s in flow.steps if s.key in std_keys]
-        int_lane = [s for s in flow.steps if s.key in int_keys]
         finish_step = next((s for s in flow.steps if s.key == "finish"), None)
+        lanes: list[tuple[str, str, float, list[StepRecord]]] = []
+        for lane_id, tag_lbl, max_w in _LANE_META:
+            items = [s for s in flow.steps if key_lane.get(s.key) == lane_id]
+            if items:
+                lanes.append((lane_id, tag_lbl, max_w, items))
+        return trunk, lanes, finish_step
 
+    def _count_active_lanes(self, flow: ProblemFlowState) -> int:
+        _t, lanes, _f = self._partition_branched(flow)
+        return max(1, len(lanes))
+
+    def _layout_branched(
+        self, flow: ProblemFlowState
+    ) -> dict[str, tuple[float, float, float, float]]:
+        c = self.canvas
+        w = float(max(680, c.winfo_width() if c.winfo_width() > 20 else 920))
+        node_h = 40.0
+        pad_x = 18.0
+        lane_left = 56.0
+
+        trunk, lanes, finish_step = self._partition_branched(flow)
         positions: dict[str, tuple[float, float, float, float]] = {}
 
         if trunk:
             n = len(trunk)
             avail = w - 2 * pad_x
-            gap = min(20.0, max(8.0, avail * 0.018))
-            node_w = min(114.0, max(68.0, (avail - gap * max(0, n - 1)) / n))
+            gap = min(18.0, max(6.0, avail * 0.015))
+            node_w = min(110.0, max(62.0, (avail - gap * max(0, n - 1)) / n))
             total_w = n * node_w + max(0, n - 1) * gap
             start_x = (w - total_w) / 2.0
             for i, step in enumerate(trunk):
@@ -331,7 +375,9 @@ class PipelineGraphCanvas(tk.Frame):
             finish_w = 78.0
             finish_x2 = w - pad_x
             finish_x1 = finish_x2 - finish_w
-            finish_y1 = 120.0 if (std_lane and int_lane) else 100.0
+            first_y = 72.0
+            last_y = first_y + max(0, len(lanes) - 1) * 68.0
+            finish_y1 = (first_y + last_y) / 2.0
             positions[finish_step.key] = (
                 finish_x1,
                 finish_y1,
@@ -342,29 +388,18 @@ class PipelineGraphCanvas(tk.Frame):
         lane_right = (finish_x1 - 28.0) if finish_step is not None else (w - pad_x)
         lane_avail = max(320.0, lane_right - lane_left)
 
-        if std_lane:
-            n_std = len(std_lane)
-            gap_std = 10.0
-            w_std = min(
-                104.0,
-                max(66.0, (lane_avail - gap_std * max(0, n_std - 1)) / n_std),
+        for lane_idx, (_lane_id, tag_lbl, max_w, lane_steps) in enumerate(lanes):
+            y1 = 72.0 + lane_idx * 68.0
+            n_lane = len(lane_steps)
+            gap_l = 12.0 if n_lane <= 3 else 9.0
+            w_l = min(
+                max_w,
+                max(64.0, (lane_avail - gap_l * max(0, n_lane - 1)) / n_lane),
             )
-            self._draw_lane_tag(8.0, 96.0, "STD", std_lane)
-            for i, step in enumerate(std_lane):
-                x1 = lane_left + i * (w_std + gap_std)
-                positions[step.key] = (x1, 76.0, x1 + w_std, 76.0 + node_h)
-
-        if int_lane:
-            n_int = len(int_lane)
-            gap_int = 16.0
-            w_int = min(
-                128.0,
-                max(82.0, (lane_avail - gap_int * max(0, n_int - 1)) / n_int),
-            )
-            self._draw_lane_tag(8.0, 184.0, "INT", int_lane)
-            for i, step in enumerate(int_lane):
-                x1 = lane_left + i * (w_int + gap_int)
-                positions[step.key] = (x1, 164.0, x1 + w_int, 164.0 + node_h)
+            self._draw_lane_tag(8.0, y1 + node_h / 2.0, tag_lbl, lane_steps)
+            for i, step in enumerate(lane_steps):
+                x1 = lane_left + i * (w_l + gap_l)
+                positions[step.key] = (x1, y1, x1 + w_l, y1 + node_h)
 
         return positions
 
@@ -510,7 +545,7 @@ class PipelineGraphCanvas(tk.Frame):
                     **kw,
                 )
             elif t_key == "finish":
-                offset = -7.0 if s_cy < d_cy else 7.0
+                offset = max(-10.0, min(10.0, (s_cy - d_cy) * 0.08))
                 bus_x = dx1 - 16.0
                 kw_fin: dict[str, Any] = {
                     "fill": col,

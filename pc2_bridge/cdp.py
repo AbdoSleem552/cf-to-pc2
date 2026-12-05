@@ -13,6 +13,7 @@ def build_cdp(
     read_from_stdin: bool = True,
     allow_missing_ans: bool = False,
     interactive_validator: Path | None = None,
+    validation_mode: str = "custom interactive",
 ) -> list[Path]:
     """Create a PC^2 Contest Data Package (CDP) from `.in` (and optional `.ans`) files."""
     in_files = sorted(testcases_dir.glob("*.in"))
@@ -128,7 +129,7 @@ auto-judging:
         val_rel = f"validator/{interactive_validator.name}"
         problem_yaml = f"""---
 name: {problem_name}
-validation: custom interactive
+validation: {validation_mode}
 max-output-size-K: 4096
 
 limits:

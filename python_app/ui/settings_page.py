@@ -102,7 +102,12 @@ _WORKFLOW_NODE_ROWS: tuple[tuple[str, str, str], ...] = (
     (
         "enable_ai_detect_type",
         "Detect Problem Type (AI)",
-        "Classify standard vs interactive and extract float tolerance rules.",
+        "Classify standard, custom checker, interactive, communication, output-only, or pdf-only.",
+    ),
+    (
+        "enable_pdf_extract",
+        "Extract PDF Statement (AI)",
+        "Parse contest attachments/*.pdf into statement.md & true problem_type for PDF-only tasks.",
     ),
     (
         "enable_dump_solutions",
@@ -140,9 +145,24 @@ _WORKFLOW_NODE_ROWS: tuple[tuple[str, str, str], ...] = (
         "Ensure RE solutions error out; refine generator if one passes.",
     ),
     (
+        "enable_custom_checker_pipeline",
+        "Custom Checker Branch",
+        "Special Judge path for multi-valid-answer problems (checker.py exit 42=AC / 43=WA).",
+    ),
+    (
         "enable_interactive_pipeline",
-        "Interactive Branch & End",
-        "Enable custom stdio validator, AC (42) / Wrong (43) checks, and End node.",
+        "Interactive Branch",
+        "Enable custom stdio interactor validator, AC (42) / Wrong (43) checks.",
+    ),
+    (
+        "enable_communication_pipeline",
+        "Communication Branch",
+        "Two-run / multi-pass communication judge harness + AC/Wrong checks.",
+    ),
+    (
+        "enable_output_only_pipeline",
+        "Output-Only Branch",
+        "Fixed input extractor & CLICS output checker for output-only problems.",
     ),
 )
 

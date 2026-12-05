@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import shutil
@@ -292,11 +293,137 @@ def _run_interactive_testcase(
     )
 
 
-def run_interactive_in_pc2(
+def _run_custom_checker_testcase(
+    sol_cmd: list[str],
+    checker_path: Path,
+    in_file: Path,
+    ans_file: Path,
+    fb_dir: Path,
+    *,
+    cwd: Path,
+    timeout_sec: int,
+) -> tuple[str, str, str]:
+    """Run compiled submission against `.in` and judge captured output via CLICS `checker_path` (`42=AC, 43=WA`)."""
+    in_bytes = in_file.read_bytes()
+    try:
+        sub_proc = subprocess.run(
+            sol_cmd,
+            cwd=str(cwd),
+            input=in_bytes,
+            capture_output=True,
+            timeout=max(1.0, float(timeout_sec) + 0.5),
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return "TLE", f"Exceeded {timeout_sec}s time limit", ""
+
+    sub_out = sub_proc.stdout.decode("utf-8", errors="replace")
+    sub_err = sub_proc.stderr.decode("utf-8", errors="replace").strip()
+    if sub_proc.returncode != 0:
+        return "RE", sub_err or f"Solution exited with code {sub_proc.returncode}", sub_out
+
+    chk_proc = subprocess.run(
+        [
+            sys.executable,
+            "-u",
+            str(checker_path),
+            str(in_file),
+            str(ans_file),
+            str(fb_dir),
+        ],
+        cwd=str(checker_path.parent),
+        input=sub_proc.stdout,
+        capture_output=True,
+        timeout=max(5.0, float(timeout_sec) * 2.0),
+        check=False,
+    )
+    fb_file = fb_dir / "judgemessage.txt"
+    judge_msg = (
+        fb_file.read_text(encoding="utf-8", errors="replace").strip()
+        if fb_file.is_file()
+        else ""
+    )
+    if not judge_msg and chk_proc.stderr:
+        judge_msg = chk_proc.stderr.decode("utf-8", errors="replace").strip()
+    if chk_proc.returncode == 42:
+        return "AC", judge_msg, sub_out
+    if chk_proc.returncode == 43:
+        return "WA", judge_msg or "Checker returned exit 43 (WA)", sub_out
+    return (
+        "JE",
+        f"Checker exited with code {chk_proc.returncode} (expected 42=AC or 43=WA)"
+        + (f": {judge_msg}" if judge_msg else ""),
+        sub_out,
+    )
+
+
+def _run_communication_testcase(
+    sol_cmd: list[str],
+    harness_path: Path,
+    in_file: Path,
+    ans_file: Path,
+    fb_dir: Path,
+    *,
+    cwd: Path,
+    timeout_sec: int,
+) -> tuple[str, str, str]:
+    """Run two-pass communication CLICS `harness_path` with `PC2_SUBMISSION_CMD` env."""
+    env = {
+        **os.environ,
+        "PC2_SUBMISSION_CMD": json.dumps(sol_cmd),
+        "PC2_SUBMISSION_CWD": str(cwd),
+        "PC2_TIMEOUT_SEC": str(max(1, int(timeout_sec))),
+    }
+    try:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-u",
+                str(harness_path),
+                str(in_file),
+                str(ans_file),
+                str(fb_dir),
+            ],
+            cwd=str(harness_path.parent),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=max(2.0, float(timeout_sec) * 3.0 + 1.0),
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return "TLE", f"Exceeded {timeout_sec}s communication limit", ""
+
+    fb_file = fb_dir / "judgemessage.txt"
+    judge_msg = (
+        fb_file.read_text(encoding="utf-8", errors="replace").strip()
+        if fb_file.is_file()
+        else ""
+    )
+    if not judge_msg and proc.stderr:
+        judge_msg = proc.stderr.strip()
+    log_txt = proc.stdout.strip()
+    if proc.returncode == 42:
+        return "AC", judge_msg, log_txt
+    if proc.returncode == 43:
+        return "WA", judge_msg or "Harness returned exit 43 (WA)", log_txt
+    return (
+        "JE",
+        f"Harness exited with code {proc.returncode} (expected 42=AC or 43=WA)"
+        + (f": {judge_msg}" if judge_msg else ""),
+        log_txt,
+    )
+
+
+def _run_scripted_in_pc2(
     testcases_dir: Path,
     submissions: list[SubmissionSpec],
-    validator_path: Path,
+    judge_script_path: Path,
     *,
+    testcase_runner: Callable[..., tuple[str, str, str]],
+    validation_mode: str,
+    log_ext: str,
+    mode_label: str,
     output_dir: Path | None = None,
     pc2_dir: Path | None = None,
     cdp_dir: Path | None = None,
@@ -304,11 +431,11 @@ def run_interactive_in_pc2(
     timeout_sec: int = 5,
     on_log: Callable[[str], None] | None = None,
 ) -> list[PC2RunResult]:
-    """Generate PC^2 interactive CDP and execute submissions against CLICS `validator_path` (`42=AC, 43=WA`)."""
+    """Shared PC^2 CDP + local execution harness for interactive, custom_checker, communication, and output_only."""
     if not submissions:
         raise ValueError("At least one submission is required.")
-    if not validator_path.is_file():
-        raise FileNotFoundError(f"Interactive validator not found: {validator_path}")
+    if not judge_script_path.is_file():
+        raise FileNotFoundError(f"{mode_label} script not found: {judge_script_path}")
 
     def log(msg: str) -> None:
         if on_log:
@@ -326,15 +453,16 @@ def run_interactive_in_pc2(
             tc_dir,
             timeout_sec=max(1, int(timeout_sec)),
             allow_missing_ans=True,
-            interactive_validator=validator_path,
+            interactive_validator=judge_script_path,
+            validation_mode=validation_mode,
         )
-        log(f"Built PC^2 interactive CDP at {cdp_dir}")
+        log(f"Built PC^2 {mode_label} CDP at {cdp_dir}")
 
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
 
     results: list[PC2RunResult] = []
-    with tempfile.TemporaryDirectory(prefix="pc2_int_run_") as tmp_root_str:
+    with tempfile.TemporaryDirectory(prefix="pc2_judge_run_") as tmp_root_str:
         tmp_root = Path(tmp_root_str)
         for rid, spec in enumerate(submissions, start=1):
             lang = spec.language or extension_to_pc2_language(spec.path)
@@ -381,9 +509,9 @@ def run_interactive_in_pc2(
                 fb_dir = build_dir / f"fb_{tc_idx}"
                 fb_dir.mkdir(parents=True, exist_ok=True)
 
-                tc_code, tc_msg, transcript = _run_interactive_testcase(
+                tc_code, tc_msg, tc_artifact = testcase_runner(
                     sol_cmd,
-                    validator_path.resolve(),
+                    judge_script_path.resolve(),
                     in_file,
                     ans_file,
                     fb_dir,
@@ -391,9 +519,12 @@ def run_interactive_in_pc2(
                     timeout_sec=max(1, int(timeout_sec)),
                 )
                 if run_out_dir is not None:
-                    log_path = run_out_dir / f"{in_file.stem}.interaction.log"
-                    log_path.write_text(transcript + "\n", encoding="utf-8")
-                    mapped_outputs[in_file.stem] = log_path
+                    art_path = run_out_dir / f"{in_file.stem}{log_ext}"
+                    art_path.write_text(
+                        tc_artifact if tc_artifact.endswith("\n") else tc_artifact + "\n",
+                        encoding="utf-8",
+                    )
+                    mapped_outputs[in_file.stem] = art_path
                 if tc_msg:
                     all_judge_msgs.append(f"{in_file.name}: {tc_msg}")
                 if tc_code != "AC":
@@ -434,3 +565,93 @@ def run_interactive_in_pc2(
             )
 
     return results
+
+
+def run_interactive_in_pc2(
+    testcases_dir: Path,
+    submissions: list[SubmissionSpec],
+    validator_path: Path,
+    *,
+    output_dir: Path | None = None,
+    pc2_dir: Path | None = None,
+    cdp_dir: Path | None = None,
+    config_path: Path = DEFAULT_CONFIG_PATH,
+    timeout_sec: int = 5,
+    on_log: Callable[[str], None] | None = None,
+) -> list[PC2RunResult]:
+    """Generate PC^2 interactive CDP and execute submissions against CLICS `validator_path` (`42=AC, 43=WA`)."""
+    return _run_scripted_in_pc2(
+        testcases_dir,
+        submissions,
+        validator_path,
+        testcase_runner=_run_interactive_testcase,
+        validation_mode="custom interactive",
+        log_ext=".interaction.log",
+        mode_label="interactive validator",
+        output_dir=output_dir,
+        pc2_dir=pc2_dir,
+        cdp_dir=cdp_dir,
+        config_path=config_path,
+        timeout_sec=timeout_sec,
+        on_log=on_log,
+    )
+
+
+def run_custom_checker_in_pc2(
+    testcases_dir: Path,
+    submissions: list[SubmissionSpec],
+    checker_path: Path,
+    *,
+    output_dir: Path | None = None,
+    pc2_dir: Path | None = None,
+    cdp_dir: Path | None = None,
+    config_path: Path = DEFAULT_CONFIG_PATH,
+    timeout_sec: int = 5,
+    on_log: Callable[[str], None] | None = None,
+) -> list[PC2RunResult]:
+    """Generate PC^2 custom-validator CDP and judge captured outputs with CLICS `checker_path` (`42=AC, 43=WA`)."""
+    return _run_scripted_in_pc2(
+        testcases_dir,
+        submissions,
+        checker_path,
+        testcase_runner=_run_custom_checker_testcase,
+        validation_mode="custom",
+        log_ext=".out",
+        mode_label="custom checker",
+        output_dir=output_dir,
+        pc2_dir=pc2_dir,
+        cdp_dir=cdp_dir,
+        config_path=config_path,
+        timeout_sec=timeout_sec,
+        on_log=on_log,
+    )
+
+
+def run_communication_in_pc2(
+    testcases_dir: Path,
+    submissions: list[SubmissionSpec],
+    harness_path: Path,
+    *,
+    output_dir: Path | None = None,
+    pc2_dir: Path | None = None,
+    cdp_dir: Path | None = None,
+    config_path: Path = DEFAULT_CONFIG_PATH,
+    timeout_sec: int = 5,
+    on_log: Callable[[str], None] | None = None,
+) -> list[PC2RunResult]:
+    """Generate PC^2 communication CDP and execute two-pass submissions via CLICS `harness_path` (`42=AC, 43=WA`)."""
+    return _run_scripted_in_pc2(
+        testcases_dir,
+        submissions,
+        harness_path,
+        testcase_runner=_run_communication_testcase,
+        validation_mode="custom",
+        log_ext=".comm.log",
+        mode_label="communication harness",
+        output_dir=output_dir,
+        pc2_dir=pc2_dir,
+        cdp_dir=cdp_dir,
+        config_path=config_path,
+        timeout_sec=timeout_sec,
+        on_log=on_log,
+    )

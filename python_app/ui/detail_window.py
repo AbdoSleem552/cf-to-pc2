@@ -195,8 +195,14 @@ def _format_scripts_body(prob_dir: Path | None) -> str:
     chunks: list[str] = []
     for rel in (
         "generator.py",
+        "custom_checker/generator.py",
+        "custom_checker/checker.py",
         "interactive/generator.py",
         "interactive/validator.py",
+        "communication/generator.py",
+        "communication/harness.py",
+        "output_only/extractor.py",
+        "output_only/checker.py",
     ):
         p = prob_dir / rel
         if p.is_file():
@@ -214,6 +220,7 @@ class ProblemWorkspacePanel(tk.Frame):
 
     _ACTIONABLE_STEPS: tuple[tuple[str, str], ...] = (
         ("detect_type", "Detect Type (AI)"),
+        ("pdf_extract", "Extract PDF (AI)"),
         ("generate_tests", "Generate Tests (AI)"),
         ("update_generator", "Update Generator (Cycle AI)"),
         ("dump_solutions", "Dump Solutions"),
@@ -222,12 +229,22 @@ class ProblemWorkspacePanel(tk.Frame):
         ("check_wa", "Check WA (PC^2)"),
         ("check_tle", "Check TLE (PC^2)"),
         ("check_re", "Check RE (PC^2)"),
+        ("checker_setup", "Checker Gen & Judge (AI)"),
+        ("checker_test_ac", "Test Checker AC (42)"),
+        ("checker_test_wrong", "Test Checker Wrong (43)"),
         ("interactive_setup", "Interactive Gen & Validator (AI)"),
         ("interactive_test_ac", "Test Interactive AC (42)"),
         ("interactive_test_wrong", "Test Interactive Wrong (43)"),
+        ("comm_setup", "Comm Gen & Harness (AI)"),
+        ("comm_test_ac", "Test Comm AC (42)"),
+        ("comm_test_wrong", "Test Comm Wrong (43)"),
+        ("output_only_setup", "Output-Only Prep & Judge (AI)"),
+        ("output_only_test_ac", "Test Out-Only AC (42)"),
+        ("output_only_test_wrong", "Test Out-Only Wrong (43)"),
     )
     NODE_TOGGLE_SPECS: tuple[tuple[str, str], ...] = (
         ("enable_ai_detect_type", "Type"),
+        ("enable_pdf_extract", "PDF"),
         ("enable_dump_solutions", "Solutions"),
         ("enable_ai_generate_tests", "Gen Tests"),
         ("enable_run_ac_pc2", "Run AC"),
@@ -235,7 +252,10 @@ class ProblemWorkspacePanel(tk.Frame):
         ("enable_check_wa", "Check WA"),
         ("enable_check_tle", "Check TLE"),
         ("enable_check_re", "Check RE"),
+        ("enable_custom_checker_pipeline", "Checker"),
         ("enable_interactive_pipeline", "Interactive"),
+        ("enable_communication_pipeline", "Comm"),
+        ("enable_output_only_pipeline", "Output-Only"),
     )
 
     def __init__(
@@ -403,8 +423,12 @@ class ProblemWorkspacePanel(tk.Frame):
         if self._on_toggle_node is not None:
             self.nodes_bar = tk.Frame(self.graph_wrap, bg=PALETTE["bg"])
             self.nodes_bar.pack(fill="x", padx=6, pady=(0, 6))
+            row1 = tk.Frame(self.nodes_bar, bg=PALETTE["bg"])
+            row1.pack(fill="x", pady=(0, 3))
+            row2 = tk.Frame(self.nodes_bar, bg=PALETTE["bg"])
+            row2.pack(fill="x")
             tk.Label(
-                self.nodes_bar,
+                row1,
                 text="NODES",
                 bg=PALETTE["bg"],
                 fg=PALETTE["muted"],
@@ -414,9 +438,10 @@ class ProblemWorkspacePanel(tk.Frame):
             def _make_node_cmd(node_key: str) -> Callable[[], None]:
                 return lambda: self._handle_node_toggle(node_key)
 
-            for attr_key, short_lbl in self.NODE_TOGGLE_SPECS:
+            for idx, (attr_key, short_lbl) in enumerate(self.NODE_TOGGLE_SPECS):
+                target_row = row1 if idx < 9 else row2
                 btn = tk.Button(
-                    self.nodes_bar,
+                    target_row,
                     text=short_lbl,
                     command=_make_node_cmd(attr_key),
                     relief="flat",

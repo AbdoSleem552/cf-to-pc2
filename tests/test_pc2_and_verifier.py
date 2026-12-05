@@ -443,9 +443,13 @@ def test_gui_includes_pc2_and_verify_pipeline_steps_when_enabled(tmp_path: Path)
             assert expected in all_keys
 
         app.enable_ai_detect_type = False
+        app.enable_pdf_extract = False
         app.enable_dump_solutions = False
         app.enable_ai_generate_tests = False
+        app.enable_custom_checker_pipeline = False
         app.enable_interactive_pipeline = False
+        app.enable_communication_pipeline = False
+        app.enable_output_only_pipeline = False
         keys = [s.key for s in app._extra_steps()]
         assert keys == [
             "run_ac_pc2",

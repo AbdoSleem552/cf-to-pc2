@@ -21,7 +21,7 @@ from .dumper import (
     PipelineStep,
     ProblemContext,
     SkipStep,
-    is_interactive_problem_dir,
+    resolve_active_branch,
 )
 from .verifier import (
     BUCKET_CHECK_SPECS,
@@ -35,8 +35,14 @@ from .verifier import (
     parse_time_limit_seconds,
     preview_text,
     resolve_problem_verification_mode,
+    test_communication_ac_for_problem,
+    test_communication_wrong_for_problem,
+    test_custom_checker_ac_for_problem,
+    test_custom_checker_wrong_for_problem,
     test_interactive_ac_for_problem,
     test_interactive_wrong_for_problem,
+    test_output_only_ac_for_problem,
+    test_output_only_wrong_for_problem,
     verify_ac_outputs_for_problem,
 )
 
@@ -53,17 +59,29 @@ __all__ = [
     "make_check_re_pipeline_step",
     "make_check_tle_pipeline_step",
     "make_check_wa_pipeline_step",
+    "make_checker_test_ac_pipeline_step",
+    "make_checker_test_wrong_pipeline_step",
+    "make_comm_test_ac_pipeline_step",
+    "make_comm_test_wrong_pipeline_step",
     "make_finish_pipeline_step",
     "make_interactive_test_ac_pipeline_step",
     "make_interactive_test_wrong_pipeline_step",
+    "make_output_only_test_ac_pipeline_step",
+    "make_output_only_test_wrong_pipeline_step",
     "make_run_ac_pc2_pipeline_step",
     "make_verify_outputs_pipeline_step",
     "parse_epsilon",
     "parse_time_limit_seconds",
     "resolve_problem_verification_mode",
     "run_ac_solutions_in_pc2_for_problem",
+    "test_communication_ac_for_problem",
+    "test_communication_wrong_for_problem",
+    "test_custom_checker_ac_for_problem",
+    "test_custom_checker_wrong_for_problem",
     "test_interactive_ac_for_problem",
     "test_interactive_wrong_for_problem",
+    "test_output_only_ac_for_problem",
+    "test_output_only_wrong_for_problem",
     "verify_ac_outputs_for_problem",
 ]
 
@@ -474,21 +492,25 @@ def make_check_re_pipeline_step(
     )
 
 
-def make_interactive_test_ac_pipeline_step(
-    *, max_ac: int = 4, pc2_dir: Path | None = None
+def _make_scripted_test_ac_step(
+    *,
+    step_key: str,
+    step_label: str,
+    branch: str,
+    setup_key: str,
+    mode_name: str,
+    runner: Callable[..., Any],
+    max_ac: int = 4,
+    pc2_dir: Path | None = None,
 ) -> PipelineStep:
-    """Create a PipelineStep validating PC^2 interactive validator on AC solutions (exit 42)."""
-
     async def _step(ctx: ProblemContext) -> str | GraphTransition:
-        res = await test_interactive_ac_for_problem(
+        res = await runner(
             ctx.problem_dir,
             max_ac=max_ac,
             pc2_dir=pc2_dir,
-            on_log=lambda m: ctx.emit_chat(
-                "tool", m, step_label="Test Interactive AC (PC^2)"
-            ),
+            on_log=lambda m: ctx.emit_chat("tool", m, step_label=step_label),
             on_warning=lambda w: ctx.emit_chat(
-                "retry", w, step_label="Test Interactive AC (PC^2)", force_emit=True
+                "retry", w, step_label=step_label, force_emit=True
             ),
         )
         for rel in res["saved_files"]:
@@ -503,45 +525,47 @@ def make_interactive_test_ac_pipeline_step(
             if warn_cnt
             else f"{matched}/{total} AC passed (exit 42)"
         )
-        ctx.emit_chat(
-            "step", summary, step_label="Test Interactive AC (PC^2)", force_emit=True
-        )
+        ctx.emit_chat("step", summary, step_label=step_label, force_emit=True)
         failed = [s for s in (res.get("solutions") or []) if not s.get("matched")]
-        has_setup = any(s.key == "interactive_setup" for s in ctx.flow.steps)
+        has_setup = any(s.key == setup_key for s in ctx.flow.steps)
         if failed and has_setup and ctx.cycle_count < ctx.max_cycles:
             names = ", ".join(str(x.get("solution") or "") for x in failed)
             return GraphTransition(
                 detail=summary,
-                jump_to="interactive_setup",
-                reason=f"AC failed interactive validator: {names}",
+                jump_to=setup_key,
+                reason=f"AC failed {mode_name} judge: {names}",
                 feedback={"mode": "ac_failed", "solutions": failed},
             )
         return summary
 
     return PipelineStep(
-        "interactive_test_ac",
-        "Test Interactive AC (PC^2)",
+        step_key,
+        step_label,
         _step,
-        cycle_targets=("interactive_setup",),
-        branch="interactive",
+        cycle_targets=(setup_key,),
+        branch=branch,
     )
 
 
-def make_interactive_test_wrong_pipeline_step(
-    *, max_per_bucket: int | None = None, pc2_dir: Path | None = None
+def _make_scripted_test_wrong_step(
+    *,
+    step_key: str,
+    step_label: str,
+    branch: str,
+    setup_key: str,
+    mode_name: str,
+    runner: Callable[..., Any],
+    max_per_bucket: int | None = None,
+    pc2_dir: Path | None = None,
 ) -> PipelineStep:
-    """Create a PipelineStep testing PC^2 interactive validator against WA/TLE/RE solutions."""
-
     async def _step(ctx: ProblemContext) -> str | GraphTransition:
-        res = await test_interactive_wrong_for_problem(
+        res = await runner(
             ctx.problem_dir,
             max_per_bucket=max_per_bucket,
             pc2_dir=pc2_dir,
-            on_log=lambda m: ctx.emit_chat(
-                "tool", m, step_label="Test Interactive Wrong (PC^2)"
-            ),
+            on_log=lambda m: ctx.emit_chat("tool", m, step_label=step_label),
             on_warning=lambda w: ctx.emit_chat(
-                "retry", w, step_label="Test Interactive Wrong (PC^2)", force_emit=True
+                "retry", w, step_label=step_label, force_emit=True
             ),
         )
         for rel in res["saved_files"]:
@@ -558,41 +582,165 @@ def make_interactive_test_wrong_pipeline_step(
             if warn_cnt
             else f"{matched}/{total} Wrong rejected"
         )
-        ctx.emit_chat(
-            "step", summary, step_label="Test Interactive Wrong (PC^2)", force_emit=True
-        )
+        ctx.emit_chat("step", summary, step_label=step_label, force_emit=True)
         escaping = [
             s
             for s in (res.get("solutions") or [])
             if s.get("status") == "unexpected_ac"
         ]
-        has_setup = any(s.key == "interactive_setup" for s in ctx.flow.steps)
+        has_setup = any(s.key == setup_key for s in ctx.flow.steps)
         if escaping and has_setup and ctx.cycle_count < ctx.max_cycles:
             names = ", ".join(str(x.get("solution") or "") for x in escaping)
             return GraphTransition(
                 detail=summary,
-                jump_to="interactive_setup",
-                reason=f"Wrong solution(s) passed interactive validator (42): {names}",
+                jump_to=setup_key,
+                reason=f"Wrong solution(s) passed {mode_name} judge (42): {names}",
                 feedback={"mode": "wrong_passed", "solutions": escaping},
             )
         return summary
 
     return PipelineStep(
-        "interactive_test_wrong",
-        "Test Interactive Wrong (PC^2)",
+        step_key,
+        step_label,
         _step,
-        cycle_targets=("interactive_setup",),
+        cycle_targets=(setup_key,),
+        branch=branch,
+    )
+
+
+def make_interactive_test_ac_pipeline_step(
+    *, max_ac: int = 4, pc2_dir: Path | None = None
+) -> PipelineStep:
+    """Create a PipelineStep validating PC^2 interactive validator on AC solutions (exit 42)."""
+    return _make_scripted_test_ac_step(
+        step_key="interactive_test_ac",
+        step_label="Test Interactive AC (PC^2)",
         branch="interactive",
+        setup_key="interactive_setup",
+        mode_name="interactive",
+        runner=test_interactive_ac_for_problem,
+        max_ac=max_ac,
+        pc2_dir=pc2_dir,
+    )
+
+
+def make_interactive_test_wrong_pipeline_step(
+    *, max_per_bucket: int | None = None, pc2_dir: Path | None = None
+) -> PipelineStep:
+    """Create a PipelineStep testing PC^2 interactive validator against WA/TLE/RE solutions."""
+    return _make_scripted_test_wrong_step(
+        step_key="interactive_test_wrong",
+        step_label="Test Interactive Wrong (PC^2)",
+        branch="interactive",
+        setup_key="interactive_setup",
+        mode_name="interactive",
+        runner=test_interactive_wrong_for_problem,
+        max_per_bucket=max_per_bucket,
+        pc2_dir=pc2_dir,
+    )
+
+
+def make_checker_test_ac_pipeline_step(
+    *, max_ac: int = 4, pc2_dir: Path | None = None
+) -> PipelineStep:
+    """Create a PipelineStep validating PC^2 custom checker on AC solutions (exit 42)."""
+    return _make_scripted_test_ac_step(
+        step_key="checker_test_ac",
+        step_label="Test Checker AC (PC^2)",
+        branch="custom_checker",
+        setup_key="checker_setup",
+        mode_name="custom_checker",
+        runner=test_custom_checker_ac_for_problem,
+        max_ac=max_ac,
+        pc2_dir=pc2_dir,
+    )
+
+
+def make_checker_test_wrong_pipeline_step(
+    *, max_per_bucket: int | None = None, pc2_dir: Path | None = None
+) -> PipelineStep:
+    """Create a PipelineStep testing PC^2 custom checker against WA/TLE/RE solutions."""
+    return _make_scripted_test_wrong_step(
+        step_key="checker_test_wrong",
+        step_label="Test Checker Wrong (PC^2)",
+        branch="custom_checker",
+        setup_key="checker_setup",
+        mode_name="custom_checker",
+        runner=test_custom_checker_wrong_for_problem,
+        max_per_bucket=max_per_bucket,
+        pc2_dir=pc2_dir,
+    )
+
+
+def make_comm_test_ac_pipeline_step(
+    *, max_ac: int = 4, pc2_dir: Path | None = None
+) -> PipelineStep:
+    """Create a PipelineStep validating PC^2 communication harness on AC solutions (exit 42)."""
+    return _make_scripted_test_ac_step(
+        step_key="comm_test_ac",
+        step_label="Test Comm AC (PC^2)",
+        branch="communication",
+        setup_key="comm_setup",
+        mode_name="communication",
+        runner=test_communication_ac_for_problem,
+        max_ac=max_ac,
+        pc2_dir=pc2_dir,
+    )
+
+
+def make_comm_test_wrong_pipeline_step(
+    *, max_per_bucket: int | None = None, pc2_dir: Path | None = None
+) -> PipelineStep:
+    """Create a PipelineStep testing PC^2 communication harness against WA/TLE/RE solutions."""
+    return _make_scripted_test_wrong_step(
+        step_key="comm_test_wrong",
+        step_label="Test Comm Wrong (PC^2)",
+        branch="communication",
+        setup_key="comm_setup",
+        mode_name="communication",
+        runner=test_communication_wrong_for_problem,
+        max_per_bucket=max_per_bucket,
+        pc2_dir=pc2_dir,
+    )
+
+
+def make_output_only_test_ac_pipeline_step(
+    *, max_ac: int = 4, pc2_dir: Path | None = None
+) -> PipelineStep:
+    """Create a PipelineStep validating output-only checker on AC solutions (exit 42)."""
+    return _make_scripted_test_ac_step(
+        step_key="output_only_test_ac",
+        step_label="Test Out-Only AC (PC^2)",
+        branch="output_only",
+        setup_key="output_only_setup",
+        mode_name="output_only",
+        runner=test_output_only_ac_for_problem,
+        max_ac=max_ac,
+        pc2_dir=pc2_dir,
+    )
+
+
+def make_output_only_test_wrong_pipeline_step(
+    *, max_per_bucket: int | None = None, pc2_dir: Path | None = None
+) -> PipelineStep:
+    """Create a PipelineStep testing output-only checker against WA/TLE/RE solutions."""
+    return _make_scripted_test_wrong_step(
+        step_key="output_only_test_wrong",
+        step_label="Test Out-Only Wrong (PC^2)",
+        branch="output_only",
+        setup_key="output_only_setup",
+        mode_name="output_only",
+        runner=test_output_only_wrong_for_problem,
+        max_per_bucket=max_per_bucket,
+        pc2_dir=pc2_dir,
     )
 
 
 def make_finish_pipeline_step() -> PipelineStep:
-    """Create the terminal End node where both standard and interactive branches converge."""
+    """Create the terminal End node where all problem-type branches converge."""
 
     async def _step_finish(ctx: ProblemContext) -> str:
-        branch_lbl = (
-            "interactive" if is_interactive_problem_dir(ctx.problem_dir) else "standard"
-        )
+        branch_lbl = resolve_active_branch(ctx.problem_dir)
         return f"Completed ({branch_lbl} path)"
 
     return PipelineStep("finish", "End", _step_finish, branch="")

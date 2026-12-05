@@ -32,7 +32,12 @@ from .models import (
     resolve_pc2_dir,
     run_cmd,
 )
-from .validator import run_custom_validator, run_interactive_in_pc2
+from .validator import (
+    run_communication_in_pc2,
+    run_custom_checker_in_pc2,
+    run_custom_validator,
+    run_interactive_in_pc2,
+)
 
 _clear_execute_dir = clear_execute_dir
 
@@ -50,6 +55,8 @@ __all__ = [
     "parse_solution_arg",
     "resolve_pc2_dir",
     "run_cmd",
+    "run_communication_in_pc2",
+    "run_custom_checker_in_pc2",
     "run_custom_validator",
     "run_interactive_in_pc2",
     "run_solutions_in_pc2",

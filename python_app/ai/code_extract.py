@@ -5,6 +5,7 @@ import asyncio
 import json
 import re
 import sys
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -112,8 +113,20 @@ def extract_python_code(raw_text: str) -> str:
     )
 
 
-def extract_interactive_scripts(raw_text: str) -> tuple[str, str]:
-    """Extract and syntax-check `(generator_code, validator_code)` from AI output."""
+def extract_two_python_scripts(
+    raw_text: str,
+    *,
+    primary_name: str = "generator.py",
+    judge_name: str = "validator.py",
+    judge_markers: tuple[str, ...] = (
+        "validator",
+        "checker",
+        "harness",
+        "sys.exit(42)",
+        "judgemessage.txt",
+    ),
+) -> tuple[str, str]:
+    """Extract and syntax-check `(primary_script, judge_script)` from AI output."""
     blocks = _collect_fenced_blocks(raw_text)
 
     valid: list[str] = []
@@ -125,30 +138,98 @@ def extract_interactive_scripts(raw_text: str) -> tuple[str, str]:
             valid.append(block + "\n")
         except SyntaxError as exc:
             raise ValueError(
-                f"Interactive script block has invalid Python syntax: {exc}"
+                f"Script block has invalid Python syntax: {exc}"
             ) from exc
 
     if len(valid) < 2:
         raise ValueError(
-            "AI output must contain two valid ```python``` blocks: generator.py and validator.py."
+            f"AI output must contain two valid ```python``` blocks: {primary_name} and {judge_name}."
         )
 
-    gen_code: str | None = None
-    val_code: str | None = None
+    primary_code: str | None = None
+    judge_code: str | None = None
     for code in valid:
         head = "\n".join(code.splitlines()[:6]).lower()
-        if "validator" in head or "sys.exit(42)" in code or "judgemessage.txt" in code:
-            if val_code is None:
-                val_code = code
-            elif gen_code is None:
-                gen_code = code
+        is_judge = any(marker in head or marker in code for marker in judge_markers)
+        if is_judge:
+            if judge_code is None:
+                judge_code = code
+            elif primary_code is None:
+                primary_code = code
         else:
-            if gen_code is None:
-                gen_code = code
-            elif val_code is None:
-                val_code = code
+            if primary_code is None:
+                primary_code = code
+            elif judge_code is None:
+                judge_code = code
 
-    return (gen_code or valid[0], val_code or valid[1])
+    return (primary_code or valid[0], judge_code or valid[1])
+
+
+def extract_interactive_scripts(raw_text: str) -> tuple[str, str]:
+    """Extract and syntax-check `(generator_code, validator_code)` from AI output."""
+    return extract_two_python_scripts(
+        raw_text, primary_name="generator.py", judge_name="validator.py"
+    )
+
+
+def _decode_pdf_literal_strings(data: bytes) -> list[str]:
+    """Extract readable PDF text fragments from raw/decompressed PDF content operators."""
+    chunks: list[str] = []
+    for m in re.finditer(rb"\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*(?:Tj|'|\"|TJ)?", data):
+        raw_tok = m.group(1)
+        unescaped = (
+            raw_tok.replace(rb"\(", b"(")
+            .replace(rb"\)", b")")
+            .replace(rb"\\", b"\\")
+            .replace(rb"\n", b"\n")
+            .replace(rb"\r", b" ")
+            .replace(rb"\t", b" ")
+        )
+        txt = unescaped.decode("latin-1", errors="ignore").strip()
+        if txt and any(ch.isalnum() for ch in txt):
+            chunks.append(txt)
+    return chunks
+
+
+def extract_local_pdf_text(pdf_path: Path, *, max_chars: int = 24000) -> str:
+    """Best-effort PDF text extraction using optional `pypdf` or stdlib FlateDecode."""
+    try:
+        import pypdf  # type: ignore[import-not-found]
+    except ImportError:
+        pypdf = None
+
+    if pypdf is not None:
+        try:
+            reader = pypdf.PdfReader(str(pdf_path))
+            pages = [page.extract_text() or "" for page in reader.pages]
+            joined = "\n\n".join(p.strip() for p in pages if p.strip())
+            if joined:
+                return joined[:max_chars]
+        except (OSError, ValueError, RuntimeError):
+            # Fall back to stdlib PDF literal/stream parsing if pypdf fails on malformed PDF.
+            pass
+
+    try:
+        raw_bytes = pdf_path.read_bytes()
+    except OSError as exc:
+        return f"[Failed to read {pdf_path.name}: {exc}]"
+
+    collected: list[str] = []
+    collected.extend(_decode_pdf_literal_strings(raw_bytes))
+    for sm in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", raw_bytes, re.DOTALL):
+        payload = sm.group(1)
+        for cand in (payload,):
+            try:
+                decompressed = zlib.decompress(cand)
+            except zlib.error:
+                continue
+            collected.extend(_decode_pdf_literal_strings(decompressed))
+
+    text = " ".join(collected)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > max_chars:
+        return text[:max_chars] + "\n... [truncated]"
+    return text or f"[No extractable plain text in {pdf_path.name} ({len(raw_bytes)} bytes)]"
 
 
 async def run_python_generator_file(
