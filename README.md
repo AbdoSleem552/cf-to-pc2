@@ -14,20 +14,29 @@ cf-to-pc2/
 │   ├── request_utils.js    # Shared URL validation, payload encoding, fetch wrapper
 │   ├── popup.html / .css / .js
 │   └── icons/
-├── python_app/             # Python desktop GUI, WebSocket/HTTP bridge, parser & dumper
-│   ├── gui.py              # Modern dark desktop GUI (detect & dump contests/gyms)
-│   ├── cf_parser.py        # Codeforces contest/gym/problem/status HTML parser
-│   ├── dumper.py           # Async contest/gym detector, step cache & sequential dumper
-│   ├── solutions_dumper.py # Dumps AC/WA/TLE/RE submissions into solutions/
-│   ├── output_verifier.py  # Runs 1-4 AC solutions via PC^2 & verifies outputs (standard + interactive)
-│   ├── ai_agent.py         # Antigravity SDK prompt runner + standard/interactive test generator
+├── python_app/             # Modular Python desktop GUI, WebSocket/HTTP bridge & workflow engine
+│   ├── cf/                 # Codeforces models, URL parser, HTML statement & status parsers
+│   ├── pipeline/           # DAG flow models, disk/inferred step cache, cyclic branched runner
+│   ├── ai/                 # Antigravity prompt loader, quota classifier, code extractors & builders
+│   ├── verifier/           # Output comparator (float EPS/standard), WA/TLE/RE specs & interactive checks
+│   ├── ui/                 # Dark Slate-Zinc desktop UI (`theme`, `runtime`, `graph_widget`, `detail_window`, `settings_dialog`)
+│   ├── cf_parser.py        # Public facade re-exporting `python_app.cf`
+│   ├── dumper.py           # ContestDumper & public pipeline facade
+│   ├── solutions_dumper.py # Dumps AC/WA/TLE/RE submissions (skips unavailable/'N/A' sources)
+│   ├── output_verifier.py  # Solution judging & pipeline step factories facade
+│   ├── ai_agent.py         # AI workflow orchestrators & step factories
+│   ├── gui.py              # `CodeforcesDumperApp` orchestrator & `launch_gui`
+│   ├── graph_widget.py     # Compatibility re-export for `ui.graph_widget`
 │   ├── config.py           # Loads config.json settings & API key
 │   ├── server.py           # CodeforcesBridgeServer (async WebSocket + HTTP API)
 │   ├── client.py           # CodeforcesBridgeClient (sync HTTP client)
 │   ├── models.py           # ExtensionRequest / ExtensionResponse / exceptions
 │   └── main.py             # Entrypoint (`gui`, `serve`, `send`, `detect-type`, `generate-tests`, `setup-interactive`, `run-ac`, `verify-outputs`)
 ├── pc2_bridge/             # Separated PC^2 contest/judge automation package
-│   ├── runner.py           # CDP builder, pc2server/pc2aj runner, interactive CLICS validator runner
+│   ├── models.py           # `SubmissionSpec`, `PC2RunResult`, `resolve_pc2_dir`, language mapping
+│   ├── cdp.py              # Standard & interactive Contest Data Package (CDP) builder
+│   ├── validator.py        # Custom validator runner & live CLICS interactive stdio judge (`42=AC, 43=WA`)
+│   ├── runner.py           # Sequential PC^2 server/auto-judge runner & CLI facade
 │   └── __main__.py         # Standalone PC^2 CLI (`python -m pc2_bridge`)
 ├── config.json             # Local config (API key, model, bridge host/port)
 ├── config.example.json     # Safe config template

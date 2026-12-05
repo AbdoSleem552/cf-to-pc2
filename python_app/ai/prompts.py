@@ -1,0 +1,223 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+
+def _append_problem_sections(
+    parts: list[str],
+    problem_dir: Path,
+    *,
+    include_extras: bool = False,
+    include_type: bool = False,
+    include_samples: bool = False,
+    require_any_source: bool = False,
+) -> None:
+    """Append compact problem.json, optional problem_type.json, statement.md, and samples."""
+    problem_json_path = problem_dir / "problem.json"
+    if problem_json_path.is_file():
+        meta = json.loads(problem_json_path.read_text(encoding="utf-8"))
+        compact_meta: dict[str, Any] = {
+            "index": meta.get("index"),
+            "name": meta.get("name"),
+            "url": meta.get("url"),
+            "time_limit": meta.get("time_limit"),
+            "memory_limit": meta.get("memory_limit"),
+            "input_output": meta.get("input_output"),
+        }
+        if include_extras:
+            compact_meta["tags"] = meta.get("tags")
+            compact_meta["sample_count"] = len(meta.get("samples") or [])
+        parts.append(
+            "## problem.json\n" + json.dumps(compact_meta, indent=2, ensure_ascii=False)
+        )
+
+    if include_type:
+        pt_path = problem_dir / "problem_type.json"
+        if pt_path.is_file():
+            parts.append("## problem_type.json\n" + pt_path.read_text(encoding="utf-8"))
+
+    stmt_md_path = problem_dir / "statement.md"
+    if stmt_md_path.is_file():
+        parts.append("## statement.md\n" + stmt_md_path.read_text(encoding="utf-8"))
+    elif require_any_source and not problem_json_path.is_file():
+        raise FileNotFoundError(
+            f"Neither problem.json nor statement.md found in {problem_dir}"
+        )
+
+    if include_samples:
+        samples_dir = problem_dir / "samples"
+        if samples_dir.is_dir():
+            for s_path in sorted(samples_dir.glob("*.in"))[:2]:
+                content = s_path.read_text(encoding="utf-8")
+                if len(content) <= 2000:
+                    parts.append(
+                        f"## samples/{s_path.name}\n```\n{content.rstrip()}\n```"
+                    )
+
+
+def build_problem_analysis_message(problem_dir: Path) -> str:
+    """Build the user message containing dumped problem files for AI classification."""
+    parts: list[str] = [f"Analyze the Codeforces problem located in: {problem_dir}"]
+    _append_problem_sections(
+        parts, problem_dir, include_extras=True, require_any_source=True
+    )
+    parts.append("Classify this problem and return only the JSON schema.")
+    return "\n\n".join(parts)
+
+
+def build_test_generator_message(problem_dir: Path) -> str:
+    """Build the user message for generating standard problem corner & stress test cases."""
+    parts: list[str] = [
+        f"Generate a complete Python 3 test generator for the problem in: {problem_dir}"
+    ]
+    _append_problem_sections(
+        parts,
+        problem_dir,
+        include_type=True,
+        include_samples=True,
+        require_any_source=True,
+    )
+    parts.append(
+        "Write one complete Python 3 generator script in a ```python``` block that writes 12-20 "
+        ".in files (covering small, corner, adversarial, and max-constraint large cases) into sys.argv[1]."
+    )
+    return "\n\n".join(parts)
+
+
+def collect_escaping_solutions_from_disk(problem_dir: Path) -> list[dict[str, Any]]:
+    """Read any `unexpected_ac` entries from `check_outputs/{WA,TLE,RE}/summary.json`."""
+    found: list[dict[str, Any]] = []
+    for bucket in ("WA", "TLE", "RE"):
+        summary_file = problem_dir / "check_outputs" / bucket / "summary.json"
+        if not summary_file.is_file():
+            continue
+        try:
+            data = json.loads(summary_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        for item in data.get("solutions") or []:
+            if item.get("status") == "unexpected_ac":
+                sol_name = str(item.get("solution") or "")
+                found.append(
+                    {
+                        "bucket": bucket,
+                        "solution": sol_name,
+                        "rel_path": f"solutions/{bucket}/{sol_name}",
+                        "verdict_line": str(item.get("verdict_line") or ""),
+                        "actual_verdict": str(item.get("actual_verdict") or "AC"),
+                    }
+                )
+    return found
+
+
+def build_generator_update_message(
+    problem_dir: Path,
+    escaping_solutions: list[dict[str, Any]],
+) -> str:
+    """Build prompt input with problem statement, old `generator.py`, and passing wrong solutions."""
+    parts: list[str] = [
+        f"Update the Python 3 test generator for the problem in: {problem_dir}"
+    ]
+    _append_problem_sections(parts, problem_dir, include_type=True)
+
+    gen_path = problem_dir / "generator.py"
+    if gen_path.is_file():
+        parts.append(
+            f"## Existing generator.py\n```python\n{gen_path.read_text(encoding='utf-8').rstrip()}\n```"
+        )
+    else:
+        parts.append(
+            "## Existing generator.py\n(Not created yet — generate full initial + hack tests.)"
+        )
+
+    inputs_dir = problem_dir / "inputs"
+    if inputs_dir.is_dir():
+        existing_ins = sorted(p.name for p in inputs_dir.glob("*.in") if p.is_file())
+        if existing_ins:
+            parts.append("## Current inputs/*.in\n" + ", ".join(existing_ins))
+
+    sol_blocks: list[str] = []
+    for entry in escaping_solutions[:4]:
+        bucket = str(entry.get("bucket") or "WA")
+        sol_name = str(entry.get("solution") or "")
+        rel_path = str(entry.get("rel_path") or f"solutions/{bucket}/{sol_name}")
+        sol_file = problem_dir / rel_path
+        src = ""
+        if sol_file.is_file():
+            src = sol_file.read_text(encoding="utf-8", errors="replace")
+            if len(src) > 10000:
+                src = src[:10000] + "\n# ... [truncated]"
+        ext = sol_file.suffix.lstrip(".") or "txt"
+        verdict_line = str(entry.get("verdict_line") or "Yes")
+        sol_blocks.append(
+            f"### Escaping {bucket} solution: `{sol_name}` (PC^2 verdict: `{verdict_line}`)\n"
+            f"```{ext}\n{src.rstrip()}\n```"
+        )
+    if sol_blocks:
+        parts.append(
+            "## Escaping Solutions That Unexpectedly Passed\n\n"
+            + "\n\n".join(sol_blocks)
+        )
+
+    parts.append(
+        "Update `generator.py` to keep existing valid test cases AND add targeted hack tests that break "
+        "every escaping solution above (WA -> wrong output, TLE -> exceeds time limit, RE -> runtime crash). "
+        "Output ONLY ONE ```python``` fenced code block."
+    )
+    return "\n\n".join(parts)
+
+
+def build_interactive_validator_message(
+    problem_dir: Path,
+    feedback: dict[str, Any] | None = None,
+) -> str:
+    """Build user prompt message for generating or repairing interactive generator + PC^2 validator."""
+    parts: list[str] = [
+        f"Build/update PC^2 interactive test generator.py and CLICS validator.py for: {problem_dir}"
+    ]
+    _append_problem_sections(
+        parts, problem_dir, include_type=True, include_samples=True
+    )
+
+    if feedback:
+        old_gen = problem_dir / "interactive" / "generator.py"
+        old_val = problem_dir / "interactive" / "validator.py"
+        if old_gen.is_file():
+            parts.append(
+                f"## Existing interactive/generator.py\n```python\n{old_gen.read_text(encoding='utf-8').rstrip()}\n```"
+            )
+        if old_val.is_file():
+            parts.append(
+                f"## Existing interactive/validator.py\n```python\n{old_val.read_text(encoding='utf-8').rstrip()}\n```"
+            )
+
+        mode = str(feedback.get("mode") or "")
+        sols = list(feedback.get("solutions") or [])
+        fb_blocks: list[str] = []
+        for item in sols[:3]:
+            sol_name = str(item.get("solution") or "")
+            rel = str(item.get("rel_path") or "")
+            verdict_line = str(item.get("verdict_line") or "")
+            judge_msg = str(item.get("judge_message") or "")
+            src = ""
+            if rel and (problem_dir / rel).is_file():
+                src = (problem_dir / rel).read_text(
+                    encoding="utf-8", errors="replace"
+                )[:9000]
+            fb_blocks.append(
+                f"### {sol_name} (verdict: `{verdict_line}`)\n"
+                + (f"Validator feedback: `{judge_msg}`\n" if judge_msg else "")
+                + f"```\n{src.rstrip()}\n```"
+            )
+        header = (
+            "## REPAIR REQUIRED: Valid AC solution(s) failed against validator.py!\n"
+            "Fix protocol/flush/range bugs in `validator.py` so ALL valid AC solutions exit 42."
+            if mode == "ac_failed"
+            else "## REPAIR REQUIRED: Wrong solution(s) passed with exit code 42 (Yes)!\n"
+            "Update `generator.py` and/or `validator.py` so these solutions are rejected (exit 43 / TLE / RE)."
+        )
+        parts.append(header + "\n\n" + "\n\n".join(fb_blocks))
+
+    return "\n\n".join(parts)

@@ -1,13 +1,10 @@
+"""Desktop GUI application entrypoint backed by `python_app.ui`."""
+
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import ctypes
 import json
-import logging
-import os
-import sys
-import threading
 import time
 import tkinter as tk
 from collections.abc import Callable, Coroutine
@@ -24,22 +21,19 @@ from .ai_agent import (
     make_interactive_setup_pipeline_step,
     update_generator_with_ai,
 )
-from .cf_parser import DetectedContest, DetectedProblem, ParsedTarget
+from .cf_parser import DetectedContest, ParsedTarget
 from .config import REPO_ROOT, load_config
 from .dumper import (
     DEFAULT_STEPS,
-    ContestDumper,
     DumpOptions,
     PipelineStep,
     ProblemFlowState,
     SkipStep,
     StepRecord,
-    clear_contest_step_cache,
     is_interactive_problem_dir,
     save_problem_step_cache,
 )
-from .graph_widget import PipelineGraphCanvas
-from .models import BridgeError, ExtensionNotConnectedError
+from .models import ExtensionNotConnectedError
 from .output_verifier import (
     BUCKET_CHECK_SPECS,
     check_solutions_in_pc2_for_problem,
@@ -55,786 +49,35 @@ from .output_verifier import (
     test_interactive_wrong_for_problem,
     verify_ac_outputs_for_problem,
 )
-from .server import CodeforcesBridgeServer
 from .solutions_dumper import (
     SolutionDumpConfig,
     SolutionFetcher,
     make_dump_solutions_pipeline_step,
 )
-
-logger = logging.getLogger("cf_bridge.gui")
-
-PALETTE = {
-    "bg": "#0b0e14",
-    "card": "#12161f",
-    "surface": "#181d29",
-    "surface_alt": "#222938",
-    "border": "#262e3f",
-    "accent": "#2563eb",
-    "accent_hover": "#1d4ed8",
-    "success": "#059669",
-    "success_hover": "#047857",
-    "warn": "#f59e0b",
-    "error": "#ef4444",
-    "text": "#f1f5f9",
-    "muted": "#8896ab",
-}
-
-STATUS_COLORS = {
-    "pending": PALETTE["muted"],
-    "queued": PALETTE["muted"],
-    "running": "#60a5fa",
-    "done": "#10b981",
-    "skipped": "#64748b",
-    "failed": PALETTE["error"],
-}
-
-
-def _enable_windows_polish(root: tk.Misc) -> None:
-    if sys.platform != "win32":
-        return
-    with contextlib.suppress(OSError, AttributeError):
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    with contextlib.suppress(OSError, AttributeError):
-        root.update_idletasks()
-        hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(
-            hwnd, 20, ctypes.byref(ctypes.c_int(1)), 4
-        )
-
-
-def _open_local_path(path: Path, parent: tk.Misc) -> None:
-    if not path.exists():
-        messagebox.showinfo("Folder Not Created Yet", str(path), parent=parent)
-        return
-    try:
-        if sys.platform == "win32":
-            os.startfile(str(path))
-        else:
-            messagebox.showinfo("Path", str(path), parent=parent)
-    except OSError as exc:
-        messagebox.showerror("Open Folder Error", str(exc), parent=parent)
-
-
-def _make_button(
-    parent: tk.Misc,
-    text: str,
-    command: Callable[[], None],
-    *,
-    bg: str = PALETTE["surface"],
-    hover_bg: str = PALETTE["surface_alt"],
-    fg: str = PALETTE["text"],
-    padx: int = 12,
-    pady: int = 6,
-    font: tuple[str, int, str] | tuple[str, int] = ("Segoe UI", 9, "bold"),
-    outline: bool = True,
-) -> tk.Button:
-    is_accent = bg != PALETTE["surface"]
-    btn = tk.Button(
-        parent,
-        text=text,
-        command=command,
-        bg=bg,
-        fg=fg,
-        activebackground=hover_bg,
-        activeforeground=fg,
-        relief="flat",
-        bd=0,
-        highlightthickness=1 if (outline and not is_accent) else 0,
-        highlightbackground=PALETTE["border"],
-        padx=padx,
-        pady=pady,
-        cursor="hand2",
-        font=font,
-    )
-    btn.bind(
-        "<Enter>",
-        lambda _e: btn.configure(bg=hover_bg) if btn["state"] != "disabled" else None,
-    )
-    btn.bind("<Leave>", lambda _e: btn.configure(bg=bg))
-    return btn
-
-
-def _make_readonly_text(parent: tk.Misc) -> tuple[tk.Frame, tk.Text]:
-    frame = tk.Frame(parent, bg=PALETTE["card"])
-    txt = tk.Text(
-        frame,
-        bg=PALETTE["bg"],
-        fg=PALETTE["text"],
-        insertbackground=PALETTE["text"],
-        relief="flat",
-        wrap="word",
-        padx=12,
-        pady=12,
-        font=("Consolas", 10),
-        state="disabled",
-    )
-    scroll = ttk.Scrollbar(frame, orient="vertical", command=txt.yview)
-    txt.configure(yscrollcommand=scroll.set)
-    txt.pack(side="left", fill="both", expand=True)
-    scroll.pack(side="right", fill="y")
-    return frame, txt
-
-
-def _set_text(widget: tk.Text, content: str) -> None:
-    widget.configure(state="normal")
-    widget.delete("1.0", "end")
-    widget.insert("1.0", content)
-    widget.configure(state="disabled")
-
-
-class _BridgeRuntime:
-    """Runs CodeforcesBridgeServer inside a background asyncio thread."""
-
-    def __init__(self, host: str, port: int) -> None:
-        self.host = host
-        self.port = port
-        self.server = CodeforcesBridgeServer(host=host, port=port)
-        self.dumper = ContestDumper(self.server)
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._ready = threading.Event()
-        self._startup_error: Exception | None = None
-        self._thread = threading.Thread(target=self._run, daemon=True)
-
-    def start(self) -> None:
-        self._thread.start()
-        self._ready.wait(timeout=5.0)
-        if self._startup_error is not None:
-            raise self._startup_error
-
-    def _run(self) -> None:
-        loop = asyncio.new_event_loop()
-        self._loop = loop
-        asyncio.set_event_loop(loop)
-        try:
-            loop.run_until_complete(self.server.start())
-        except OSError as exc:
-            self._startup_error = exc
-            self._ready.set()
-            return
-        self._ready.set()
-        try:
-            loop.run_forever()
-        finally:
-            try:
-                loop.run_until_complete(self.server.stop())
-            except RuntimeError as exc:
-                logger.debug("Loop stop error: %s", exc)
-            loop.close()
-
-    def submit(
-        self,
-        coro: Coroutine[Any, Any, Any],
-        tk_root: tk.Tk,
-        on_success: Callable[[Any], None],
-        on_error: Callable[[Exception], None],
-    ) -> None:
-        if self._loop is None:
-            on_error(RuntimeError("Background asyncio loop is not running."))
-            return
-        fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
-
-        def _done(done_fut: Any) -> None:
-            try:
-                res = done_fut.result()
-
-                def _deliver_ok() -> None:
-                    on_success(res)
-
-                tk_root.after(0, _deliver_ok)
-            except (BridgeError, ValueError, OSError, RuntimeError, LookupError) as exc:
-
-                def _deliver_err(captured: Exception = exc) -> None:
-                    on_error(captured)
-
-                tk_root.after(0, _deliver_err)
-
-        fut.add_done_callback(_done)
-
-    def stop(self) -> None:
-        if self._loop is not None and self._loop.is_running():
-            self._loop.call_soon_threadsafe(self._loop.stop)
-        self._thread.join(timeout=3.0)
-
-
-class ProblemDetailWindow:
-    """Clean developer detail window showing interactive workflow graph, live chat, and files."""
-
-    _ACTIONABLE_STEPS: tuple[tuple[str, str], ...] = (
-        ("detect_type", "Detect Type (AI)"),
-        ("generate_tests", "Generate Tests (AI)"),
-        ("update_generator", "Update Generator (Cycle AI)"),
-        ("dump_solutions", "Dump Solutions"),
-        ("run_ac_pc2", "Run AC (PC^2)"),
-        ("verify_outputs", "Verify Outputs"),
-        ("check_wa", "Check WA (PC^2)"),
-        ("check_tle", "Check TLE (PC^2)"),
-        ("check_re", "Check RE (PC^2)"),
-        ("interactive_setup", "Interactive Gen & Validator (AI)"),
-        ("interactive_test_ac", "Test Interactive AC (42)"),
-        ("interactive_test_wrong", "Test Interactive Wrong (43)"),
-    )
-
-    def __init__(
-        self,
-        master: tk.Tk,
-        problem: DetectedProblem,
-        flow: ProblemFlowState,
-        on_close: Callable[[str], None],
-        on_run_step: Callable[[str, str], None] | None = None,
-        on_run_graph: Callable[[str], None] | None = None,
-    ) -> None:
-        self.problem = problem
-        self.flow = flow
-        self._on_close_cb = on_close
-        self._on_run_step = on_run_step
-        self._on_run_graph = on_run_graph
-        self._last_chat_sig: tuple[int, int] = (-1, -1)
-        self._last_stmt_content: str | None = None
-        self._last_samples_content: str | None = None
-        self._last_files_content: str | None = None
-        self._last_cycles_content: str | None = None
-
-        self.win = tk.Toplevel(master)
-        _enable_windows_polish(self.win)
-        self.win.title(f"{problem.index} — {problem.name}")
-        self.win.geometry("940x710")
-        self.win.minsize(740, 560)
-        self.win.configure(bg=PALETTE["bg"])
-        self.win.protocol("WM_DELETE_WINDOW", self._handle_close)
-
-        self._build_ui()
-        self.update_state(problem, flow)
-
-    def _build_ui(self) -> None:
-        outer = tk.Frame(self.win, bg=PALETTE["bg"], padx=16, pady=14)
-        outer.pack(fill="both", expand=True)
-
-        # Clean single-row header
-        hdr = tk.Frame(outer, bg=PALETTE["bg"])
-        hdr.pack(fill="x", pady=(0, 10))
-
-        left = tk.Frame(hdr, bg=PALETTE["bg"])
-        left.pack(side="left", fill="x", expand=True)
-
-        self.title_lbl = tk.Label(
-            left,
-            text="",
-            bg=PALETTE["bg"],
-            fg=PALETTE["text"],
-            font=("Segoe UI", 13, "bold"),
-            anchor="w",
-        )
-        self.title_lbl.pack(anchor="w")
-
-        self.meta_lbl = tk.Label(
-            left,
-            text="",
-            bg=PALETTE["bg"],
-            fg=PALETTE["muted"],
-            font=("Segoe UI", 9),
-            anchor="w",
-        )
-        self.meta_lbl.pack(anchor="w", pady=(2, 0))
-
-        right = tk.Frame(hdr, bg=PALETTE["bg"])
-        right.pack(side="right")
-
-        self.cycle_pill = tk.Label(
-            right,
-            text="↺ 0",
-            bg=PALETTE["surface"],
-            fg=PALETTE["muted"],
-            padx=8,
-            pady=4,
-            font=("Consolas", 8, "bold"),
-        )
-        self.cycle_pill.pack(side="left", padx=(0, 6))
-
-        self.status_pill = tk.Label(
-            right,
-            text="PENDING",
-            bg=PALETTE["surface"],
-            fg=PALETTE["muted"],
-            padx=10,
-            pady=4,
-            font=("Segoe UI", 8, "bold"),
-        )
-        self.status_pill.pack(side="left", padx=(0, 8))
-
-        if self._on_run_graph is not None:
-            _make_button(
-                right,
-                "Run Graph",
-                self._trigger_run_graph,
-                bg=PALETTE["accent"],
-                hover_bg=PALETTE["accent_hover"],
-                padx=12,
-                pady=4,
-            ).pack(side="left", padx=(0, 6))
-
-        if self._on_run_step is not None:
-            self.step_menu = tk.Menu(
-                self.win,
-                tearoff=0,
-                bg=PALETTE["surface"],
-                fg=PALETTE["text"],
-                activebackground=PALETTE["accent"],
-                activeforeground=PALETTE["text"],
-                relief="flat",
-                bd=1,
-                font=("Segoe UI", 9),
-            )
-            for s_key, s_label in self._ACTIONABLE_STEPS:
-                def _pick(key: str = s_key) -> None:
-                    self._trigger_single_step(key)
-
-                self.step_menu.add_command(label=s_label, command=_pick)
-
-            self.step_menu_btn = _make_button(
-                right,
-                "Run Step ▾",
-                self._open_step_menu,
-                padx=10,
-                pady=4,
-            )
-            self.step_menu_btn.pack(side="left", padx=(0, 6))
-
-        _make_button(
-            right,
-            "Open Folder",
-            self._open_problem_folder,
-            padx=10,
-            pady=4,
-        ).pack(side="left")
-
-        # Interactive Workflow Graph Panel
-        self.graph_canvas = PipelineGraphCanvas(
-            outer, on_node_click=self._on_graph_node_click
-        )
-        self.graph_canvas.pack(fill="x", pady=(0, 10))
-
-        # Tabs
-        self.notebook = ttk.Notebook(outer, style="Dark.TNotebook")
-        self.notebook.pack(fill="both", expand=True)
-
-        stmt_frame, self.statement_text = _make_readonly_text(self.notebook)
-        samples_frame, self.samples_text = _make_readonly_text(self.notebook)
-        steps_frame = tk.Frame(self.notebook, bg=PALETTE["card"], padx=8, pady=8)
-        self.chat_tab, self.chat_text = _make_readonly_text(self.notebook)
-        files_frame, self.files_text = _make_readonly_text(self.notebook)
-
-        self.notebook.add(stmt_frame, text="Statement")
-        self.notebook.add(samples_frame, text="Samples")
-        self.notebook.add(steps_frame, text="Steps & Cycles")
-        self.notebook.add(self.chat_tab, text="Live Chat")
-        self.notebook.add(files_frame, text="Files & Info")
-
-        self._configure_chat_tags()
-
-        steps_top = tk.Frame(steps_frame, bg=PALETTE["card"])
-        steps_top.pack(fill="both", expand=True)
-
-        self.steps_tree = ttk.Treeview(
-            steps_top,
-            columns=("order", "step", "visits", "status", "duration", "detail"),
-            show="headings",
-            style="Dark.Treeview",
-        )
-        self.steps_tree.heading("order", text="#")
-        self.steps_tree.heading("step", text="Node")
-        self.steps_tree.heading("visits", text="Runs")
-        self.steps_tree.heading("status", text="Status")
-        self.steps_tree.heading("duration", text="Time")
-        self.steps_tree.heading("detail", text="Detail")
-
-        self.steps_tree.column("order", width=36, anchor="center", stretch=False)
-        self.steps_tree.column("step", width=148, anchor="w", stretch=False)
-        self.steps_tree.column("visits", width=48, anchor="center", stretch=False)
-        self.steps_tree.column("status", width=80, anchor="center", stretch=False)
-        self.steps_tree.column("duration", width=68, anchor="center", stretch=False)
-        self.steps_tree.column("detail", width=340, anchor="w", stretch=True)
-
-        for status_name, color in STATUS_COLORS.items():
-            self.steps_tree.tag_configure(status_name, foreground=color)
-
-        steps_scroll = ttk.Scrollbar(
-            steps_top, orient="vertical", command=self.steps_tree.yview
-        )
-        self.steps_tree.configure(yscrollcommand=steps_scroll.set)
-        self.steps_tree.pack(side="left", fill="both", expand=True)
-        steps_scroll.pack(side="right", fill="y")
-
-        cycles_box = tk.Frame(
-            steps_frame,
-            bg=PALETTE["bg"],
-            highlightbackground=PALETTE["border"],
-            highlightthickness=1,
-            padx=10,
-            pady=6,
-        )
-        cycles_box.pack(fill="x", pady=(8, 0))
-        tk.Label(
-            cycles_box,
-            text="CYCLE HISTORY",
-            bg=PALETTE["bg"],
-            fg=PALETTE["muted"],
-            font=("Segoe UI", 8, "bold"),
-            anchor="w",
-        ).pack(fill="x")
-        self.cycles_lbl = tk.Label(
-            cycles_box,
-            text="No feedback cycles triggered yet.",
-            bg=PALETTE["bg"],
-            fg=PALETTE["muted"],
-            font=("Consolas", 8),
-            anchor="w",
-            justify="left",
-        )
-        self.cycles_lbl.pack(fill="x", pady=(2, 0))
-
-    def _open_step_menu(self) -> None:
-        bx = self.step_menu_btn.winfo_rootx()
-        by = self.step_menu_btn.winfo_rooty() + self.step_menu_btn.winfo_height()
-        self.step_menu.tk_popup(bx, by)
-
-    def _on_graph_node_click(self, step_key: str) -> None:
-        actionable_keys = {k for k, _ in self._ACTIONABLE_STEPS}
-        if step_key in actionable_keys:
-            self._trigger_single_step(step_key)
-
-    def _trigger_run_graph(self) -> None:
-        if self._on_run_graph is not None:
-            self.show_live_chat_tab()
-            self._on_run_graph(self.problem.index)
-
-    def _trigger_single_step(self, step_key: str) -> None:
-        if self._on_run_step is not None:
-            self.show_live_chat_tab()
-            self._on_run_step(self.problem.index, step_key)
-
-    def _configure_chat_tags(self) -> None:
-        self.chat_text.tag_configure("meta", foreground=PALETTE["muted"])
-        self.chat_text.tag_configure(
-            "role_step", foreground="#38bdf8", font=("Consolas", 10, "bold")
-        )
-        self.chat_text.tag_configure(
-            "role_prompt", foreground="#fbbf24", font=("Consolas", 10, "bold")
-        )
-        self.chat_text.tag_configure(
-            "role_thought", foreground="#94a3b8", font=("Consolas", 9, "italic")
-        )
-        self.chat_text.tag_configure(
-            "role_model", foreground="#4ade80", font=("Consolas", 10, "bold")
-        )
-        self.chat_text.tag_configure(
-            "role_tool", foreground="#c084fc", font=("Consolas", 10, "bold")
-        )
-        self.chat_text.tag_configure(
-            "role_retry", foreground="#fb923c", font=("Consolas", 10, "bold")
-        )
-        self.chat_text.tag_configure(
-            "role_error", foreground="#f87171", font=("Consolas", 10, "bold")
-        )
-        self.chat_text.tag_configure("body", foreground=PALETTE["text"])
-        self.chat_text.tag_configure(
-            "thought_body", foreground="#94a3b8", font=("Consolas", 9, "italic")
-        )
-
-    def show_live_chat_tab(self) -> None:
-        self.notebook.select(self.chat_tab)
-
-    def _render_chat_log(self, flow: ProblemFlowState) -> None:
-        sig = (
-            len(flow.chat_log),
-            len(flow.chat_log[-1].text) if flow.chat_log else 0,
-        )
-        if sig == self._last_chat_sig:
-            return
-        self._last_chat_sig = sig
-
-        at_bottom = self.chat_text.yview()[1] >= 0.95 or len(flow.chat_log) <= 1
-        self.chat_text.configure(state="normal")
-        self.chat_text.delete("1.0", "end")
-
-        if not flow.chat_log:
-            self.chat_text.insert(
-                "end",
-                "No step or model chat yet.\n"
-                "Run Dump or click 'Detect Type (AI)' above to watch live interaction between each step and the model.\n",
-                "meta",
-            )
-        else:
-            role_labels = {
-                "step": "STEP",
-                "prompt": "STEP -> MODEL",
-                "thought": "MODEL THINKING",
-                "model": "MODEL",
-                "tool": "TOOL",
-                "retry": "RETRY",
-                "error": "ERROR",
-            }
-            for entry in flow.chat_log:
-                label = role_labels.get(entry.role, entry.role.upper())
-                role_tag = f"role_{entry.role}"
-                body_tag = "thought_body" if entry.role == "thought" else "body"
-                self.chat_text.insert("end", f"[{entry.timestamp}] ", "meta")
-                self.chat_text.insert("end", f"[{label}] ", role_tag)
-                self.chat_text.insert("end", f"({entry.step_label})\n", "meta")
-                text_body = entry.text if entry.text.endswith("\n") else entry.text + "\n"
-                self.chat_text.insert("end", text_body + "\n", body_tag)
-
-        if at_bottom:
-            self.chat_text.see("end")
-        self.chat_text.configure(state="disabled")
-
-    def focus(self) -> None:
-        self.win.deiconify()
-        self.win.lift()
-        self.win.focus_force()
-
-    def _open_problem_folder(self) -> None:
-        if self.flow.output_dir is not None:
-            _open_local_path(self.flow.output_dir, self.win)
-
-    def _handle_close(self) -> None:
-        self._on_close_cb(self.problem.index)
-        self.win.destroy()
-
-    def update_state(self, problem: DetectedProblem, flow: ProblemFlowState) -> None:
-        self.problem = problem
-        self.flow = flow
-
-        self.title_lbl.configure(text=f"{problem.index}. {problem.name}")
-        limits = problem.limits_summary() or "Limits not parsed"
-        folder_str = str(flow.output_dir) if flow.output_dir else "(not set)"
-        self.meta_lbl.configure(text=f"{limits}   •   Folder: {folder_str}")
-
-        status_color = STATUS_COLORS.get(flow.overall_status, PALETTE["muted"])
-        self.status_pill.configure(
-            text=flow.overall_status.upper(),
-            fg=status_color,
-        )
-        cycle_fg = PALETTE["warn"] if flow.cycle_count > 0 else PALETTE["muted"]
-        self.cycle_pill.configure(
-            text=f"↺ {flow.cycle_count} cycle{'s' if flow.cycle_count != 1 else ''}",
-            fg=cycle_fg,
-        )
-        self.graph_canvas.update_flow(flow)
-
-        # Steps & Cycles table
-        for item in self.steps_tree.get_children():
-            self.steps_tree.delete(item)
-        for idx, step in enumerate(flow.steps, start=1):
-            dur = f"{step.duration_ms} ms" if step.duration_ms is not None else "-"
-            runs_txt = f"×{step.visits}" if step.visits > 0 else "-"
-            self.steps_tree.insert(
-                "",
-                "end",
-                values=(idx, step.label, runs_txt, step.status.upper(), dur, step.detail or "-"),
-                tags=(step.status,),
-            )
-
-        if flow.cycle_history:
-            cycles_txt = "\n".join(
-                f"Cycle #{c.get('cycle')}: {c.get('from')} ↺ {c.get('to')} — {c.get('reason')}"
-                for c in flow.cycle_history
-            )
-            cycles_fg = PALETTE["warn"]
-        else:
-            cycles_txt = "No feedback cycles triggered yet."
-            cycles_fg = PALETTE["muted"]
-        if cycles_txt != self._last_cycles_content:
-            self._last_cycles_content = cycles_txt
-            self.cycles_lbl.configure(text=cycles_txt, fg=cycles_fg)
-
-        # Statement tab
-        stmt_body = (
-            problem.statement_text
-            if problem.statement_text
-            else f"{problem.index}. {problem.name}\n"
-            f"URL: {problem.url}\n"
-            f"Limits: {limits}\n\n"
-            "Statement has not been fetched yet or this problem uses a PDF statement."
-        )
-        if stmt_body != self._last_stmt_content:
-            self._last_stmt_content = stmt_body
-            _set_text(self.statement_text, stmt_body)
-
-        # Samples tab
-        if problem.samples:
-            blocks = [
-                f"=== Sample {s.index} Input ===\n{s.input_text.rstrip()}\n\n"
-                f"=== Sample {s.index} Output ===\n{s.output_text.rstrip()}\n"
-                for s in problem.samples
-            ]
-            samples_body = "\n".join(blocks)
-        else:
-            samples_body = "No sample tests detected for this problem."
-        if samples_body != self._last_samples_content:
-            self._last_samples_content = samples_body
-            _set_text(self.samples_text, samples_body)
-
-        # Files & Info tab
-        tags_str = ", ".join(problem.tags) if problem.tags else "-"
-        saved_str = "\n  ".join(flow.saved_files) if flow.saved_files else "(none yet)"
-        images_str = "\n  ".join(problem.image_urls) if problem.image_urls else "(none)"
-        info_lines = [
-            f"Index      : {problem.index}",
-            f"Name       : {problem.name}",
-            f"URL        : {problem.url}",
-            f"Limits     : {limits}",
-            f"I/O        : {problem.input_output or '-'}",
-            f"Rating     : {problem.rating if problem.rating is not None else '-'}",
-            f"Tags       : {tags_str}",
-            f"Status     : {flow.overall_status} ({flow.current_step_label})",
-            f"Output Dir : {folder_str}",
-            "",
-            "Saved Files:",
-            f"  {saved_str}",
-            "",
-            "Detected Image URLs:",
-            f"  {images_str}",
-        ]
-        if flow.output_dir is not None:
-            pt_file = flow.output_dir / "problem_type.json"
-            if pt_file.is_file():
-                info_lines.extend(
-                    ["", "Detected Problem Type (problem_type.json):", pt_file.read_text(encoding="utf-8")]
-                )
-            sol_manifest = flow.output_dir / "solutions" / "manifest.json"
-            if sol_manifest.is_file():
-                try:
-                    m_data = json.loads(sol_manifest.read_text(encoding="utf-8"))
-                    c = m_data.get("counts") or {}
-                    info_lines.extend(
-                        [
-                            "",
-                            (
-                                f"Dumped Solutions (AC:{c.get('AC', 0)} WA:{c.get('WA', 0)} "
-                                f"TLE:{c.get('TLE', 0)} RE:{c.get('RE', 0)}):"
-                            ),
-                            *[
-                                f"  {s.get('file')} ({s.get('language')}, passed={s.get('passed_test_count')})"
-                                for s in (m_data.get("solutions") or [])
-                            ],
-                        ]
-                    )
-                except (OSError, json.JSONDecodeError):
-                    pass
-            ac_summary = flow.output_dir / "ac_outputs" / "summary.json"
-            if ac_summary.is_file():
-                try:
-                    ac_data = json.loads(ac_summary.read_text(encoding="utf-8"))
-                    info_lines.extend(
-                        [
-                            "",
-                            (
-                                f"PC^2 AC Runs ({ac_data.get('ac_count', 0)} solution(s), "
-                                f"{ac_data.get('input_count', 0)} input(s)):"
-                            ),
-                            *[
-                                f"  {s.get('solution')} [{s.get('language')}]: {s.get('verdict_line') or 'done'}"
-                                for s in (ac_data.get("solutions") or [])
-                            ],
-                        ]
-                    )
-                except (OSError, json.JSONDecodeError):
-                    pass
-            verify_report = flow.output_dir / "verification_report.json"
-            if verify_report.is_file():
-                try:
-                    vr = json.loads(verify_report.read_text(encoding="utf-8"))
-                    eps_val = vr.get("eps")
-                    eps_str = f", eps={eps_val:g}" if isinstance(eps_val, (int, float)) else ""
-                    info_lines.extend(
-                        [
-                            "",
-                            (
-                                f"Verification Report (mode={vr.get('mode')}{eps_str}, "
-                                f"matched={vr.get('matched_tests', 0)}/{vr.get('total_tests', 0)}, "
-                                f"warnings={vr.get('warning_count', 0)}):"
-                            ),
-                            *[
-                                f"  [WARNING] {w.get('message')}"
-                                for w in (vr.get("warnings") or [])
-                            ],
-                        ]
-                    )
-                except (OSError, json.JSONDecodeError, TypeError, ValueError):
-                    pass
-            for bucket in ("WA", "TLE", "RE"):
-                chk_summary = flow.output_dir / "check_outputs" / bucket / "summary.json"
-                if not chk_summary.is_file():
-                    continue
-                try:
-                    chk_data = json.loads(chk_summary.read_text(encoding="utf-8"))
-                    info_lines.extend(
-                        [
-                            "",
-                            (
-                                f"PC^2 {bucket} Check ({chk_data.get('matched_count', 0)}/"
-                                f"{chk_data.get('checked_count', 0)} matched, "
-                                f"warnings={chk_data.get('warning_count', 0)}):"
-                            ),
-                            *[
-                                f"  {s.get('solution')} [{s.get('actual_verdict')}]: {s.get('verdict_line') or 'done'}"
-                                for s in (chk_data.get("solutions") or [])
-                            ],
-                            *[
-                                f"  {w.get('message')}"
-                                for w in (chk_data.get("warnings") or [])
-                            ],
-                        ]
-                    )
-                except (OSError, json.JSONDecodeError, TypeError, ValueError):
-                    pass
-            for title_lbl, fname in (
-                ("Interactive AC Validator Test (expect 42)", "ac_summary.json"),
-                ("Interactive Wrong Validator Test (expect non-42)", "wrong_summary.json"),
-            ):
-                int_sum = flow.output_dir / "interactive" / fname
-                if not int_sum.is_file():
-                    continue
-                try:
-                    idata = json.loads(int_sum.read_text(encoding="utf-8"))
-                    info_lines.extend(
-                        [
-                            "",
-                            (
-                                f"{title_lbl} ({idata.get('matched_count', 0)}/"
-                                f"{idata.get('checked_count', 0)} matched, "
-                                f"warnings={idata.get('warning_count', 0)}):"
-                            ),
-                            *[
-                                (
-                                    f"  {s.get('solution')} [{s.get('actual_verdict')}]: "
-                                    f"{s.get('verdict_line') or 'done'}"
-                                    + (
-                                        f" ({s.get('judge_message')})"
-                                        if s.get("judge_message")
-                                        else ""
-                                    )
-                                )
-                                for s in (idata.get("solutions") or [])
-                            ],
-                            *[
-                                f"  {w.get('message')}"
-                                for w in (idata.get("warnings") or [])
-                            ],
-                        ]
-                    )
-                except (OSError, json.JSONDecodeError, TypeError, ValueError):
-                    pass
-        if flow.error:
-            info_lines.extend(["", f"Error: {flow.error}"])
-        files_body = "\n".join(info_lines)
-        if files_body != self._last_files_content:
-            self._last_files_content = files_body
-            _set_text(self.files_text, files_body)
-
-        # Live Chat tab
-        self._render_chat_log(flow)
+from .ui import (
+    PALETTE,
+    STATUS_COLORS,
+    BridgeRuntime,
+    PipelineGraphCanvas,
+    ProblemDetailWindow,
+    enable_windows_polish,
+    make_button,
+    open_local_path,
+    open_settings_dialog,
+    setup_ttk_styles,
+)
+
+_BridgeRuntime = BridgeRuntime
+
+__all__ = [
+    "PALETTE",
+    "STATUS_COLORS",
+    "BridgeRuntime",
+    "CodeforcesDumperApp",
+    "PipelineGraphCanvas",
+    "ProblemDetailWindow",
+    "launch_gui",
+]
 
 
 class CodeforcesDumperApp:
@@ -847,13 +90,13 @@ class CodeforcesDumperApp:
         default_output_dir: Path | None = None,
     ) -> None:
         self.root = tk.Tk()
-        _enable_windows_polish(self.root)
+        enable_windows_polish(self.root)
         self.root.title("Codeforces Contest & Gym Dumper")
         self.root.geometry("980x680")
         self.root.minsize(780, 520)
         self.root.configure(bg=PALETTE["bg"])
 
-        self.runtime = _BridgeRuntime(host=host, port=port)
+        self.runtime = BridgeRuntime(host=host, port=port)
         self.runtime.start()
 
         cfg = load_config()
@@ -882,11 +125,7 @@ class CodeforcesDumperApp:
         self.enable_interactive_pipeline = False
         self.pc2_dir_override: str = cfg.pc2_dir
         self.max_ac_for_verify: int = cfg.max_ac_for_verify
-        langs = [
-            tok.strip()
-            for tok in cfg.solution_languages.split(",")
-            if tok.strip()
-        ]
+        langs = [tok.strip() for tok in cfg.solution_languages.split(",") if tok.strip()]
         self.solution_config = SolutionDumpConfig(
             ac_count=cfg.solutions_ac_count,
             wa_count=cfg.solutions_wa_count,
@@ -895,89 +134,15 @@ class CodeforcesDumperApp:
             languages=langs or None,
         )
         self.solution_fetcher = SolutionFetcher(self.runtime.server)
-        self._setup_styles()
+        setup_ttk_styles(self.root)
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._poll_connection_status()
-
-    def _setup_styles(self) -> None:
-        style = ttk.Style(self.root)
-        style.theme_use("clam")
-
-        style.configure(
-            "Dark.Treeview",
-            background=PALETTE["card"],
-            foreground=PALETTE["text"],
-            fieldbackground=PALETTE["card"],
-            borderwidth=0,
-            rowheight=34,
-            font=("Segoe UI", 9),
-        )
-        style.map(
-            "Dark.Treeview",
-            background=[("selected", PALETTE["surface_alt"])],
-            foreground=[("selected", PALETTE["text"])],
-        )
-        style.configure(
-            "Dark.Treeview.Heading",
-            background=PALETTE["surface"],
-            foreground=PALETTE["muted"],
-            relief="flat",
-            borderwidth=0,
-            font=("Segoe UI", 9, "bold"),
-        )
-        style.map(
-            "Dark.Treeview.Heading",
-            background=[("active", PALETTE["surface_alt"])],
-        )
-
-        style.configure(
-            "Dark.TNotebook",
-            background=PALETTE["bg"],
-            borderwidth=0,
-        )
-        style.configure(
-            "Dark.TNotebook.Tab",
-            background=PALETTE["surface"],
-            foreground=PALETTE["muted"],
-            padding=[14, 7],
-            borderwidth=0,
-            font=("Segoe UI", 9, "bold"),
-        )
-        style.map(
-            "Dark.TNotebook.Tab",
-            background=[("selected", PALETTE["card"]), ("active", PALETTE["surface_alt"])],
-            foreground=[("selected", PALETTE["text"]), ("active", PALETTE["text"])],
-        )
-
-        style.configure(
-            "Dark.TCombobox",
-            fieldbackground=PALETTE["surface"],
-            background=PALETTE["surface"],
-            foreground=PALETTE["text"],
-            arrowcolor=PALETTE["text"],
-            borderwidth=1,
-            padding=4,
-        )
-        style.map(
-            "Dark.TCombobox",
-            fieldbackground=[("readonly", PALETTE["surface"])],
-            foreground=[("readonly", PALETTE["text"])],
-        )
-
-        style.configure(
-            "Accent.Horizontal.TProgressbar",
-            troughcolor=PALETTE["surface"],
-            background=PALETTE["accent"],
-            borderwidth=0,
-            thickness=7,
-        )
 
     def _build_ui(self) -> None:
         outer = tk.Frame(self.root, bg=PALETTE["bg"], padx=16, pady=14)
         outer.pack(fill="both", expand=True)
 
-        # Header
         header = tk.Frame(outer, bg=PALETTE["bg"])
         header.pack(fill="x", pady=(0, 10))
 
@@ -1014,20 +179,15 @@ class CodeforcesDumperApp:
         )
         self.conn_pill.pack(side="left", padx=(0, 8))
 
-        self.active_tab_btn = _make_button(
+        self.active_tab_btn = make_button(
             status_col,
             "Active CF Tab",
             self._detect_from_active_tab,
         )
         self.active_tab_btn.pack(side="left", padx=(0, 6))
 
-        _make_button(
-            status_col,
-            "Settings",
-            self._open_options_dialog,
-        ).pack(side="left")
+        make_button(status_col, "Settings", self._open_options_dialog).pack(side="left")
 
-        # Controls Card
         ctrl_card = tk.Frame(
             outer,
             bg=PALETTE["card"],
@@ -1077,7 +237,7 @@ class CodeforcesDumperApp:
             font=("Segoe UI", 9),
         ).pack(side="left", padx=(0, 8))
 
-        self.detect_btn = _make_button(
+        self.detect_btn = make_button(
             row1,
             "Detect Problems",
             self._on_detect_clicked,
@@ -1115,14 +275,14 @@ class CodeforcesDumperApp:
         )
         out_entry.pack(side="left", fill="x", expand=True, ipady=4, padx=(0, 8))
 
-        _make_button(row2, "Browse", self._browse_output, padx=10, pady=5).pack(
+        make_button(row2, "Browse", self._browse_output, padx=10, pady=5).pack(
             side="left", padx=(0, 6)
         )
-        _make_button(row2, "Open", self._open_output_folder, padx=10, pady=5).pack(
+        make_button(row2, "Open", self._open_output_folder, padx=10, pady=5).pack(
             side="left", padx=(0, 8)
         )
 
-        self.dump_btn = _make_button(
+        self.dump_btn = make_button(
             row2,
             "Dump (0)",
             self._on_dump_clicked,
@@ -1133,7 +293,6 @@ class CodeforcesDumperApp:
         )
         self.dump_btn.pack(side="left")
 
-        # Main Card: ONLY Problems & Dynamic Status
         main_card = tk.Frame(
             outer,
             bg=PALETTE["card"],
@@ -1168,7 +327,7 @@ class CodeforcesDumperApp:
         )
         self.contest_title_label.pack(side="left", fill="x", expand=True)
 
-        self.attachments_btn = _make_button(
+        self.attachments_btn = make_button(
             contest_bar,
             "Attachments (0)",
             self._show_attachments_dialog,
@@ -1178,10 +337,10 @@ class CodeforcesDumperApp:
         )
         self.attachments_btn.pack(side="right", padx=(6, 0))
 
-        _make_button(
+        make_button(
             contest_bar, "None", self._select_none, padx=8, pady=3, font=("Segoe UI", 8, "bold")
         ).pack(side="right", padx=(4, 0))
-        _make_button(
+        make_button(
             contest_bar, "All", self._select_all, padx=8, pady=3, font=("Segoe UI", 8, "bold")
         ).pack(side="right")
 
@@ -1196,19 +355,17 @@ class CodeforcesDumperApp:
             style="Dark.Treeview",
             selectmode="browse",
         )
-        self.problems_tree.heading("selected", text="Dump")
-        self.problems_tree.heading("index", text="#")
-        self.problems_tree.heading("name", text="Problem")
-        self.problems_tree.heading("samples", text="Samples")
-        self.problems_tree.heading("step_path", text="Flow Path")
-        self.problems_tree.heading("status", text="Status")
-
-        self.problems_tree.column("selected", width=52, anchor="center", stretch=False)
-        self.problems_tree.column("index", width=48, anchor="center", stretch=False)
-        self.problems_tree.column("name", width=230, anchor="w", stretch=True)
-        self.problems_tree.column("samples", width=65, anchor="center", stretch=False)
-        self.problems_tree.column("step_path", width=330, anchor="w", stretch=True)
-        self.problems_tree.column("status", width=165, anchor="w", stretch=False)
+        col_specs: tuple[tuple[str, str, int, Literal["center", "w"], bool], ...] = (
+            ("selected", "Dump", 52, "center", False),
+            ("index", "#", 48, "center", False),
+            ("name", "Problem", 230, "w", True),
+            ("samples", "Samples", 65, "center", False),
+            ("step_path", "Flow Path", 330, "w", True),
+            ("status", "Status", 165, "w", False),
+        )
+        for col, heading, width, anchor, stretch in col_specs:
+            self.problems_tree.heading(col, text=heading)
+            self.problems_tree.column(col, width=width, anchor=anchor, stretch=stretch)
 
         for status_name, color in STATUS_COLORS.items():
             self.problems_tree.tag_configure(status_name, foreground=color)
@@ -1233,7 +390,6 @@ class CodeforcesDumperApp:
             anchor="w",
         ).pack(fill="x", pady=(6, 0))
 
-        # Footer Progress
         footer = tk.Frame(outer, bg=PALETTE["bg"])
         footer.pack(fill="x")
 
@@ -1280,6 +436,13 @@ class CodeforcesDumperApp:
 
     def _current_output_dir(self) -> Path:
         return Path(self.output_var.get().strip() or str(self.default_output))
+
+    def _pc2_override_path(self) -> Path | None:
+        return (
+            Path(self.pc2_dir_override).expanduser()
+            if self.pc2_dir_override.strip()
+            else None
+        )
 
     def _detect_from_active_tab(self) -> None:
         if self._busy:
@@ -1394,8 +557,7 @@ class CodeforcesDumperApp:
         if self.enable_run_ac_pc2:
             steps.append(
                 make_run_ac_pc2_pipeline_step(
-                    max_ac=self.max_ac_for_verify,
-                    pc2_dir=pc2_path,
+                    max_ac=self.max_ac_for_verify, pc2_dir=pc2_path
                 )
             )
         if self.enable_verify_outputs:
@@ -1533,7 +695,6 @@ class CodeforcesDumperApp:
             self.selected_indices.remove(index)
         else:
             self.selected_indices.add(index)
-
         self._rebuild_flows()
         self._refresh_problem_tree()
 
@@ -1563,13 +724,6 @@ class CodeforcesDumperApp:
             _on_detail_close,
             on_run_step=self._run_step_for_problem,
             on_run_graph=self._run_graph_for_problem,
-        )
-
-    def _pc2_override_path(self) -> Path | None:
-        return (
-            Path(self.pc2_dir_override).expanduser()
-            if self.pc2_dir_override.strip()
-            else None
         )
 
     def _run_step_for_problem(self, index: str, step_key: str) -> None:
@@ -1988,10 +1142,7 @@ class CodeforcesDumperApp:
             self.progress.stop()
             self.progress.configure(mode="determinate", value=100)
             self._update_single_problem_row(index, done_flow.copy())
-            self._set_busy(
-                False,
-                f"[{index}] {done_flow.current_step_label}",
-            )
+            self._set_busy(False, f"[{index}] {done_flow.current_step_label}")
 
         def _err(exc: Exception) -> None:
             self.progress.stop()
@@ -2186,310 +1337,10 @@ class CodeforcesDumperApp:
         else:
             target = self._current_output_dir()
         target.mkdir(parents=True, exist_ok=True)
-        _open_local_path(target, self.root)
+        open_local_path(target, self.root)
 
     def _open_options_dialog(self) -> None:
-        dlg = tk.Toplevel(self.root)
-        _enable_windows_polish(dlg)
-        dlg.title("Pipeline Settings")
-        dlg.geometry("690x515")
-        dlg.resizable(False, False)
-        dlg.configure(bg=PALETTE["bg"])
-        dlg.transient(self.root)
-        dlg.grab_set()
-
-        root_pad = tk.Frame(dlg, bg=PALETTE["bg"], padx=16, pady=14)
-        root_pad.pack(fill="both", expand=True)
-
-        cols = tk.Frame(root_pad, bg=PALETTE["bg"])
-        cols.pack(fill="both", expand=True)
-        left_col = tk.Frame(cols, bg=PALETTE["bg"])
-        left_col.pack(side="left", fill="both", expand=True, padx=(0, 8))
-        right_col = tk.Frame(cols, bg=PALETTE["bg"])
-        right_col.pack(side="left", fill="both", expand=True, padx=(8, 0))
-
-        def _section(parent: tk.Misc, title: str) -> tk.Frame:
-            card = tk.Frame(
-                parent,
-                bg=PALETTE["card"],
-                highlightbackground=PALETTE["border"],
-                highlightthickness=1,
-                padx=12,
-                pady=10,
-            )
-            card.pack(fill="x", pady=(0, 10))
-            tk.Label(
-                card,
-                text=title,
-                bg=PALETTE["card"],
-                fg=PALETTE["muted"],
-                font=("Segoe UI", 8, "bold"),
-                anchor="w",
-            ).pack(fill="x", pady=(0, 6))
-            return card
-
-        def _add_check(card: tk.Misc, text: str, var: tk.BooleanVar) -> None:
-            tk.Checkbutton(
-                card,
-                text=text,
-                variable=var,
-                bg=PALETTE["card"],
-                fg=PALETTE["text"],
-                activebackground=PALETTE["card"],
-                activeforeground=PALETTE["text"],
-                selectcolor=PALETTE["surface"],
-                highlightthickness=0,
-                bd=0,
-                font=("Segoe UI", 9),
-                anchor="w",
-            ).pack(fill="x", pady=2)
-
-        # Left 1: Dump & Cache
-        dump_card = _section(left_col, "DUMP & CACHE")
-        v_html = tk.BooleanVar(value=self.dump_options.save_html)
-        v_md = tk.BooleanVar(value=self.dump_options.save_markdown)
-        v_samp = tk.BooleanVar(value=self.dump_options.save_samples)
-        v_att = tk.BooleanVar(value=self.dump_options.download_attachments)
-        v_img = tk.BooleanVar(value=self.dump_options.download_images)
-        v_cache = tk.BooleanVar(value=self.dump_options.use_cache)
-        for lbl, var in (
-            ("Save HTML statements", v_html),
-            ("Save Markdown statements", v_md),
-            ("Save sample tests (.in / .ans)", v_samp),
-            ("Download attachments / PDFs", v_att),
-            ("Download statement images", v_img),
-            ("Cache completed steps on disk", v_cache),
-        ):
-            _add_check(dump_card, lbl, var)
-
-        # Left 2: AI & Cycle Repair
-        ai_card = _section(left_col, "AI & REPAIR CYCLES")
-        v_detect = tk.BooleanVar(value=self.enable_ai_detect_type)
-        v_gen = tk.BooleanVar(value=self.enable_ai_generate_tests)
-        _add_check(ai_card, "Detect problem type (AI)", v_detect)
-        _add_check(ai_card, "Generate / refine tests (AI)", v_gen)
-
-        cyc_row = tk.Frame(ai_card, bg=PALETTE["card"])
-        cyc_row.pack(fill="x", pady=(6, 0))
-        tk.Label(
-            cyc_row,
-            text="Max repair cycles (0–5):",
-            bg=PALETTE["card"],
-            fg=PALETTE["muted"],
-            font=("Segoe UI", 9),
-        ).pack(side="left", padx=(0, 8))
-        max_cycles_var = tk.StringVar(value=str(self.max_repair_cycles))
-        tk.Entry(
-            cyc_row,
-            textvariable=max_cycles_var,
-            width=4,
-            bg=PALETTE["surface"],
-            fg=PALETTE["text"],
-            insertbackground=PALETTE["text"],
-            relief="flat",
-            justify="center",
-            font=("Consolas", 9),
-        ).pack(side="left", ipady=2)
-
-        # Right: Solutions & PC^2 Verification
-        pc2_card = _section(right_col, "SOLUTIONS & PC^2 GRAPH")
-        v_sols = tk.BooleanVar(value=self.enable_dump_solutions)
-        v_ac_pc2 = tk.BooleanVar(value=self.enable_run_ac_pc2)
-        v_verify = tk.BooleanVar(value=self.enable_verify_outputs)
-        v_chk_wa = tk.BooleanVar(value=self.enable_check_wa)
-        v_chk_tle = tk.BooleanVar(value=self.enable_check_tle)
-        v_chk_re = tk.BooleanVar(value=self.enable_check_re)
-        v_int = tk.BooleanVar(value=self.enable_interactive_pipeline)
-        for lbl, var in (
-            ("Dump AC / WA / TLE / RE solutions", v_sols),
-            ("Run 1–4 AC solutions in PC^2", v_ac_pc2),
-            ("Verify AC outputs (avg floats / EPS)", v_verify),
-            ("Check WA solutions (↺ cycle if passed)", v_chk_wa),
-            ("Check TLE solutions (↺ cycle if passed)", v_chk_tle),
-            ("Check RE solutions (↺ cycle if passed)", v_chk_re),
-            ("Interactive branch + End (validator & AC/Wrong)", v_int),
-        ):
-            _add_check(pc2_card, lbl, var)
-
-        sol_row = tk.Frame(pc2_card, bg=PALETTE["card"])
-        sol_row.pack(fill="x", pady=(8, 4))
-        count_vars: dict[str, tk.StringVar] = {}
-        for label, val in (
-            ("AC", self.solution_config.ac_count),
-            ("WA", self.solution_config.wa_count),
-            ("TLE", self.solution_config.tle_count),
-            ("RE", self.solution_config.re_count),
-        ):
-            tk.Label(
-                sol_row,
-                text=f"{label}:",
-                bg=PALETTE["card"],
-                fg=PALETTE["muted"],
-                font=("Segoe UI", 8, "bold"),
-            ).pack(side="left", padx=(0, 3))
-            var_s = tk.StringVar(value=str(val))
-            count_vars[label] = var_s
-            tk.Entry(
-                sol_row,
-                textvariable=var_s,
-                width=3,
-                bg=PALETTE["surface"],
-                fg=PALETTE["text"],
-                insertbackground=PALETTE["text"],
-                relief="flat",
-                justify="center",
-                font=("Consolas", 9),
-            ).pack(side="left", padx=(0, 8), ipady=2)
-
-        lang_row = tk.Frame(pc2_card, bg=PALETTE["card"])
-        lang_row.pack(fill="x", pady=4)
-        tk.Label(
-            lang_row,
-            text="Languages:",
-            bg=PALETTE["card"],
-            fg=PALETTE["muted"],
-            font=("Segoe UI", 9),
-        ).pack(side="left", padx=(0, 6))
-        lang_var = tk.StringVar(value=",".join(self.solution_config.languages or []))
-        tk.Entry(
-            lang_row,
-            textvariable=lang_var,
-            bg=PALETTE["surface"],
-            fg=PALETTE["text"],
-            insertbackground=PALETTE["text"],
-            relief="flat",
-            font=("Consolas", 9),
-        ).pack(side="left", fill="x", expand=True, ipady=2)
-
-        ac_row = tk.Frame(pc2_card, bg=PALETTE["card"])
-        ac_row.pack(fill="x", pady=4)
-        tk.Label(
-            ac_row,
-            text="AC to run (1–4):",
-            bg=PALETTE["card"],
-            fg=PALETTE["muted"],
-            font=("Segoe UI", 9),
-        ).pack(side="left", padx=(0, 6))
-        max_ac_var = tk.StringVar(value=str(self.max_ac_for_verify))
-        tk.Entry(
-            ac_row,
-            textvariable=max_ac_var,
-            width=4,
-            bg=PALETTE["surface"],
-            fg=PALETTE["text"],
-            insertbackground=PALETTE["text"],
-            relief="flat",
-            justify="center",
-            font=("Consolas", 9),
-        ).pack(side="left", ipady=2)
-
-        pc2_row = tk.Frame(pc2_card, bg=PALETTE["card"])
-        pc2_row.pack(fill="x", pady=(4, 0))
-        tk.Label(
-            pc2_row,
-            text="PC^2 Dir:",
-            bg=PALETTE["card"],
-            fg=PALETTE["muted"],
-            font=("Segoe UI", 9),
-        ).pack(side="left", padx=(0, 6))
-        pc2_dir_var = tk.StringVar(value=self.pc2_dir_override)
-        tk.Entry(
-            pc2_row,
-            textvariable=pc2_dir_var,
-            bg=PALETTE["surface"],
-            fg=PALETTE["text"],
-            insertbackground=PALETTE["text"],
-            relief="flat",
-            font=("Consolas", 9),
-        ).pack(side="left", fill="x", expand=True, ipady=2, padx=(0, 6))
-        def _browse_pc2() -> None:
-            chosen = filedialog.askdirectory(initialdir=pc2_dir_var.get() or ".")
-            if chosen:
-                pc2_dir_var.set(chosen)
-
-        _make_button(
-            pc2_row,
-            "...",
-            _browse_pc2,
-            padx=8,
-            pady=2,
-        ).pack(side="left")
-
-        btn_row = tk.Frame(root_pad, bg=PALETTE["bg"])
-        btn_row.pack(fill="x", pady=(6, 0))
-
-        def _clear_cache() -> None:
-            if not self.current_contest:
-                return
-            removed = clear_contest_step_cache(
-                self.current_contest.contest_id, self._current_output_dir()
-            )
-            self._rebuild_flows()
-            self._refresh_problem_tree()
-            messagebox.showinfo(
-                "Cache Cleared",
-                f"Cleared {removed} cached problem step file(s) for #{self.current_contest.contest_id}.",
-                parent=dlg,
-            )
-
-        def _parse_int(raw_val: str, fallback: int) -> int:
-            try:
-                return max(0, int(raw_val.strip()))
-            except ValueError:
-                return fallback
-
-        def _save() -> None:
-            self.max_repair_cycles = min(
-                5, max(0, _parse_int(max_cycles_var.get(), self.max_repair_cycles))
-            )
-            self.dump_options = DumpOptions(
-                save_html=v_html.get(),
-                save_markdown=v_md.get(),
-                save_samples=v_samp.get(),
-                download_attachments=v_att.get(),
-                download_images=v_img.get(),
-                use_cache=v_cache.get(),
-                max_repair_cycles=self.max_repair_cycles,
-            )
-            self.enable_ai_detect_type = v_detect.get()
-            self.enable_ai_generate_tests = v_gen.get()
-            self.enable_dump_solutions = v_sols.get()
-            self.enable_run_ac_pc2 = v_ac_pc2.get()
-            self.enable_verify_outputs = v_verify.get()
-            self.enable_check_wa = v_chk_wa.get()
-            self.enable_check_tle = v_chk_tle.get()
-            self.enable_check_re = v_chk_re.get()
-            self.enable_interactive_pipeline = v_int.get()
-            self.max_ac_for_verify = min(
-                4, max(1, _parse_int(max_ac_var.get(), self.max_ac_for_verify))
-            )
-            self.pc2_dir_override = pc2_dir_var.get().strip()
-            langs = [
-                tok.strip()
-                for tok in lang_var.get().split(",")
-                if tok.strip()
-            ]
-            self.solution_config = SolutionDumpConfig(
-                ac_count=_parse_int(count_vars["AC"].get(), self.solution_config.ac_count),
-                wa_count=_parse_int(count_vars["WA"].get(), self.solution_config.wa_count),
-                tle_count=_parse_int(count_vars["TLE"].get(), self.solution_config.tle_count),
-                re_count=_parse_int(count_vars["RE"].get(), self.solution_config.re_count),
-                languages=langs or None,
-            )
-            if self.current_contest and not self._busy:
-                self._rebuild_flows()
-                self._refresh_problem_tree()
-            dlg.destroy()
-
-        _make_button(btn_row, "Clear Contest Cache", _clear_cache).pack(side="left")
-        _make_button(
-            btn_row,
-            "Save Settings",
-            _save,
-            bg=PALETTE["accent"],
-            hover_bg=PALETTE["accent_hover"],
-        ).pack(side="right")
-        _make_button(btn_row, "Cancel", dlg.destroy).pack(side="right", padx=(0, 8))
+        open_settings_dialog(self)
 
     def _show_attachments_dialog(self) -> None:
         atts = self.current_contest.attachments if self.current_contest else []
