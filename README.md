@@ -19,12 +19,16 @@ cf-to-pc2/
 │   ├── cf_parser.py        # Codeforces contest/gym/problem/status HTML parser
 │   ├── dumper.py           # Async contest/gym detector, step cache & sequential dumper
 │   ├── solutions_dumper.py # Dumps AC/WA/TLE/RE submissions into solutions/
+│   ├── output_verifier.py  # Runs 1-4 AC solutions via PC^2 & verifies outputs (EPS avg/warn)
 │   ├── ai_agent.py         # Antigravity SDK prompt runner + test generator
 │   ├── config.py           # Loads config.json settings & API key
 │   ├── server.py           # CodeforcesBridgeServer (async WebSocket + HTTP API)
 │   ├── client.py           # CodeforcesBridgeClient (sync HTTP client)
 │   ├── models.py           # ExtensionRequest / ExtensionResponse / exceptions
-│   └── main.py             # Entrypoint (`gui` default, `serve`, `--interactive`, `send`)
+│   └── main.py             # Entrypoint (`gui`, `serve`, `send`, `detect-type`, `generate-tests`, `run-ac`, `verify-outputs`)
+├── pc2_bridge/             # Separated PC^2 contest/judge automation package
+│   ├── runner.py           # CDP builder, pc2server/pc2aj runner, output collector
+│   └── __main__.py         # Standalone PC^2 CLI (`python -m pc2_bridge`)
 ├── config.json             # Local config (API key, model, bridge host/port)
 ├── config.example.json     # Safe config template
 ├── prompts/                # AI prompt templates (Antigravity SDK)
@@ -156,4 +160,22 @@ Or HTTP JSON request to `http://127.0.0.1:8765/request`:
 ```powershell
 pytest -v
 node --test tests/test_extension_utils.js
+```
+
+## Running AC Solutions in PC² & Verifying Outputs
+
+Configure `"pc2_dir"` in `config.json` (or set `$env:PC2_DIR` / pass `--pc2-dir`), generate tests (`inputs/*.in`), and dump AC solutions (`solutions/AC/`):
+
+```powershell
+# Run 1-4 AC solutions through PC^2 and capture per-test outputs in ac_outputs/
+python -m python_app run-ac dumps/106733/A --max-ac 4
+
+# Verify AC outputs (averages float outputs & logs EPS warnings if diff > EPS; writes outputs/*.ans and inputs/*.ans)
+python -m python_app verify-outputs dumps/106733/A
+```
+
+Or run directly via the separated `pc2_bridge` package:
+
+```powershell
+python -m pc2_bridge --help
 ```

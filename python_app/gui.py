@@ -34,6 +34,12 @@ from .dumper import (
     save_problem_step_cache,
 )
 from .models import BridgeError, ExtensionNotConnectedError
+from .output_verifier import (
+    make_run_ac_pc2_pipeline_step,
+    make_verify_outputs_pipeline_step,
+    run_ac_solutions_in_pc2_for_problem,
+    verify_ac_outputs_for_problem,
+)
 from .server import CodeforcesBridgeServer
 from .solutions_dumper import (
     SolutionDumpConfig,
@@ -244,6 +250,8 @@ class ProblemDetailWindow:
         on_run_ai_detect: Callable[[str], None] | None = None,
         on_run_ai_generate: Callable[[str], None] | None = None,
         on_run_dump_solutions: Callable[[str], None] | None = None,
+        on_run_ac_pc2: Callable[[str], None] | None = None,
+        on_run_verify_outputs: Callable[[str], None] | None = None,
     ) -> None:
         self.problem = problem
         self.flow = flow
@@ -251,6 +259,8 @@ class ProblemDetailWindow:
         self._on_run_ai_detect = on_run_ai_detect
         self._on_run_ai_generate = on_run_ai_generate
         self._on_run_dump_solutions = on_run_dump_solutions
+        self._on_run_ac_pc2 = on_run_ac_pc2
+        self._on_run_verify_outputs = on_run_verify_outputs
         self._last_chat_sig: tuple[int, int] = (-1, -1)
         self._last_stmt_content: str | None = None
         self._last_samples_content: str | None = None
@@ -312,9 +322,20 @@ class ProblemDetailWindow:
         )
         self.status_pill.pack(side="left", padx=(0, 8))
 
+        _make_button(
+            right,
+            "Open Folder",
+            self._open_problem_folder,
+            padx=10,
+            pady=4,
+        ).pack(side="left")
+
+        actions_row = tk.Frame(outer, bg=PALETTE["bg"])
+        actions_row.pack(fill="x", pady=(0, 8))
+
         if self._on_run_ai_detect is not None:
             _make_button(
-                right,
+                actions_row,
                 "Detect Type (AI)",
                 self._trigger_ai_detect,
                 bg=PALETTE["accent"],
@@ -325,7 +346,7 @@ class ProblemDetailWindow:
 
         if self._on_run_ai_generate is not None:
             _make_button(
-                right,
+                actions_row,
                 "Generate Tests (AI)",
                 self._trigger_ai_generate,
                 bg=PALETTE["success"],
@@ -336,7 +357,7 @@ class ProblemDetailWindow:
 
         if self._on_run_dump_solutions is not None:
             _make_button(
-                right,
+                actions_row,
                 "Dump Solutions",
                 self._trigger_dump_solutions,
                 bg="#7c3aed",
@@ -345,13 +366,27 @@ class ProblemDetailWindow:
                 pady=4,
             ).pack(side="left", padx=(0, 6))
 
-        _make_button(
-            right,
-            "Open Folder",
-            self._open_problem_folder,
-            padx=10,
-            pady=4,
-        ).pack(side="left")
+        if self._on_run_ac_pc2 is not None:
+            _make_button(
+                actions_row,
+                "Run AC (PC^2)",
+                self._trigger_run_ac_pc2,
+                bg="#0284c7",
+                hover_bg="#0369a1",
+                padx=10,
+                pady=4,
+            ).pack(side="left", padx=(0, 6))
+
+        if self._on_run_verify_outputs is not None:
+            _make_button(
+                actions_row,
+                "Verify Outputs",
+                self._trigger_verify_outputs,
+                bg="#d97706",
+                hover_bg="#b45309",
+                padx=10,
+                pady=4,
+            ).pack(side="left", padx=(0, 6))
 
         # Live Step Path Bar
         path_card = tk.Frame(
@@ -472,6 +507,16 @@ class ProblemDetailWindow:
         if self._on_run_dump_solutions is not None:
             self.show_live_chat_tab()
             self._on_run_dump_solutions(self.problem.index)
+
+    def _trigger_run_ac_pc2(self) -> None:
+        if self._on_run_ac_pc2 is not None:
+            self.show_live_chat_tab()
+            self._on_run_ac_pc2(self.problem.index)
+
+    def _trigger_verify_outputs(self) -> None:
+        if self._on_run_verify_outputs is not None:
+            self.show_live_chat_tab()
+            self._on_run_verify_outputs(self.problem.index)
 
     def show_live_chat_tab(self) -> None:
         self.notebook.select(self.chat_tab)
@@ -635,6 +680,47 @@ class ProblemDetailWindow:
                     )
                 except (OSError, json.JSONDecodeError):
                     pass
+            ac_summary = flow.output_dir / "ac_outputs" / "summary.json"
+            if ac_summary.is_file():
+                try:
+                    ac_data = json.loads(ac_summary.read_text(encoding="utf-8"))
+                    info_lines.extend(
+                        [
+                            "",
+                            (
+                                f"PC^2 AC Runs ({ac_data.get('ac_count', 0)} solution(s), "
+                                f"{ac_data.get('input_count', 0)} input(s)):"
+                            ),
+                            *[
+                                f"  {s.get('solution')} [{s.get('language')}]: {s.get('verdict_line') or 'done'}"
+                                for s in (ac_data.get("solutions") or [])
+                            ],
+                        ]
+                    )
+                except (OSError, json.JSONDecodeError):
+                    pass
+            verify_report = flow.output_dir / "verification_report.json"
+            if verify_report.is_file():
+                try:
+                    vr = json.loads(verify_report.read_text(encoding="utf-8"))
+                    eps_val = vr.get("eps")
+                    eps_str = f", eps={eps_val:g}" if isinstance(eps_val, (int, float)) else ""
+                    info_lines.extend(
+                        [
+                            "",
+                            (
+                                f"Verification Report (mode={vr.get('mode')}{eps_str}, "
+                                f"matched={vr.get('matched_tests', 0)}/{vr.get('total_tests', 0)}, "
+                                f"warnings={vr.get('warning_count', 0)}):"
+                            ),
+                            *[
+                                f"  [WARNING] {w.get('message')}"
+                                for w in (vr.get("warnings") or [])
+                            ],
+                        ]
+                    )
+                except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                    pass
         if flow.error:
             info_lines.extend(["", f"Error: {flow.error}"])
         files_body = "\n".join(info_lines)
@@ -682,6 +768,10 @@ class CodeforcesDumperApp:
         self.enable_ai_detect_type = False
         self.enable_ai_generate_tests = False
         self.enable_dump_solutions = False
+        self.enable_run_ac_pc2 = False
+        self.enable_verify_outputs = False
+        self.pc2_dir_override: str = cfg.pc2_dir
+        self.max_ac_for_verify: int = cfg.max_ac_for_verify
         langs = [
             tok.strip()
             for tok in cfg.solution_languages.split(",")
@@ -1180,6 +1270,20 @@ class CodeforcesDumperApp:
                     fetcher=self.solution_fetcher,
                 )
             )
+        if self.enable_run_ac_pc2:
+            pc2_path = (
+                Path(self.pc2_dir_override).expanduser()
+                if self.pc2_dir_override.strip()
+                else None
+            )
+            steps.append(
+                make_run_ac_pc2_pipeline_step(
+                    max_ac=self.max_ac_for_verify,
+                    pc2_dir=pc2_path,
+                )
+            )
+        if self.enable_verify_outputs:
+            steps.append(make_verify_outputs_pipeline_step())
         return steps
 
     def _rebuild_flows(self) -> None:
@@ -1325,6 +1429,8 @@ class CodeforcesDumperApp:
             on_run_ai_detect=self._run_ai_detect_for_problem,
             on_run_ai_generate=self._run_ai_generate_for_problem,
             on_run_dump_solutions=self._run_dump_solutions_for_problem,
+            on_run_ac_pc2=self._run_ac_pc2_for_problem,
+            on_run_verify_outputs=self._run_verify_outputs_for_problem,
         )
 
     def _run_dump_solutions_for_problem(self, index: str) -> None:
@@ -1414,6 +1520,75 @@ class CodeforcesDumperApp:
             index=index,
             step_key="generate_tests",
             step_label="Generate Tests (AI)",
+            coro_factory=_coro,
+            finish_handler=_finish,
+        )
+
+    def _run_ac_pc2_for_problem(self, index: str) -> None:
+        pc2_path = (
+            Path(self.pc2_dir_override).expanduser()
+            if self.pc2_dir_override.strip()
+            else None
+        )
+        max_ac = self.max_ac_for_verify
+
+        def _coro(
+            prob_dir: Path, on_chat: Callable[[str, str, bool], None]
+        ) -> Coroutine[Any, Any, dict[str, Any]]:
+            return run_ac_solutions_in_pc2_for_problem(
+                prob_dir,
+                max_ac=max_ac,
+                pc2_dir=pc2_path,
+                on_log=lambda msg: on_chat("tool", msg, False),
+            )
+
+        def _finish(result: dict[str, Any], flow: ProblemFlowState) -> str:
+            for rel in result.get("saved_files") or []:
+                if rel not in flow.saved_files:
+                    flow.saved_files.append(rel)
+            return f"Ran {result.get('ac_count', 0)} AC on {result.get('input_count', 0)} input(s)"
+
+        self._run_single_ai_step(
+            index=index,
+            step_key="run_ac_pc2",
+            step_label="Run AC (PC^2)",
+            coro_factory=_coro,
+            finish_handler=_finish,
+        )
+
+    def _run_verify_outputs_for_problem(self, index: str) -> None:
+        def _coro(
+            prob_dir: Path, on_chat: Callable[[str, str, bool], None]
+        ) -> Coroutine[Any, Any, dict[str, Any]]:
+            async def _run() -> dict[str, Any]:
+                return await asyncio.to_thread(
+                    verify_ac_outputs_for_problem,
+                    prob_dir,
+                    on_warning=lambda w: on_chat("retry", w, False),
+                )
+
+            return _run()
+
+        def _finish(result: dict[str, Any], flow: ProblemFlowState) -> str:
+            for rel in result.get("saved_files") or []:
+                if rel not in flow.saved_files:
+                    flow.saved_files.append(rel)
+            warn_cnt = int(result.get("warning_count", 0))
+            total = int(result.get("total_tests", 0))
+            matched = int(result.get("matched_tests", 0))
+            eps = result.get("eps")
+            mode = str(result.get("mode") or "standard")
+            mode_tag = f"float(eps={eps:g})" if isinstance(eps, (int, float)) else mode
+            return (
+                f"{matched}/{total} matched, {warn_cnt} warning(s) [{mode_tag}]"
+                if warn_cnt
+                else f"{matched}/{total} matched [{mode_tag}]"
+            )
+
+        self._run_single_ai_step(
+            index=index,
+            step_key="verify_outputs",
+            step_label="Verify Outputs",
             coro_factory=_coro,
             finish_handler=_finish,
         )
@@ -1608,7 +1783,7 @@ class CodeforcesDumperApp:
         dlg = tk.Toplevel(self.root)
         _enable_windows_polish(dlg)
         dlg.title("Dump & Pipeline Options")
-        dlg.geometry("460x450")
+        dlg.geometry("490x560")
         dlg.resizable(False, False)
         dlg.configure(bg=PALETTE["card"])
         dlg.transient(self.root)
@@ -1627,6 +1802,8 @@ class CodeforcesDumperApp:
             ("Detect problem type via AI (detect_problem_type.md)", tk.BooleanVar(value=self.enable_ai_detect_type)),
             ("Generate standard tests via AI (generate_tests_standard.md)", tk.BooleanVar(value=self.enable_ai_generate_tests)),
             ("Dump AC / WA / TLE / RE solutions", tk.BooleanVar(value=self.enable_dump_solutions)),
+            ("Run 1-4 AC solutions in PC^2 (ac_outputs/)", tk.BooleanVar(value=self.enable_run_ac_pc2)),
+            ("Verify AC outputs (average floats / warn > EPS)", tk.BooleanVar(value=self.enable_verify_outputs)),
         ]
         for label, var in vars_map:
             tk.Checkbutton(
@@ -1697,6 +1874,45 @@ class CodeforcesDumperApp:
             font=("Consolas", 9),
         ).pack(side="left", fill="x", expand=True, ipady=2)
 
+        pc2_row = tk.Frame(frame, bg=PALETTE["card"])
+        pc2_row.pack(fill="x", pady=(6, 4))
+        tk.Label(
+            pc2_row,
+            text="PC^2 AC (1-4):",
+            bg=PALETTE["card"],
+            fg=PALETTE["muted"],
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(0, 4))
+        max_ac_var = tk.StringVar(value=str(self.max_ac_for_verify))
+        tk.Entry(
+            pc2_row,
+            textvariable=max_ac_var,
+            width=4,
+            bg=PALETTE["surface"],
+            fg=PALETTE["text"],
+            insertbackground=PALETTE["text"],
+            relief="flat",
+            justify="center",
+            font=("Consolas", 9),
+        ).pack(side="left", padx=(0, 10), ipady=2)
+        tk.Label(
+            pc2_row,
+            text="PC^2 Dir:",
+            bg=PALETTE["card"],
+            fg=PALETTE["muted"],
+            font=("Segoe UI", 9),
+        ).pack(side="left", padx=(0, 4))
+        pc2_dir_var = tk.StringVar(value=self.pc2_dir_override)
+        tk.Entry(
+            pc2_row,
+            textvariable=pc2_dir_var,
+            bg=PALETTE["surface"],
+            fg=PALETTE["text"],
+            insertbackground=PALETTE["text"],
+            relief="flat",
+            font=("Consolas", 9),
+        ).pack(side="left", fill="x", expand=True, ipady=2)
+
         btn_row = tk.Frame(frame, bg=PALETTE["card"])
         btn_row.pack(fill="x", pady=(12, 0))
 
@@ -1732,6 +1948,12 @@ class CodeforcesDumperApp:
             self.enable_ai_detect_type = vars_map[6][1].get()
             self.enable_ai_generate_tests = vars_map[7][1].get()
             self.enable_dump_solutions = vars_map[8][1].get()
+            self.enable_run_ac_pc2 = vars_map[9][1].get()
+            self.enable_verify_outputs = vars_map[10][1].get()
+            self.max_ac_for_verify = min(
+                4, max(1, _parse_int(max_ac_var.get(), self.max_ac_for_verify))
+            )
+            self.pc2_dir_override = pc2_dir_var.get().strip()
             langs = [
                 tok.strip()
                 for tok in lang_var.get().split(",")

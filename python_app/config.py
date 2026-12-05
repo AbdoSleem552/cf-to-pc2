@@ -26,6 +26,8 @@ class AppConfig:
     solutions_tle_count: int = 2
     solutions_re_count: int = 2
     solution_languages: str = ""
+    pc2_dir: str = ""
+    max_ac_for_verify: int = 4
     bridge_host: str = "127.0.0.1"
     bridge_port: int = 8765
     output_dir: str = "dumps"
@@ -56,6 +58,8 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         solutions_tle_count=max(0, int(raw.get("solutions_tle_count", 2))),
         solutions_re_count=max(0, int(raw.get("solutions_re_count", 2))),
         solution_languages=str(raw.get("solution_languages") or "").strip(),
+        pc2_dir=str(raw.get("pc2_dir") or "").strip(),
+        max_ac_for_verify=min(4, max(1, int(raw.get("max_ac_for_verify", 4)))),
         bridge_host=str(raw.get("bridge_host") or "127.0.0.1").strip(),
         bridge_port=int(raw.get("bridge_port") or 8765),
         output_dir=str(raw.get("output_dir") or "dumps").strip(),

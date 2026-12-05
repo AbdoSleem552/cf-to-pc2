@@ -498,6 +498,52 @@ def _infer_disk_cache(prob_dir: Path, prob: DetectedProblem) -> dict[str, Any]:
             pass
         steps["dump_solutions"] = {"status": "done", "detail": detail, "duration_ms": 0}
 
+    ac_summary_file = prob_dir / "ac_outputs" / "summary.json"
+    if ac_summary_file.is_file():
+        saved_files.append("ac_outputs/summary.json")
+        detail = "Cached on disk (ac_outputs/)"
+        try:
+            ac_data = json.loads(ac_summary_file.read_text(encoding="utf-8"))
+            detail = (
+                f"Ran {ac_data.get('ac_count', 0)} AC on "
+                f"{ac_data.get('input_count', 0)} input(s)"
+            )
+            for sol in ac_data.get("solutions") or []:
+                for rel in (sol.get("outputs") or {}).values():
+                    if rel and rel not in saved_files:
+                        saved_files.append(rel)
+        except (OSError, json.JSONDecodeError):
+            pass
+        steps["run_ac_pc2"] = {"status": "done", "detail": detail, "duration_ms": 0}
+
+    verify_report_file = prob_dir / "verification_report.json"
+    if verify_report_file.is_file():
+        saved_files.append("verification_report.json")
+        detail = "Cached verification_report.json"
+        try:
+            vr = json.loads(verify_report_file.read_text(encoding="utf-8"))
+            matched = int(vr.get("matched_tests", 0))
+            total = int(vr.get("total_tests", 0))
+            warn_cnt = int(vr.get("warning_count", 0))
+            mode = str(vr.get("mode") or "standard")
+            eps = vr.get("eps")
+            mode_tag = f"float(eps={eps:g})" if isinstance(eps, (int, float)) else mode
+            detail = (
+                f"{matched}/{total} matched, {warn_cnt} warning(s) [{mode_tag}]"
+                if warn_cnt
+                else f"{matched}/{total} matched [{mode_tag}]"
+            )
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            pass
+        outputs_dir = prob_dir / "outputs"
+        if outputs_dir.is_dir():
+            for ans in sorted(outputs_dir.glob("*.ans")):
+                saved_files.append(f"outputs/{ans.name}")
+        if inputs_dir.is_dir():
+            for ans in sorted(inputs_dir.glob("*.ans")):
+                saved_files.append(f"inputs/{ans.name}")
+        steps["verify_outputs"] = {"status": "done", "detail": detail, "duration_ms": 0}
+
     if not steps:
         return {}
     return {"steps": steps, "saved_files": saved_files, "chat_log": []}
@@ -628,6 +674,14 @@ def _is_cached_step_valid(
         if status == "skipped":
             return True
         return (prob_dir / "solutions" / "manifest.json").is_file()
+    if step_key == "run_ac_pc2":
+        if status == "skipped":
+            return True
+        return (prob_dir / "ac_outputs" / "summary.json").is_file()
+    if step_key == "verify_outputs":
+        if status == "skipped":
+            return True
+        return (prob_dir / "verification_report.json").is_file()
     return True
 
 

@@ -46,6 +46,14 @@ from .models import (
     ExtensionResponse,
     ExtensionTimeoutError,
 )
+from .output_verifier import (
+    find_ac_solutions,
+    make_run_ac_pc2_pipeline_step,
+    make_verify_outputs_pipeline_step,
+    parse_epsilon,
+    run_ac_solutions_in_pc2_for_problem,
+    verify_ac_outputs_for_problem,
+)
 from .server import CodeforcesBridgeServer
 from .solutions_dumper import (
     SolutionDumpConfig,
@@ -81,6 +89,7 @@ __all__ = [
     "SubmissionCandidate",
     "clear_contest_step_cache",
     "detect_problem_type_with_ai",
+    "find_ac_solutions",
     "generate_standard_tests_with_ai",
     "is_transient_busy_error",
     "language_to_extension",
@@ -91,9 +100,14 @@ __all__ = [
     "make_detect_type_pipeline_step",
     "make_dump_solutions_pipeline_step",
     "make_generate_tests_pipeline_step",
+    "make_run_ac_pc2_pipeline_step",
+    "make_verify_outputs_pipeline_step",
+    "parse_epsilon",
     "resolve_gemini_api_key",
     "resolve_gemini_model",
+    "run_ac_solutions_in_pc2_for_problem",
     "run_prompt_with_agent",
     "save_config",
     "save_problem_step_cache",
+    "verify_ac_outputs_for_problem",
 ]

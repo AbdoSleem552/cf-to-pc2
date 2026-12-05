@@ -224,6 +224,21 @@ def build_parser() -> argparse.ArgumentParser:
     gen_p.add_argument("problem_dir", help="Path to dumped problem folder (e.g. dumps/106733/A)")
     gen_p.add_argument("--model", default=None, help="Model override (default: config.json / GEMINI_MODEL)")
 
+    ac_p = sub.add_parser(
+        "run-ac",
+        help="Run 1..4 dumped AC solutions on inputs/*.in inside PC^2 and save ac_outputs/",
+    )
+    ac_p.add_argument("problem_dir", help="Path to dumped problem folder (e.g. dumps/106733/A)")
+    ac_p.add_argument("--max-ac", type=int, default=None, help="Number of AC solutions to run (1..4)")
+    ac_p.add_argument("--pc2-dir", default=None, help="PC^2 install directory (overrides config.json / PC2_DIR)")
+
+    ver_p = sub.add_parser(
+        "verify-outputs",
+        help="Compare AC outputs across tests, average floats / warn > EPS, and write .ans files",
+    )
+    ver_p.add_argument("problem_dir", help="Path to dumped problem folder (e.g. dumps/106733/A)")
+    ver_p.add_argument("--eps", type=float, default=None, help="Float tolerance EPS override (e.g. 1e-6)")
+
     return parser
 
 
@@ -271,6 +286,50 @@ def main(argv: list[str] | None = None) -> int:
                 generate_standard_tests_with_ai(
                     Path(args.problem_dir), model=args.model
                 )
+            )
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
+        except SkipStep as exc:
+            print(f"Skipped: {exc}")
+            return 0
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+    if args.command == "run-ac":
+        from python_app.dumper import SkipStep
+        from python_app.output_verifier import run_ac_solutions_in_pc2_for_problem
+
+        cfg = load_config()
+        max_ac = cfg.max_ac_for_verify if args.max_ac is None else args.max_ac
+        pc2_path = Path(args.pc2_dir).expanduser() if args.pc2_dir else None
+        try:
+            result = asyncio.run(
+                run_ac_solutions_in_pc2_for_problem(
+                    Path(args.problem_dir),
+                    max_ac=max_ac,
+                    pc2_dir=pc2_path,
+                    on_log=lambda m: print(m, file=sys.stderr),
+                )
+            )
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
+        except SkipStep as exc:
+            print(f"Skipped: {exc}")
+            return 0
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+    if args.command == "verify-outputs":
+        from python_app.dumper import SkipStep
+        from python_app.output_verifier import verify_ac_outputs_for_problem
+
+        try:
+            result = verify_ac_outputs_for_problem(
+                Path(args.problem_dir),
+                eps_override=args.eps,
+                on_warning=lambda w: print(w, file=sys.stderr),
             )
             print(json.dumps(result, indent=2, ensure_ascii=False))
             return 0
