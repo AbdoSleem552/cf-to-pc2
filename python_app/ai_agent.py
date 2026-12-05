@@ -14,6 +14,7 @@ from .ai import (
     build_generator_update_message,
     build_interactive_validator_message,
     build_problem_analysis_message,
+    build_problem_chat_message,
     build_test_generator_message,
     collect_escaping_solutions_from_disk,
     extract_interactive_scripts,
@@ -39,7 +40,9 @@ __all__ = [
     "build_generator_update_message",
     "build_interactive_validator_message",
     "build_problem_analysis_message",
+    "build_problem_chat_message",
     "build_test_generator_message",
+    "chat_with_ai_about_problem",
     "detect_problem_type_with_ai",
     "extract_interactive_scripts",
     "extract_json_object",
@@ -522,6 +525,39 @@ async def update_generator_with_ai(
     )
     res["updated_for"] = [str(t.get("solution") or "") for t in targets]
     return res
+
+
+async def chat_with_ai_about_problem(
+    problem_dir: Path,
+    question: str,
+    *,
+    context_keys: set[str] | None = None,
+    history: list[tuple[str, str]] | None = None,
+    api_key: str | None = None,
+    model: str | None = None,
+    prompts_dir: Path | None = None,
+    on_token: Callable[[str], None] | None = None,
+    on_chat_event: ChatEventCallback | None = None,
+) -> dict[str, Any]:
+    """Run an interactive Agent Chat turn grounded in the active problem workspace."""
+    msg = build_problem_chat_message(
+        problem_dir,
+        question,
+        context_keys=context_keys,
+        history=history,
+    )
+    reply = await run_prompt_with_agent(
+        "problem_chat",
+        msg,
+        workspace_dir=problem_dir,
+        api_key=api_key,
+        model=model,
+        allow_write=False,
+        prompts_dir=prompts_dir,
+        on_token=on_token,
+        on_chat_event=on_chat_event,
+    )
+    return {"reply": reply, "char_count": len(reply)}
 
 
 def make_generate_tests_pipeline_step(

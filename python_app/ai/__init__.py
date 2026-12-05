@@ -18,6 +18,7 @@ from .prompts import (
     build_generator_update_message,
     build_interactive_validator_message,
     build_problem_analysis_message,
+    build_problem_chat_message,
     build_test_generator_message,
     collect_escaping_solutions_from_disk,
 )
@@ -30,6 +31,7 @@ __all__ = [
     "build_generator_update_message",
     "build_interactive_validator_message",
     "build_problem_analysis_message",
+    "build_problem_chat_message",
     "build_test_generator_message",
     "collect_escaping_solutions_from_disk",
     "extract_interactive_scripts",

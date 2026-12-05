@@ -8,6 +8,7 @@ This folder stores reusable instruction prompts loaded by the Antigravity Python
 - [generate_tests_standard.md](generate_tests_standard.md) — Analyzes failure corner cases for a **standard** problem, generates a Python `generator.py` script covering small/edge/adversarial/large stress tests, and runs it to populate `inputs/*.in`.
 - [update_generator.md](update_generator.md) — Graph-cycle prompt triggered when a `WA`/`TLE`/`RE` solution passes tests; takes the existing `generator.py` plus escaping solution source(s) and updates `generator.py` with targeted hack cases.
 - [interactive_validator.md](interactive_validator.md) — Interactive problem prompt that emits both a test `generator.py` (`inputs/*.in`) and a PC²/CLICS interactive `validator.py` (with `stdout` flushing, `judgemessage.txt`, and exit codes `42` for AC / `43` for WA), supporting validator testing & repair against both `AC` and `WA`/`TLE`/`RE` solutions.
+- [problem_chat.md](problem_chat.md) — Interactive Agent Chat workspace assistant prompt for free-form Q&A, debugging test generators, inspecting PC² results, and reviewing solutions.
 
 ## Usage
 

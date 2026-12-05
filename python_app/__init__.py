@@ -1,6 +1,8 @@
 from .ai_agent import (
     build_generator_update_message,
     build_interactive_validator_message,
+    build_problem_chat_message,
+    chat_with_ai_about_problem,
     detect_problem_type_with_ai,
     extract_interactive_scripts,
     generate_interactive_suite_with_ai,
@@ -118,6 +120,8 @@ __all__ = [
     "SubmissionCandidate",
     "build_generator_update_message",
     "build_interactive_validator_message",
+    "build_problem_chat_message",
+    "chat_with_ai_about_problem",
     "check_solutions_in_pc2_for_problem",
     "classify_pc2_verdict",
     "clear_contest_step_cache",

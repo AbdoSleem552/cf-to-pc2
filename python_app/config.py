@@ -11,6 +11,43 @@ CONFIG_PATH = REPO_ROOT / "config.json"
 
 _PLACEHOLDER_KEYS = {"", "YOUR_API_KEY", "YOUR_GEMINI_API_KEY", "PASTE_API_KEY_HERE"}
 
+PIPELINE_NODE_CONFIG_FIELDS: tuple[str, ...] = (
+    "enable_ai_detect_type",
+    "enable_ai_generate_tests",
+    "enable_dump_solutions",
+    "enable_run_ac_pc2",
+    "enable_verify_outputs",
+    "enable_check_wa",
+    "enable_check_tle",
+    "enable_check_re",
+    "enable_interactive_pipeline",
+)
+
+DUMP_OPTION_CONFIG_FIELDS: tuple[str, ...] = (
+    "save_html",
+    "save_markdown",
+    "save_samples",
+    "download_attachments",
+    "download_images",
+    "use_cache",
+)
+
+
+def _parse_bool(val: Any, default: bool = True) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        norm = val.strip().lower()
+        if norm in {"true", "1", "yes", "on"}:
+            return True
+        if norm in {"false", "0", "no", "off"}:
+            return False
+    return default
+
 
 @dataclass
 class AppConfig:
@@ -32,6 +69,21 @@ class AppConfig:
     bridge_host: str = "127.0.0.1"
     bridge_port: int = 8765
     output_dir: str = "dumps"
+    save_html: bool = True
+    save_markdown: bool = True
+    save_samples: bool = True
+    download_attachments: bool = True
+    download_images: bool = True
+    use_cache: bool = True
+    enable_ai_detect_type: bool = True
+    enable_ai_generate_tests: bool = True
+    enable_dump_solutions: bool = True
+    enable_run_ac_pc2: bool = True
+    enable_verify_outputs: bool = True
+    enable_check_wa: bool = True
+    enable_check_tle: bool = True
+    enable_check_re: bool = True
+    enable_interactive_pipeline: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -65,13 +117,40 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         bridge_host=str(raw.get("bridge_host") or "127.0.0.1").strip(),
         bridge_port=int(raw.get("bridge_port") or 8765),
         output_dir=str(raw.get("output_dir") or "dumps").strip(),
+        save_html=_parse_bool(raw.get("save_html"), True),
+        save_markdown=_parse_bool(raw.get("save_markdown"), True),
+        save_samples=_parse_bool(raw.get("save_samples"), True),
+        download_attachments=_parse_bool(raw.get("download_attachments"), True),
+        download_images=_parse_bool(raw.get("download_images"), True),
+        use_cache=_parse_bool(raw.get("use_cache"), True),
+        enable_ai_detect_type=_parse_bool(raw.get("enable_ai_detect_type"), True),
+        enable_ai_generate_tests=_parse_bool(raw.get("enable_ai_generate_tests"), True),
+        enable_dump_solutions=_parse_bool(raw.get("enable_dump_solutions"), True),
+        enable_run_ac_pc2=_parse_bool(raw.get("enable_run_ac_pc2"), True),
+        enable_verify_outputs=_parse_bool(raw.get("enable_verify_outputs"), True),
+        enable_check_wa=_parse_bool(raw.get("enable_check_wa"), True),
+        enable_check_tle=_parse_bool(raw.get("enable_check_tle"), True),
+        enable_check_re=_parse_bool(raw.get("enable_check_re"), True),
+        enable_interactive_pipeline=_parse_bool(
+            raw.get("enable_interactive_pipeline"), True
+        ),
     )
 
 
 def save_config(cfg: AppConfig, config_path: Path | None = None) -> Path:
     path = config_path or CONFIG_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    merged: dict[str, Any] = {}
+    if path.is_file():
+        try:
+            existing = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                merged.update(existing)
+        except (OSError, json.JSONDecodeError):
+            pass
+    merged.update(cfg.to_dict())
     path.write_text(
-        json.dumps(cfg.to_dict(), indent=2, ensure_ascii=False) + "\n",
+        json.dumps(merged, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
     return path

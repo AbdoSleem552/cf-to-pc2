@@ -1,7 +1,10 @@
-from .detail_window import ProblemDetailWindow
+from .agent_chat import AgentChatPanel
+from .claude_chat import ClaudeChatPanel
+from .detail_window import ProblemDetailWindow, ProblemWorkspacePanel
 from .graph_widget import GRAPH_PALETTE, PipelineGraphCanvas
 from .runtime import BridgeRuntime
 from .settings_dialog import open_settings_dialog
+from .settings_page import SettingsPage, ToggleSwitch
 from .theme import (
     PALETTE,
     STATUS_COLORS,
@@ -17,9 +20,14 @@ __all__ = [
     "GRAPH_PALETTE",
     "PALETTE",
     "STATUS_COLORS",
+    "AgentChatPanel",
     "BridgeRuntime",
+    "ClaudeChatPanel",
     "PipelineGraphCanvas",
     "ProblemDetailWindow",
+    "ProblemWorkspacePanel",
+    "SettingsPage",
+    "ToggleSwitch",
     "enable_windows_polish",
     "make_button",
     "make_readonly_text",

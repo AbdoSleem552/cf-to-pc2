@@ -19,7 +19,7 @@ cf-to-pc2/
 │   ├── pipeline/           # DAG flow models, disk/inferred step cache, cyclic branched runner
 │   ├── ai/                 # Antigravity prompt loader, quota classifier, code extractors & builders
 │   ├── verifier/           # Output comparator (float EPS/standard), WA/TLE/RE specs & interactive checks
-│   ├── ui/                 # Dark Slate-Zinc desktop UI (`theme`, `runtime`, `graph_widget`, `detail_window`, `settings_dialog`)
+│   ├── ui/                 # Single-window multi-page dark UI (`theme`, `runtime`, `graph_widget`, `agent_chat`, `detail_window`, `settings_page`)
 │   ├── cf_parser.py        # Public facade re-exporting `python_app.cf`
 │   ├── dumper.py           # ContestDumper & public pipeline facade
 │   ├── solutions_dumper.py # Dumps AC/WA/TLE/RE submissions (skips unavailable/'N/A' sources)
@@ -42,7 +42,10 @@ cf-to-pc2/
 ├── config.example.json     # Safe config template
 ├── prompts/                # AI prompt templates (Antigravity SDK)
 │   ├── detect_problem_type.md
+│   ├── generate_standard_tests.md
 │   ├── interactive_validator.md
+│   ├── problem_chat.md
+│   ├── update_generator.md
 │   └── README.md
 ├── examples/
 │   ├── example_requests.py
@@ -79,10 +82,10 @@ python -m python_app -i
 ```
 
 In the GUI you can:
-1. Enter a Contest ID (`1950`), Gym ID (`104857`), or any full URL (`/contest/...`, `/gym/...`, `/group/.../contest/...`), or click **Active CF Tab**.
-2. Click **Detect Problems** to list every problem with its live status and step flow path on the main screen.
-3. Click any problem row to open its **Problem Details** window (**Statement**, **Samples**, **Steps & Status**, and **Files & Info** tabs).
-4. Click **Dump** to process selected problems strictly one by one in order (`Fetch Statement → Save Files → Save Samples → Download Images`, extensible via `PipelineStep`) into `<output_dir>/<contest_or_gym_id>/<index>/`.
+1. Launch in a **single maximized full-screen window** (`F11` toggles fullscreen, `Esc` exits fullscreen) with clean **Pages** navigation (`Contest & Problems`, `Workflow Graph`, `Statement & Files`, `Agent Chat`, and `Settings`) — zero popup windows.
+2. Enter a Contest ID (`1950`), Gym ID (`104857`), or any full URL (`/contest/...`, `/gym/...`, `/group/.../contest/...`), or click **Active Tab** to detect problems and inline attachments.
+3. Inspect each problem on focused pages: **Workflow Graph** (with auto-saved ON/OFF node pills and live **Steps & Cycles**), **Statement & Files** (**Statement**, **Samples**, **Scripts**, **Files & Info**), and full-screen **Agent Chat**.
+4. Configure AI keys, models, paths, and all workflow nodes (all ON by default) in the embedded **Settings** page with instant auto-save to `config.json`.
 
 ### 3. Load the Chrome / Edge extension
 

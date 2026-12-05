@@ -390,7 +390,12 @@ async def test_graph_cycle_respects_max_repair_cycles_cap(
 def test_modern_gui_renders_graph_canvas_and_cycle_badges(tmp_path: Path) -> None:
     from python_app.gui import CodeforcesDumperApp
 
-    app = CodeforcesDumperApp(host="127.0.0.1", port=0, default_output_dir=tmp_path)
+    app = CodeforcesDumperApp(
+        host="127.0.0.1",
+        port=0,
+        default_output_dir=tmp_path,
+        config_path=tmp_path / "config.json",
+    )
     try:
         prob = DetectedProblem(
             index="A",

@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import itertools
 import tkinter as tk
@@ -8,22 +8,22 @@ from typing import Any
 from ..dumper import ProblemFlowState, StepRecord
 
 GRAPH_PALETTE = {
-    "canvas_bg": "#0d1118",
-    "card_bg": "#141923",
-    "card_hover": "#1b2230",
-    "border": "#262e3f",
-    "border_hover": "#475569",
-    "text": "#f1f5f9",
-    "muted": "#64748b",
-    "subtext": "#94a3b8",
-    "accent": "#3b82f6",
+    "canvas_bg": "#1b1b19",
+    "card_bg": "#242421",
+    "card_hover": "#2f2f2b",
+    "border": "#363631",
+    "border_hover": "#57554d",
+    "text": "#ecebe4",
+    "muted": "#8e8c82",
+    "subtext": "#a8a69c",
+    "accent": "#d97757",
     "success": "#10b981",
     "warn": "#f59e0b",
-    "error": "#ef4444",
-    "skipped": "#475569",
-    "edge_next": "#334155",
-    "edge_active": "#3b82f6",
-    "edge_cycle": "#475569",
+    "error": "#f87171",
+    "skipped": "#5c5a52",
+    "edge_next": "#44443e",
+    "edge_active": "#d97757",
+    "edge_cycle": "#57554d",
     "edge_cycle_active": "#f59e0b",
 }
 
@@ -79,10 +79,10 @@ def _edge_attr(edge: Any, key: str, default: str = "") -> str:
 _STATUS_ACCENTS = {
     "pending": (GRAPH_PALETTE["card_bg"], GRAPH_PALETTE["muted"], GRAPH_PALETTE["border"]),
     "queued": (GRAPH_PALETTE["card_bg"], GRAPH_PALETTE["muted"], GRAPH_PALETTE["border"]),
-    "running": ("#152238", GRAPH_PALETTE["accent"], GRAPH_PALETTE["accent"]),
-    "done": ("#10211d", GRAPH_PALETTE["success"], "#1e493b"),
-    "skipped": ("#12161f", GRAPH_PALETTE["skipped"], GRAPH_PALETTE["border"]),
-    "failed": ("#271519", GRAPH_PALETTE["error"], "#6b2630"),
+    "running": ("#2f241f", GRAPH_PALETTE["accent"], GRAPH_PALETTE["accent"]),
+    "done": ("#182923", GRAPH_PALETTE["success"], "#265341"),
+    "skipped": ("#1e1e1c", GRAPH_PALETTE["skipped"], GRAPH_PALETTE["border"]),
+    "failed": ("#2c1b1c", GRAPH_PALETTE["error"], "#733034"),
 }
 
 
@@ -372,8 +372,8 @@ class PipelineGraphCanvas(tk.Frame):
         self, x1: float, cy: float, label: str, steps: list[StepRecord]
     ) -> None:
         active = any(s.status != "skipped" for s in steps)
-        fill = "#131c2e" if active else "#10141c"
-        border = "#2f3c55" if active else "#1e2533"
+        fill = "#282825" if active else "#1e1e1c"
+        border = "#45443e" if active else "#2e2e2a"
         fg = GRAPH_PALETTE["subtext"] if active else GRAPH_PALETTE["muted"]
         pts = _rounded_rect_points(x1, cy - 9.0, x1 + 30.0, cy + 9.0, 4.0)
         self.canvas.create_polygon(

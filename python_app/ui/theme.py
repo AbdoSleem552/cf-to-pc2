@@ -10,27 +10,33 @@ from pathlib import Path
 from tkinter import messagebox, ttk
 
 PALETTE = {
-    "bg": "#0b0e14",
-    "card": "#12161f",
-    "surface": "#181d29",
-    "surface_alt": "#222938",
-    "border": "#262e3f",
-    "accent": "#2563eb",
-    "accent_hover": "#1d4ed8",
-    "success": "#059669",
-    "success_hover": "#047857",
+    "bg": "#171716",
+    "sidebar": "#1f1f1d",
+    "card": "#222220",
+    "surface": "#2a2a27",
+    "surface_alt": "#343430",
+    "border": "#33332f",
+    "accent": "#d97757",
+    "accent_hover": "#c46243",
+    "blue": "#4b8df8",
+    "blue_hover": "#3b7ae0",
+    "success": "#10b981",
+    "success_bg": "#153226",
+    "success_hover": "#059669",
     "warn": "#f59e0b",
-    "error": "#ef4444",
-    "text": "#f1f5f9",
-    "muted": "#8896ab",
+    "error": "#f87171",
+    "text": "#ecebe4",
+    "muted": "#9b998f",
+    "code_bg": "#141413",
+    "user_bubble": "#2b2b27",
 }
 
 STATUS_COLORS = {
     "pending": PALETTE["muted"],
     "queued": PALETTE["muted"],
     "running": "#60a5fa",
-    "done": "#10b981",
-    "skipped": "#64748b",
+    "done": "#34d399",
+    "skipped": "#737169",
     "failed": PALETTE["error"],
 }
 
@@ -76,8 +82,8 @@ def make_button(
     font: tuple[str, int, str] | tuple[str, int] = ("Segoe UI", 9, "bold"),
     outline: bool = True,
 ) -> tk.Button:
-    """Create a flat, hover-highlighted dark button."""
-    is_accent = bg != PALETTE["surface"]
+    """Create a flat, hover-highlighted button with calm spacing."""
+    is_accent = bg not in {PALETTE["surface"], PALETTE["card"], PALETTE["sidebar"], PALETTE["bg"]}
     btn = tk.Button(
         parent,
         text=text,
@@ -103,20 +109,30 @@ def make_button(
     return btn
 
 
-def make_readonly_text(parent: tk.Misc) -> tuple[tk.Frame, tk.Text]:
-    """Create a scrollable read-only monospace text frame."""
-    frame = tk.Frame(parent, bg=PALETTE["card"])
+def make_readonly_text(
+    parent: tk.Misc,
+    *,
+    font: tuple[str, int] = ("Consolas", 10),
+    padx: int = 16,
+    pady: int = 14,
+) -> tuple[tk.Frame, tk.Text]:
+    """Create a clean dark scrollable read-only text widget."""
+    frame = tk.Frame(parent, bg=PALETTE["bg"])
     txt = tk.Text(
         frame,
         bg=PALETTE["bg"],
         fg=PALETTE["text"],
         insertbackground=PALETTE["text"],
+        selectbackground=PALETTE["surface_alt"],
+        selectforeground=PALETTE["text"],
         relief="flat",
         wrap="word",
-        padx=12,
-        pady=12,
-        font=("Consolas", 10),
+        padx=padx,
+        pady=pady,
+        font=font,
         state="disabled",
+        bd=0,
+        highlightthickness=0,
     )
     scroll = ttk.Scrollbar(frame, orient="vertical", command=txt.yview)
     txt.configure(yscrollcommand=scroll.set)
@@ -134,41 +150,50 @@ def set_text(widget: tk.Text, content: str) -> None:
 
 
 def setup_ttk_styles(root: tk.Tk) -> None:
-    """Configure shared dark Slate-Zinc ttk styles for Treeview, Notebook, Combobox, and Progressbar."""
+    """Configure clean dark ttk styling for Treeview, Notebook, Combobox, Scrollbar."""
     style = ttk.Style(root)
     style.theme_use("clam")
 
     style.configure(
-        "Dark.Treeview",
-        background=PALETTE["card"],
-        foreground=PALETTE["text"],
-        fieldbackground=PALETTE["card"],
+        "Vertical.TScrollbar",
+        background=PALETTE["surface"],
+        troughcolor=PALETTE["bg"],
         borderwidth=0,
-        rowheight=34,
+        arrowcolor=PALETTE["muted"],
+    )
+    style.map("Vertical.TScrollbar", background=[("active", PALETTE["surface_alt"])])
+
+    style.configure(
+        "Dark.Treeview",
+        background=PALETTE["sidebar"],
+        foreground=PALETTE["text"],
+        fieldbackground=PALETTE["sidebar"],
+        borderwidth=0,
+        rowheight=32,
         font=("Segoe UI", 9),
     )
     style.map(
         "Dark.Treeview",
-        background=[("selected", PALETTE["surface_alt"])],
+        background=[("selected", PALETTE["surface"])],
         foreground=[("selected", PALETTE["text"])],
     )
     style.configure(
         "Dark.Treeview.Heading",
-        background=PALETTE["surface"],
+        background=PALETTE["card"],
         foreground=PALETTE["muted"],
         relief="flat",
         borderwidth=0,
-        font=("Segoe UI", 9, "bold"),
+        font=("Segoe UI", 8, "bold"),
     )
     style.map(
         "Dark.Treeview.Heading",
-        background=[("active", PALETTE["surface_alt"])],
+        background=[("active", PALETTE["surface"])],
     )
 
-    style.configure("Dark.TNotebook", background=PALETTE["bg"], borderwidth=0)
+    style.configure("Dark.TNotebook", background=PALETTE["bg"], borderwidth=0, tabmargins=0)
     style.configure(
         "Dark.TNotebook.Tab",
-        background=PALETTE["surface"],
+        background=PALETTE["sidebar"],
         foreground=PALETTE["muted"],
         padding=[14, 7],
         borderwidth=0,
@@ -176,7 +201,7 @@ def setup_ttk_styles(root: tk.Tk) -> None:
     )
     style.map(
         "Dark.TNotebook.Tab",
-        background=[("selected", PALETTE["card"]), ("active", PALETTE["surface_alt"])],
+        background=[("selected", PALETTE["surface"]), ("active", PALETTE["card"])],
         foreground=[("selected", PALETTE["text"]), ("active", PALETTE["text"])],
     )
 
@@ -200,5 +225,5 @@ def setup_ttk_styles(root: tk.Tk) -> None:
         troughcolor=PALETTE["surface"],
         background=PALETTE["accent"],
         borderwidth=0,
-        thickness=7,
+        thickness=5,
     )

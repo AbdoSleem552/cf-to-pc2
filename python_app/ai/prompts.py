@@ -221,3 +221,75 @@ def build_interactive_validator_message(
         parts.append(header + "\n\n" + "\n\n".join(fb_blocks))
 
     return "\n\n".join(parts)
+
+
+def build_problem_chat_message(
+    problem_dir: Path,
+    question: str,
+    *,
+    context_keys: set[str] | None = None,
+    history: list[tuple[str, str]] | None = None,
+) -> str:
+    """Build a focused user prompt for free-form problem Q&A in the Agent Chat panel."""
+    keys = context_keys if context_keys is not None else {"statement", "generator", "validator", "reports"}
+    parts: list[str] = [f"Workspace problem directory: {problem_dir}"]
+
+    if "statement" in keys:
+        _append_problem_sections(
+            parts,
+            problem_dir,
+            include_extras=True,
+            include_type=True,
+            include_samples=True,
+        )
+
+    if "generator" in keys:
+        for rel in ("generator.py", "interactive/generator.py"):
+            gen_p = problem_dir / rel
+            if gen_p.is_file():
+                src = gen_p.read_text(encoding="utf-8", errors="replace")[:9000]
+                parts.append(f"## {rel}\n```python\n{src.rstrip()}\n```")
+
+    if "validator" in keys:
+        val_p = problem_dir / "interactive" / "validator.py"
+        if val_p.is_file():
+            src = val_p.read_text(encoding="utf-8", errors="replace")[:9000]
+            parts.append(f"## interactive/validator.py\n```python\n{src.rstrip()}\n```")
+
+    if "solutions" in keys:
+        sol_root = problem_dir / "solutions"
+        if sol_root.is_dir():
+            for bucket in ("AC", "WA", "TLE", "RE"):
+                bdir = sol_root / bucket
+                if not bdir.is_dir():
+                    continue
+                for sol_file in sorted(bdir.iterdir())[:1]:
+                    if sol_file.is_file():
+                        src = sol_file.read_text(encoding="utf-8", errors="replace")[:5000]
+                        parts.append(
+                            f"## solutions/{bucket}/{sol_file.name}\n```\n{src.rstrip()}\n```"
+                        )
+
+    if "reports" in keys:
+        report_candidates = (
+            "verification_report.json",
+            "check_outputs/WA/summary.json",
+            "check_outputs/TLE/summary.json",
+            "check_outputs/RE/summary.json",
+            "interactive/ac_summary.json",
+            "interactive/wrong_summary.json",
+        )
+        for rel in report_candidates:
+            rfile = problem_dir / rel
+            if rfile.is_file():
+                raw = rfile.read_text(encoding="utf-8", errors="replace")[:3500]
+                parts.append(f"## {rel}\n```json\n{raw.rstrip()}\n```")
+
+    if history:
+        turns = [f"**{role}:** {text.strip()[:1200]}" for role, text in history[-6:] if text.strip()]
+        if turns:
+            parts.append("## Recent Conversation\n" + "\n\n".join(turns))
+
+    parts.append(f"## User Question\n{question.strip()}")
+    return "\n\n".join(parts)
+

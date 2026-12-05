@@ -14,5 +14,20 @@
   "max_repair_cycles": 2,
   "bridge_host": "127.0.0.1",
   "bridge_port": 8765,
-  "output_dir": "dumps"
+  "output_dir": "dumps",
+  "save_html": true,
+  "save_markdown": true,
+  "save_samples": true,
+  "download_attachments": true,
+  "download_images": true,
+  "use_cache": true,
+  "enable_ai_detect_type": true,
+  "enable_ai_generate_tests": true,
+  "enable_dump_solutions": true,
+  "enable_run_ac_pc2": true,
+  "enable_verify_outputs": true,
+  "enable_check_wa": true,
+  "enable_check_tle": true,
+  "enable_check_re": true,
+  "enable_interactive_pipeline": true
 }

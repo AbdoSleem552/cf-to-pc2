@@ -424,13 +424,28 @@ async def test_pipeline_step_wrappers_verify_outputs_with_warning_chat(
 def test_gui_includes_pc2_and_verify_pipeline_steps_when_enabled(tmp_path: Path) -> None:
     from python_app.gui import CodeforcesDumperApp
 
-    app = CodeforcesDumperApp(host="127.0.0.1", port=0, default_output_dir=tmp_path)
+    app = CodeforcesDumperApp(
+        host="127.0.0.1",
+        port=0,
+        default_output_dir=tmp_path,
+        config_path=tmp_path / "config.json",
+    )
     try:
-        app.enable_run_ac_pc2 = True
-        app.enable_verify_outputs = True
-        app.enable_check_wa = True
-        app.enable_check_tle = True
-        app.enable_check_re = True
+        # PC^2 and verifier nodes start enabled by default alongside the rest
+        all_keys = [s.key for s in app._extra_steps()]
+        for expected in (
+            "run_ac_pc2",
+            "verify_outputs",
+            "check_wa",
+            "check_tle",
+            "check_re",
+        ):
+            assert expected in all_keys
+
+        app.enable_ai_detect_type = False
+        app.enable_dump_solutions = False
+        app.enable_ai_generate_tests = False
+        app.enable_interactive_pipeline = False
         keys = [s.key for s in app._extra_steps()]
         assert keys == [
             "run_ac_pc2",

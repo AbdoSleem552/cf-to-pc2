@@ -662,19 +662,48 @@ def test_gui_branched_canvas_and_interactive_toggle(tmp_path: Path) -> None:
 
     from python_app.gui import CodeforcesDumperApp
 
-    app: CodeforcesDumperApp | None = CodeforcesDumperApp(port=0, default_output_dir=tmp_path)
+    cfg_path = tmp_path / "config.json"
+    app: CodeforcesDumperApp | None = CodeforcesDumperApp(
+        port=0, default_output_dir=tmp_path, config_path=cfg_path
+    )
     try:
         app.root.withdraw()
-        app.enable_ai_detect_type = True
-        app.enable_dump_solutions = True
-        app.enable_ai_generate_tests = True
-        assert app.enable_interactive_pipeline is False
+        # All workflow nodes are ON by default
+        assert all(app.get_node_states().values()) is True
+        assert app.enable_interactive_pipeline is True
+        default_keys = [s.key for s in app._extra_steps()]
+        assert default_keys == [
+            "detect_type",
+            "dump_solutions",
+            "generate_tests",
+            "run_ac_pc2",
+            "verify_outputs",
+            "check_wa",
+            "check_tle",
+            "check_re",
+            "interactive_setup",
+            "interactive_test_ac",
+            "interactive_test_wrong",
+            "finish",
+        ]
+
+        # Turn off PC^2 & interactive nodes and verify changes persist on disk
+        for key in (
+            "enable_run_ac_pc2",
+            "enable_verify_outputs",
+            "enable_check_wa",
+            "enable_check_tle",
+            "enable_check_re",
+            "enable_interactive_pipeline",
+        ):
+            app._on_node_toggled(key, False)
         assert [s.key for s in app._extra_steps()] == [
             "detect_type",
             "generate_tests",
             "dump_solutions",
         ]
-        app.enable_interactive_pipeline = True
+
+        app._on_node_toggled("enable_interactive_pipeline", True)
         assert [s.key for s in app._extra_steps()] == [
             "detect_type",
             "dump_solutions",

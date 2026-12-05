@@ -9,6 +9,7 @@ from typing import Literal
 
 from ..cf_parser import DetectedProblem
 from ..dumper import ProblemFlowState
+from .agent_chat import AgentChatPanel
 from .graph_widget import PipelineGraphCanvas
 from .theme import (
     PALETTE,
@@ -188,8 +189,28 @@ def _append_disk_reports(info_lines: list[str], prob_dir: Path) -> None:
             pass
 
 
-class ProblemDetailWindow:
-    """Clean developer detail window showing interactive workflow graph, live chat, and files."""
+def _format_scripts_body(prob_dir: Path | None) -> str:
+    if prob_dir is None or not prob_dir.is_dir():
+        return "No problem directory created yet."
+    chunks: list[str] = []
+    for rel in (
+        "generator.py",
+        "interactive/generator.py",
+        "interactive/validator.py",
+    ):
+        p = prob_dir / rel
+        if p.is_file():
+            txt = p.read_text(encoding="utf-8", errors="replace").rstrip()
+            chunks.append(f"=== {rel} ===\n{txt}")
+    return (
+        "\n\n".join(chunks)
+        if chunks
+        else "No generated scripts yet.\nRun 'Generate Tests (AI)' or 'Interactive Gen & Validator (AI)' to inspect scripts here."
+    )
+
+
+class ProblemWorkspacePanel(tk.Frame):
+    """Simple single-page problem workspace switching cleanly between Workflow, Docs, and Agent Chat."""
 
     _ACTIONABLE_STEPS: tuple[tuple[str, str], ...] = (
         ("detect_type", "Detect Type (AI)"),
@@ -205,69 +226,87 @@ class ProblemDetailWindow:
         ("interactive_test_ac", "Test Interactive AC (42)"),
         ("interactive_test_wrong", "Test Interactive Wrong (43)"),
     )
+    NODE_TOGGLE_SPECS: tuple[tuple[str, str], ...] = (
+        ("enable_ai_detect_type", "Type"),
+        ("enable_dump_solutions", "Solutions"),
+        ("enable_ai_generate_tests", "Gen Tests"),
+        ("enable_run_ac_pc2", "Run AC"),
+        ("enable_verify_outputs", "Verify"),
+        ("enable_check_wa", "Check WA"),
+        ("enable_check_tle", "Check TLE"),
+        ("enable_check_re", "Check RE"),
+        ("enable_interactive_pipeline", "Interactive"),
+    )
 
     def __init__(
         self,
-        master: tk.Tk,
-        problem: DetectedProblem,
-        flow: ProblemFlowState,
-        on_close: Callable[[str], None],
+        parent: tk.Misc,
+        *,
+        model_name: str = "gemini",
         on_run_step: Callable[[str, str], None] | None = None,
         on_run_graph: Callable[[str], None] | None = None,
+        on_send_chat: Callable[[str, str, set[str]], None] | None = None,
+        on_clear_chat: Callable[[str], None] | None = None,
+        on_popout: Callable[[str], None] | None = None,
+        on_toggle_node: Callable[[str, bool], None] | None = None,
+        node_states: dict[str, bool] | None = None,
     ) -> None:
-        self.problem = problem
-        self.flow = flow
-        self._on_close_cb = on_close
+        super().__init__(parent, bg=PALETTE["bg"])
+        self.problem: DetectedProblem | None = None
+        self.flow: ProblemFlowState | None = None
         self._on_run_step = on_run_step
         self._on_run_graph = on_run_graph
-        self._last_chat_sig: tuple[int, int] = (-1, -1)
+        self._on_send_chat = on_send_chat
+        self._on_clear_chat = on_clear_chat
+        self._on_popout = on_popout
+        self._on_toggle_node = on_toggle_node
+        self._node_states: dict[str, bool] = {
+            key: True if node_states is None else bool(node_states.get(key, True))
+            for key, _ in self.NODE_TOGGLE_SPECS
+        }
+        self.node_buttons: dict[str, tk.Button] = {}
+
+        self._graph_visible = True
+        self._docs_visible = True
+        self._view_mode: Literal["workflow", "docs", "chat"] = "workflow"
         self._last_stmt_content: str | None = None
         self._last_samples_content: str | None = None
         self._last_files_content: str | None = None
+        self._last_scripts_content: str | None = None
         self._last_cycles_content: str | None = None
 
-        self.win = tk.Toplevel(master)
-        enable_windows_polish(self.win)
-        self.win.title(f"{problem.index} — {problem.name}")
-        self.win.geometry("940x710")
-        self.win.minsize(740, 560)
-        self.win.configure(bg=PALETTE["bg"])
-        self.win.protocol("WM_DELETE_WINDOW", self._handle_close)
+        self.win: tk.Misc = self
+        self._build_ui(model_name)
 
-        self._build_ui()
-        self.update_state(problem, flow)
+    def _build_ui(self, model_name: str) -> None:
+        # Workspace Top Header
+        hdr = tk.Frame(self, bg=PALETTE["card"], padx=16, pady=10)
+        hdr.pack(fill="x")
 
-    def _build_ui(self) -> None:
-        outer = tk.Frame(self.win, bg=PALETTE["bg"], padx=16, pady=14)
-        outer.pack(fill="both", expand=True)
-
-        hdr = tk.Frame(outer, bg=PALETTE["bg"])
-        hdr.pack(fill="x", pady=(0, 10))
-
-        left = tk.Frame(hdr, bg=PALETTE["bg"])
+        left = tk.Frame(hdr, bg=PALETTE["card"])
         left.pack(side="left", fill="x", expand=True)
 
         self.title_lbl = tk.Label(
             left,
-            text="",
-            bg=PALETTE["bg"],
+            text="Select a problem from the sidebar",
+            bg=PALETTE["card"],
             fg=PALETTE["text"],
-            font=("Segoe UI", 13, "bold"),
+            font=("Segoe UI", 12, "bold"),
             anchor="w",
         )
         self.title_lbl.pack(anchor="w")
 
         self.meta_lbl = tk.Label(
             left,
-            text="",
-            bg=PALETTE["bg"],
+            text="Detect a contest/gym or click a problem row on the left to inspect its workflow, docs & agent chat",
+            bg=PALETTE["card"],
             fg=PALETTE["muted"],
-            font=("Segoe UI", 9),
+            font=("Segoe UI", 8),
             anchor="w",
         )
         self.meta_lbl.pack(anchor="w", pady=(2, 0))
 
-        right = tk.Frame(hdr, bg=PALETTE["bg"])
+        right = tk.Frame(hdr, bg=PALETTE["card"])
         right.pack(side="right")
 
         self.cycle_pill = tk.Label(
@@ -283,7 +322,7 @@ class ProblemDetailWindow:
 
         self.status_pill = tk.Label(
             right,
-            text="PENDING",
+            text="READY",
             bg=PALETTE["surface"],
             fg=PALETTE["muted"],
             padx=10,
@@ -292,25 +331,36 @@ class ProblemDetailWindow:
         )
         self.status_pill.pack(side="left", padx=(0, 8))
 
+        self.graph_toggle_btn = make_button(
+            right,
+            "▾ Graph",
+            self._toggle_graph,
+            padx=9,
+            pady=4,
+            font=("Segoe UI", 8, "bold"),
+        )
+        self.graph_toggle_btn.pack(side="left", padx=(0, 6))
+
         if self._on_run_graph is not None:
             make_button(
                 right,
-                "Run Graph",
+                "▸ Run Graph",
                 self._trigger_run_graph,
                 bg=PALETTE["accent"],
                 hover_bg=PALETTE["accent_hover"],
+                fg="#ffffff",
                 padx=12,
                 pady=4,
             ).pack(side="left", padx=(0, 6))
 
         if self._on_run_step is not None:
             self.step_menu = tk.Menu(
-                self.win,
+                self,
                 tearoff=0,
                 bg=PALETTE["surface"],
                 fg=PALETTE["text"],
                 activebackground=PALETTE["accent"],
-                activeforeground=PALETTE["text"],
+                activeforeground="#ffffff",
                 relief="flat",
                 bd=1,
                 font=("Segoe UI", 9),
@@ -332,35 +382,63 @@ class ProblemDetailWindow:
 
         make_button(
             right,
-            "Open Folder",
+            "Folder",
             self._open_problem_folder,
-            padx=10,
+            padx=9,
             pady=4,
         ).pack(side="left")
 
+        tk.Frame(self, bg=PALETTE["border"], height=1).pack(fill="x")
+
+        # Single-page container: displays one focused view at a time ("workflow" | "docs" | "chat")
+        self.content_stage = tk.Frame(self, bg=PALETTE["bg"])
+        self.content_stage.pack(fill="both", expand=True)
+
+        # Page View 1: Workflow (Nodes bar + Graph Canvas + Steps & Cycle History)
+        self.workflow_view = tk.Frame(self.content_stage, bg=PALETTE["bg"])
+
+        self.graph_wrap = tk.Frame(self.workflow_view, bg=PALETTE["bg"], padx=12, pady=8)
+        self.graph_wrap.pack(fill="x")
+
+        if self._on_toggle_node is not None:
+            self.nodes_bar = tk.Frame(self.graph_wrap, bg=PALETTE["bg"])
+            self.nodes_bar.pack(fill="x", padx=6, pady=(0, 6))
+            tk.Label(
+                self.nodes_bar,
+                text="NODES",
+                bg=PALETTE["bg"],
+                fg=PALETTE["muted"],
+                font=("Segoe UI", 8, "bold"),
+            ).pack(side="left", padx=(0, 8))
+
+            def _make_node_cmd(node_key: str) -> Callable[[], None]:
+                return lambda: self._handle_node_toggle(node_key)
+
+            for attr_key, short_lbl in self.NODE_TOGGLE_SPECS:
+                btn = tk.Button(
+                    self.nodes_bar,
+                    text=short_lbl,
+                    command=_make_node_cmd(attr_key),
+                    relief="flat",
+                    bd=0,
+                    padx=8,
+                    pady=2,
+                    cursor="hand2",
+                    font=("Segoe UI", 8),
+                )
+                btn.pack(side="left", padx=(0, 5))
+                self.node_buttons[attr_key] = btn
+            self._refresh_node_pills()
+
         self.graph_canvas = PipelineGraphCanvas(
-            outer, on_node_click=self._on_graph_node_click
+            self.graph_wrap, on_node_click=self._on_graph_node_click
         )
-        self.graph_canvas.pack(fill="x", pady=(0, 10))
+        self.graph_canvas.pack(fill="x")
 
-        self.notebook = ttk.Notebook(outer, style="Dark.TNotebook")
-        self.notebook.pack(fill="both", expand=True)
+        self.steps_frame = tk.Frame(self.workflow_view, bg=PALETTE["bg"], padx=14, pady=8)
+        self.steps_frame.pack(fill="both", expand=True)
 
-        stmt_frame, self.statement_text = make_readonly_text(self.notebook)
-        samples_frame, self.samples_text = make_readonly_text(self.notebook)
-        steps_frame = tk.Frame(self.notebook, bg=PALETTE["card"], padx=8, pady=8)
-        self.chat_tab, self.chat_text = make_readonly_text(self.notebook)
-        files_frame, self.files_text = make_readonly_text(self.notebook)
-
-        self.notebook.add(stmt_frame, text="Statement")
-        self.notebook.add(samples_frame, text="Samples")
-        self.notebook.add(steps_frame, text="Steps & Cycles")
-        self.notebook.add(self.chat_tab, text="Live Chat")
-        self.notebook.add(files_frame, text="Files & Info")
-
-        self._configure_chat_tags()
-
-        steps_top = tk.Frame(steps_frame, bg=PALETTE["card"])
+        steps_top = tk.Frame(self.steps_frame, bg=PALETTE["bg"])
         steps_top.pack(fill="both", expand=True)
 
         self.steps_tree = ttk.Treeview(
@@ -370,12 +448,12 @@ class ProblemDetailWindow:
             style="Dark.Treeview",
         )
         col_specs: tuple[tuple[str, str, int, Literal["center", "w"], bool], ...] = (
-            ("order", "#", 36, "center", False),
+            ("order", "#", 32, "center", False),
             ("step", "Node", 148, "w", False),
             ("visits", "Runs", 48, "center", False),
-            ("status", "Status", 80, "center", False),
+            ("status", "Status", 82, "center", False),
             ("duration", "Time", 68, "center", False),
-            ("detail", "Detail", 340, "w", True),
+            ("detail", "Detail", 240, "w", True),
         )
         for col, heading, width, anchor, stretch in col_specs:
             self.steps_tree.heading(col, text=heading)
@@ -392,18 +470,18 @@ class ProblemDetailWindow:
         steps_scroll.pack(side="right", fill="y")
 
         cycles_box = tk.Frame(
-            steps_frame,
-            bg=PALETTE["bg"],
+            self.steps_frame,
+            bg=PALETTE["card"],
             highlightbackground=PALETTE["border"],
             highlightthickness=1,
-            padx=10,
-            pady=6,
+            padx=12,
+            pady=8,
         )
         cycles_box.pack(fill="x", pady=(8, 0))
         tk.Label(
             cycles_box,
             text="CYCLE HISTORY",
-            bg=PALETTE["bg"],
+            bg=PALETTE["card"],
             fg=PALETTE["muted"],
             font=("Segoe UI", 8, "bold"),
             anchor="w",
@@ -411,7 +489,7 @@ class ProblemDetailWindow:
         self.cycles_lbl = tk.Label(
             cycles_box,
             text="No feedback cycles triggered yet.",
-            bg=PALETTE["bg"],
+            bg=PALETTE["card"],
             fg=PALETTE["muted"],
             font=("Consolas", 8),
             anchor="w",
@@ -419,117 +497,160 @@ class ProblemDetailWindow:
         )
         self.cycles_lbl.pack(fill="x", pady=(2, 0))
 
+        # Page View 2: Docs & Code (Statement, Samples, Scripts, Files & Info)
+        self.docs_pane = tk.Frame(self.content_stage, bg=PALETTE["bg"], padx=10, pady=8)
+        self.notebook = ttk.Notebook(self.docs_pane, style="Dark.TNotebook")
+        self.notebook.pack(fill="both", expand=True)
+
+        stmt_frame, self.statement_text = make_readonly_text(
+            self.notebook, font=("Segoe UI", 10)
+        )
+        samples_frame, self.samples_text = make_readonly_text(self.notebook)
+        scripts_frame, self.scripts_text = make_readonly_text(self.notebook)
+        files_frame, self.files_text = make_readonly_text(self.notebook)
+
+        self.notebook.add(stmt_frame, text="Statement")
+        self.notebook.add(samples_frame, text="Samples")
+        self.notebook.add(scripts_frame, text="Scripts")
+        self.notebook.add(files_frame, text="Files & Info")
+
+        # Page View 3: Focused Agent Chat Page
+        self.chat_panel = AgentChatPanel(
+            self.content_stage,
+            model_name=model_name,
+            on_send=self._handle_send_chat,
+            on_clear=self._handle_clear_chat,
+            on_toggle_focus=None,
+        )
+        self.chat_text = self.chat_panel.chat_text
+
+        self.set_view_mode("workflow")
+
+    def set_view_mode(self, mode: Literal["workflow", "docs", "chat"]) -> None:
+        """Show only one simple, focused workspace view at a time."""
+        self._view_mode = mode
+        for view in (self.workflow_view, self.docs_pane, self.chat_panel):
+            view.pack_forget()
+        if mode == "workflow":
+            self.workflow_view.pack(fill="both", expand=True)
+        elif mode == "docs":
+            self.docs_pane.pack(fill="both", expand=True)
+            self._docs_visible = True
+        else:
+            self.chat_panel.pack(fill="both", expand=True)
+            self._docs_visible = False
+
+    def _toggle_graph(self) -> None:
+        self._graph_visible = not self._graph_visible
+        if self._graph_visible:
+            self.graph_wrap.pack(fill="x", before=self.steps_frame)
+            self.graph_toggle_btn.configure(text="▾ Graph")
+        else:
+            self.graph_wrap.pack_forget()
+            self.graph_toggle_btn.configure(text="▸ Graph")
+
+    def _handle_node_toggle(self, attr_key: str) -> None:
+        new_val = not self._node_states.get(attr_key, True)
+        self._node_states[attr_key] = new_val
+        self._refresh_node_pills()
+        if self._on_toggle_node is not None:
+            self._on_toggle_node(attr_key, new_val)
+
+    def sync_node_toggles(self, node_states: dict[str, bool]) -> None:
+        for attr_key, _ in self.NODE_TOGGLE_SPECS:
+            if attr_key in node_states:
+                self._node_states[attr_key] = bool(node_states[attr_key])
+        self._refresh_node_pills()
+
+    def _refresh_node_pills(self) -> None:
+        for attr_key, short_lbl in self.NODE_TOGGLE_SPECS:
+            btn = self.node_buttons.get(attr_key)
+            if btn is None:
+                continue
+            active = self._node_states.get(attr_key, True)
+            btn.configure(
+                text=f"● {short_lbl}" if active else f"○ {short_lbl}",
+                bg="#332722" if active else PALETTE["surface"],
+                fg=PALETTE["text"] if active else PALETTE["muted"],
+                activebackground="#3d2d26" if active else PALETTE["surface_alt"],
+                activeforeground=PALETTE["text"],
+                highlightthickness=1,
+                highlightbackground=PALETTE["accent"] if active else PALETTE["border"],
+            )
+
+    def _toggle_docs_pane(self) -> None:
+        self._docs_visible = not self._docs_visible
+        self.set_view_mode("docs" if self._docs_visible else "chat")
+
+    def _handle_send_chat(self, prompt_text: str, context_keys: set[str]) -> None:
+        if self.problem is not None and self._on_send_chat is not None:
+            self._on_send_chat(self.problem.index, prompt_text, context_keys)
+
+    def _handle_clear_chat(self) -> None:
+        if self.problem is not None and self._on_clear_chat is not None:
+            self._on_clear_chat(self.problem.index)
+
+    def _trigger_popout(self) -> None:
+        if self.problem is not None and self._on_popout is not None:
+            self._on_popout(self.problem.index)
+
     def _open_step_menu(self) -> None:
+        if self.problem is None:
+            return
         bx = self.step_menu_btn.winfo_rootx()
         by = self.step_menu_btn.winfo_rooty() + self.step_menu_btn.winfo_height()
         self.step_menu.tk_popup(bx, by)
 
     def _on_graph_node_click(self, step_key: str) -> None:
+        if self.problem is None:
+            return
         actionable_keys = {k for k, _ in self._ACTIONABLE_STEPS}
         if step_key in actionable_keys or step_key == "finish":
             self._trigger_single_step(step_key)
 
     def _trigger_run_graph(self) -> None:
-        if self._on_run_graph is not None:
-            self.show_live_chat_tab()
+        if self.problem is not None and self._on_run_graph is not None:
+            self.set_view_mode("workflow")
             self._on_run_graph(self.problem.index)
 
     def _trigger_single_step(self, step_key: str) -> None:
-        if self._on_run_step is not None:
-            self.show_live_chat_tab()
+        if self.problem is not None and self._on_run_step is not None:
+            self.set_view_mode("workflow")
             self._on_run_step(self.problem.index, step_key)
 
-    def _configure_chat_tags(self) -> None:
-        self.chat_text.tag_configure("meta", foreground=PALETTE["muted"])
-        for tag, color in (
-            ("role_step", "#38bdf8"),
-            ("role_prompt", "#fbbf24"),
-            ("role_model", "#4ade80"),
-            ("role_tool", "#c084fc"),
-            ("role_retry", "#fb923c"),
-            ("role_error", "#f87171"),
-        ):
-            self.chat_text.tag_configure(
-                tag, foreground=color, font=("Consolas", 10, "bold")
-            )
-        self.chat_text.tag_configure(
-            "role_thought", foreground="#94a3b8", font=("Consolas", 9, "italic")
-        )
-        self.chat_text.tag_configure("body", foreground=PALETTE["text"])
-        self.chat_text.tag_configure(
-            "thought_body", foreground="#94a3b8", font=("Consolas", 9, "italic")
-        )
-
     def show_live_chat_tab(self) -> None:
-        self.notebook.select(self.chat_tab)
-
-    def _render_chat_log(self, flow: ProblemFlowState) -> None:
-        sig = (
-            len(flow.chat_log),
-            len(flow.chat_log[-1].text) if flow.chat_log else 0,
-        )
-        if sig == self._last_chat_sig:
-            return
-        self._last_chat_sig = sig
-
-        at_bottom = self.chat_text.yview()[1] >= 0.95 or len(flow.chat_log) <= 1
-        self.chat_text.configure(state="normal")
-        self.chat_text.delete("1.0", "end")
-
-        if not flow.chat_log:
-            self.chat_text.insert(
-                "end",
-                "No step or model chat yet.\n"
-                "Run Dump or click 'Detect Type (AI)' above to watch live interaction between each step and the model.\n",
-                "meta",
-            )
-        else:
-            role_labels = {
-                "step": "STEP",
-                "prompt": "STEP -> MODEL",
-                "thought": "MODEL THINKING",
-                "model": "MODEL",
-                "tool": "TOOL",
-                "retry": "RETRY",
-                "error": "ERROR",
-            }
-            for entry in flow.chat_log:
-                label = role_labels.get(entry.role, entry.role.upper())
-                role_tag = f"role_{entry.role}"
-                body_tag = "thought_body" if entry.role == "thought" else "body"
-                self.chat_text.insert("end", f"[{entry.timestamp}] ", "meta")
-                self.chat_text.insert("end", f"[{label}] ", role_tag)
-                self.chat_text.insert("end", f"({entry.step_label})\n", "meta")
-                text_body = (
-                    entry.text if entry.text.endswith("\n") else entry.text + "\n"
-                )
-                self.chat_text.insert("end", text_body + "\n", body_tag)
-
-        if at_bottom:
-            self.chat_text.see("end")
-        self.chat_text.configure(state="disabled")
+        self.chat_panel.input_text.focus_set()
 
     def focus(self) -> None:
-        self.win.deiconify()
-        self.win.lift()
-        self.win.focus_force()
+        self.chat_panel.input_text.focus_set()
 
     def _open_problem_folder(self) -> None:
-        if self.flow.output_dir is not None:
-            open_local_path(self.flow.output_dir, self.win)
+        if self.flow is not None and self.flow.output_dir is not None:
+            open_local_path(self.flow.output_dir, self)
 
-    def _handle_close(self) -> None:
-        self._on_close_cb(self.problem.index)
-        self.win.destroy()
+    def set_model_name(self, model_name: str) -> None:
+        self.chat_panel.set_model_name(model_name)
 
-    def update_state(self, problem: DetectedProblem, flow: ProblemFlowState) -> None:
+    def clear_selection(self) -> None:
+        self.problem = None
+        self.flow = None
+        self.title_lbl.configure(text="Select a problem from the sidebar")
+        self.meta_lbl.configure(
+            text="Detect a contest/gym or click a problem row on the left to inspect its workflow, docs & agent chat"
+        )
+        self.status_pill.configure(text="READY", fg=PALETTE["muted"])
+        self.cycle_pill.configure(text="↺ 0", fg=PALETTE["muted"])
+
+    def update_state(
+        self, problem: DetectedProblem, flow: ProblemFlowState, *, force_chat: bool = False
+    ) -> None:
         self.problem = problem
         self.flow = flow
 
         self.title_lbl.configure(text=f"{problem.index}. {problem.name}")
         limits = problem.limits_summary() or "Limits not parsed"
         folder_str = str(flow.output_dir) if flow.output_dir else "(not set)"
-        self.meta_lbl.configure(text=f"{limits}   •   Folder: {folder_str}")
+        self.meta_lbl.configure(text=f"{limits}   •   {folder_str}")
 
         status_color = STATUS_COLORS.get(flow.overall_status, PALETTE["muted"])
         self.status_pill.configure(
@@ -600,9 +721,87 @@ class ProblemDetailWindow:
             self._last_samples_content = samples_body
             set_text(self.samples_text, samples_body)
 
+        scripts_body = _format_scripts_body(flow.output_dir)
+        if scripts_body != self._last_scripts_content:
+            self._last_scripts_content = scripts_body
+            set_text(self.scripts_text, scripts_body)
+
         files_body = _format_files_info_body(problem, flow)
         if files_body != self._last_files_content:
             self._last_files_content = files_body
             set_text(self.files_text, files_body)
 
-        self._render_chat_log(flow)
+        self.chat_panel.render_flow(flow, force=force_chat)
+
+
+class ProblemDetailWindow:
+    """Optional standalone popped-out window wrapping `ProblemWorkspacePanel`."""
+
+    def __init__(
+        self,
+        master: tk.Tk,
+        problem: DetectedProblem,
+        flow: ProblemFlowState,
+        on_close: Callable[[str], None],
+        *,
+        model_name: str = "gemini",
+        on_run_step: Callable[[str, str], None] | None = None,
+        on_run_graph: Callable[[str], None] | None = None,
+        on_send_chat: Callable[[str, str, set[str]], None] | None = None,
+        on_clear_chat: Callable[[str], None] | None = None,
+        on_toggle_node: Callable[[str, bool], None] | None = None,
+        node_states: dict[str, bool] | None = None,
+    ) -> None:
+        self.problem = problem
+        self.flow = flow
+        self._on_close_cb = on_close
+
+        self.win = tk.Toplevel(master)
+        enable_windows_polish(self.win)
+        self.win.title(f"{problem.index} — {problem.name}")
+        try:
+            self.win.state("zoomed")
+        except tk.TclError:
+            self.win.geometry("1280x820")
+        self.win.minsize(820, 580)
+        self.win.configure(bg=PALETTE["bg"])
+        self.win.protocol("WM_DELETE_WINDOW", self._handle_close)
+
+        self.panel = ProblemWorkspacePanel(
+            self.win,
+            model_name=model_name,
+            on_run_step=on_run_step,
+            on_run_graph=on_run_graph,
+            on_send_chat=on_send_chat,
+            on_clear_chat=on_clear_chat,
+            on_toggle_node=on_toggle_node,
+            node_states=node_states,
+        )
+        self.panel.pack(fill="both", expand=True)
+
+        self.status_pill = self.panel.status_pill
+        self.cycle_pill = self.panel.cycle_pill
+        self.graph_canvas = self.panel.graph_canvas
+        self.chat_text = self.panel.chat_text
+        self.steps_tree = self.panel.steps_tree
+
+        self.update_state(problem, flow)
+
+    def show_live_chat_tab(self) -> None:
+        self.panel.show_live_chat_tab()
+
+    def focus(self) -> None:
+        self.win.deiconify()
+        self.win.lift()
+        self.win.focus_force()
+
+    def _handle_close(self) -> None:
+        self._on_close_cb(self.problem.index)
+        self.win.destroy()
+
+    def update_state(
+        self, problem: DetectedProblem, flow: ProblemFlowState, *, force_chat: bool = False
+    ) -> None:
+        self.problem = problem
+        self.flow = flow
+        self.panel.update_state(problem, flow, force_chat=force_chat)

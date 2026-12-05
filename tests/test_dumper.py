@@ -312,7 +312,12 @@ async def test_contest_dumper_detects_and_dumps_to_disk(tmp_path: Path) -> None:
 def test_gui_initializes_and_renders_detected_contest(tmp_path: Path) -> None:
     from python_app.gui import CodeforcesDumperApp
 
-    app = CodeforcesDumperApp(host="127.0.0.1", port=0, default_output_dir=tmp_path)
+    app = CodeforcesDumperApp(
+        host="127.0.0.1",
+        port=0,
+        default_output_dir=tmp_path,
+        config_path=tmp_path / "config.json",
+    )
     try:
         target = parse_contest_input("104857")
         title, problems, attachments = parse_contest_list_page(
