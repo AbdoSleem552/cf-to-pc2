@@ -1,17 +1,69 @@
 from __future__ import annotations
 
+import json
+import re
 import shutil
 import sys
+import zipfile
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from .jar_bridge import build_validator_bridge_jar
 
+_BALLOON_PALETTE: tuple[tuple[str, str], ...] = (
+    ("blue", "#0000FF"),
+    ("red", "#FF0000"),
+    ("green", "#00FF00"),
+    ("yellow", "#FFFF00"),
+    ("orange", "#FF8000"),
+    ("purple", "#800080"),
+    ("cyan", "#00FFFF"),
+    ("pink", "#FF69B4"),
+    ("brown", "#8B4513"),
+    ("white", "#FFFFFF"),
+)
 
-def _build_contest_yaml_for_mode(
+
+def _yaml_quote(value: str) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+@dataclass
+class ContestProblemSpec:
+    """Configuration and artifact paths for one problem inside a PC^2 CDP."""
+
+    letter: str
+    name: str
+    short_name: str
+    testcases_dir: Path
+    samples_dir: Path | None = None
+    validator_path: Path | None = None
+    execution_mode: str = "standard"
+    validation_mode: str = "custom"
+    timeout_sec: int = 5
+    float_epsilon: float | None = None
+    read_from_stdin: bool = True
+    allow_missing_ans: bool = False
+    source_url: str = ""
+    statement_md_path: Path | None = None
+    submissions_dir: Path | None = None
+
+
+def _render_contest_yaml(
     py_exe: str,
-    problem_name: str,
+    problems: list[ContestProblemSpec],
     *,
+    contest_name: str = "Python Automated Test Contest",
+    short_name: str = "PyTest",
+    duration: str = "5:00:00",
+    freeze_length: str = "1:00:00",
+    penalty_time: int = 20,
+    team_count: int = 2,
+    judge_count: int = 3,
+    running: bool = True,
     defer_exec_to_bridge: bool = False,
+    auto_judge_letters: str | None = None,
 ) -> str:
     if defer_exec_to_bridge:
         deferred_exec = f'"{py_exe}" -V'
@@ -37,15 +89,34 @@ def _build_contest_yaml_for_mode(
         java_runner = "java"
         java_args = "{:basename}"
 
+    prob_lines: list[str] = ["problemset:"]
+    for idx, prob in enumerate(problems):
+        color_name, color_hex = _BALLOON_PALETTE[idx % len(_BALLOON_PALETTE)]
+        prob_lines.extend(
+            [
+                f"  - letter: {prob.letter}",
+                f"    name: {_yaml_quote(prob.name)}",
+                f"    short-name: {prob.short_name}",
+                f"    color: {color_name}",
+                f'    rgb: "{color_hex}"',
+                "",
+            ]
+        )
+    problemset_block = "\n".join(prob_lines).rstrip()
+    aj_letters = auto_judge_letters or (
+        problems[0].letter if len(problems) == 1 else "All"
+    )
+    running_str = "true" if running else "false"
+
     return f"""---
-name: Python Automated Test Contest
-short-name: PyTest
-duration: 5:00:00
-scoreboard-freeze-length: 1:00:00
-penalty-time: 20
+name: {_yaml_quote(contest_name)}
+short-name: {_yaml_quote(short_name)}
+duration: {duration}
+scoreboard-freeze-length: {freeze_length}
+penalty-time: {penalty_time}
 max-output-size-K: 4096
 
-running: true
+running: {running_str}
 computer-judged: true
 manual-review: false
 send-prelim-judgement: true
@@ -89,12 +160,7 @@ languages:
     runner: '{java_runner}'
     runner-args: '{java_args}'
 
-problemset:
-  - letter: A
-    name: {problem_name}
-    short-name: {problem_name}
-    color: blue
-    rgb: "#0000FF"
+{problemset_block}
 
 sites:
   - number: 1
@@ -105,11 +171,14 @@ sites:
 accounts:
   - account: TEAM
     site: 1
-    count: 2
+    count: {max(1, int(team_count))}
   - account: JUDGE
     site: 1
-    count: 3
+    count: {max(1, int(judge_count))}
   - account: SCOREBOARD
+    site: 1
+    count: 1
+  - account: ADMINISTRATOR
     site: 1
     count: 1
 
@@ -117,77 +186,91 @@ auto-judging:
   - account: JUDGE
     site: 1
     number: 1
-    letters: A
+    letters: {aj_letters}
     enabled: yes
 """
 
 
-def build_cdp(
-    cdp_config_dir: Path,
-    testcases_dir: Path,
-    problem_name: str = "custom",
-    timeout_sec: int = 5,
-    read_from_stdin: bool = True,
-    allow_missing_ans: bool = False,
-    interactive_validator: Path | None = None,
-    validation_mode: str = "custom",
-    execution_mode: str = "standard",
+def _copy_test_pairs(
+    src_dir: Path,
+    dest_dir: Path,
+    *,
+    allow_missing_ans: bool,
 ) -> list[Path]:
-    """Create a PC^2 Contest Data Package (CDP) from `.in` (and optional `.ans`) files."""
-    in_files = sorted(testcases_dir.glob("*.in"))
+    in_files = sorted(src_dir.glob("*.in"))
     if not in_files:
-        raise FileNotFoundError(f"No .in files found in {testcases_dir}")
-
-    cdp_config_dir.mkdir(parents=True, exist_ok=True)
-    prob_dir = cdp_config_dir / problem_name
-    secret_dir = prob_dir / "data" / "secret"
-    secret_dir.mkdir(parents=True, exist_ok=True)
-
+        return []
+    dest_dir.mkdir(parents=True, exist_ok=True)
     for in_file in in_files:
         ans_file = in_file.with_suffix(".ans")
-        shutil.copy2(in_file, secret_dir / in_file.name)
+        shutil.copy2(in_file, dest_dir / in_file.name)
         if ans_file.exists():
-            shutil.copy2(ans_file, secret_dir / ans_file.name)
+            shutil.copy2(ans_file, dest_dir / ans_file.name)
         elif allow_missing_ans:
-            (secret_dir / ans_file.name).write_text("", encoding="utf-8")
+            (dest_dir / ans_file.name).write_text("", encoding="utf-8")
         else:
             raise FileNotFoundError(f"Missing matching .ans file for {in_file.name}")
+    return in_files
 
-    py_exe = sys.executable.replace("\\", "/")
-    resolved_mode = execution_mode.strip().lower()
-    if resolved_mode == "standard" and interactive_validator is not None:
-        resolved_mode = (
-            "interactive" if "interactive" in validation_mode.lower() else "custom_checker"
-        )
-    defer_exec = resolved_mode in {"interactive", "communication"}
 
-    contest_yaml = _build_contest_yaml_for_mode(
-        py_exe, problem_name, defer_exec_to_bridge=defer_exec
+def _write_problem_package(
+    cdp_config_dir: Path,
+    spec: ContestProblemSpec,
+    *,
+    defer_exec_to_bridge: bool,
+    include_submissions: bool = False,
+) -> list[Path]:
+    prob_dir = cdp_config_dir / spec.short_name
+    secret_dir = prob_dir / "data" / "secret"
+    in_files = _copy_test_pairs(
+        spec.testcases_dir, secret_dir, allow_missing_ans=spec.allow_missing_ans
     )
-    (cdp_config_dir / "contest.yaml").write_text(contest_yaml, encoding="utf-8")
+    if not in_files:
+        raise FileNotFoundError(f"No .in files found in {spec.testcases_dir}")
 
-    if interactive_validator is not None:
+    if spec.samples_dir is not None and spec.samples_dir.is_dir():
+        _copy_test_pairs(
+            spec.samples_dir,
+            prob_dir / "data" / "sample",
+            allow_missing_ans=True,
+        )
+
+    resolved_mode = spec.execution_mode.strip().lower()
+    if resolved_mode == "standard" and spec.validator_path is not None:
+        resolved_mode = (
+            "interactive" if "interactive" in spec.validation_mode.lower() else "custom_checker"
+        )
+
+    source_line = f"source_url: {_yaml_quote(spec.source_url)}\n" if spec.source_url else ""
+    read_stdin = "true" if spec.read_from_stdin else "false"
+    timeout_sec = max(1, int(spec.timeout_sec))
+
+    if spec.validator_path is not None:
         val_dest_dir = prob_dir / "output_validators" / "validator"
         val_dest_dir.mkdir(parents=True, exist_ok=True)
-        val_dest = val_dest_dir / interactive_validator.name
-        shutil.copy2(interactive_validator, val_dest)
+        shutil.copy2(spec.validator_path, val_dest_dir / spec.validator_path.name)
 
-        if interactive_validator.suffix.lower() == ".jar":
-            val_rel = f"validator/{interactive_validator.name}"
+        if spec.validator_path.suffix.lower() == ".jar":
+            val_rel = f"validator/{spec.validator_path.name}"
         else:
+            bridge_mode = (
+                "deferred_custom_checker"
+                if (defer_exec_to_bridge and resolved_mode in {"custom_checker", "output_only"})
+                else resolved_mode
+            )
             bridge_jar = val_dest_dir / "pc2_judge_bridge.jar"
             build_validator_bridge_jar(
                 bridge_jar,
-                interactive_validator,
-                execution_mode=resolved_mode,
+                spec.validator_path,
+                execution_mode=bridge_mode,
                 timeout_sec=timeout_sec,
             )
             val_rel = "validator/pc2_judge_bridge.jar"
 
         problem_yaml = f"""---
-name: {problem_name}
-validation: custom
-# bridge-mode: {resolved_mode} ({validation_mode})
+name: {_yaml_quote(spec.name)}
+{source_line}validation: custom
+# bridge-mode: {resolved_mode} ({spec.validation_mode})
 max-output-size-K: 4096
 
 limits:
@@ -204,12 +287,89 @@ validator:
   use-clics-custom-validator-interface: true
 
 input:
-  readFromSTDIN: {"true" if read_from_stdin else "false"}
+  readFromSTDIN: {read_stdin}
+"""
+    elif resolved_mode == "float_tolerance" and defer_exec_to_bridge:
+        eps = spec.float_epsilon if spec.float_epsilon is not None else 1e-6
+        val_dest_dir = prob_dir / "output_validators" / "validator"
+        bridge_jar = val_dest_dir / "pc2_judge_bridge.jar"
+        build_validator_bridge_jar(
+            bridge_jar,
+            None,
+            execution_mode="deferred_float",
+            timeout_sec=timeout_sec,
+            float_epsilon=eps,
+        )
+        problem_yaml = f"""---
+name: {_yaml_quote(spec.name)}
+{source_line}validation: custom
+# bridge-mode: float_tolerance (deferred_float eps={eps})
+max-output-size-K: 4096
+
+limits:
+  timeout: {timeout_sec}
+
+validator:
+  validatorProg: 'validator/pc2_judge_bridge.jar'
+  validatorCmd: '{{:validator}} {{:infile}} {{:ansfile}} {{:feedbackdir}}'
+  usingInternal: false
+  validatorOption: 0
+  use-internal-validator: false
+  use-clics-validator: false
+  use-custom-validator: true
+  use-clics-custom-validator-interface: true
+
+input:
+  readFromSTDIN: {read_stdin}
+"""
+    elif resolved_mode == "float_tolerance":
+        eps = spec.float_epsilon if spec.float_epsilon is not None else 1e-6
+        problem_yaml = f"""---
+name: {_yaml_quote(spec.name)}
+{source_line}max-output-size-K: 4096
+validator_flags: float_tolerance {eps:g}
+
+limits:
+  timeout: {timeout_sec}
+
+input:
+  readFromSTDIN: {read_stdin}
+"""
+    elif defer_exec_to_bridge:
+        val_dest_dir = prob_dir / "output_validators" / "validator"
+        bridge_jar = val_dest_dir / "pc2_judge_bridge.jar"
+        build_validator_bridge_jar(
+            bridge_jar,
+            None,
+            execution_mode="deferred_standard",
+            timeout_sec=timeout_sec,
+        )
+        problem_yaml = f"""---
+name: {_yaml_quote(spec.name)}
+{source_line}validation: custom
+# bridge-mode: standard (deferred_standard)
+max-output-size-K: 4096
+
+limits:
+  timeout: {timeout_sec}
+
+validator:
+  validatorProg: 'validator/pc2_judge_bridge.jar'
+  validatorCmd: '{{:validator}} {{:infile}} {{:ansfile}} {{:feedbackdir}}'
+  usingInternal: false
+  validatorOption: 0
+  use-internal-validator: false
+  use-clics-validator: false
+  use-custom-validator: true
+  use-clics-custom-validator-interface: true
+
+input:
+  readFromSTDIN: {read_stdin}
 """
     else:
         problem_yaml = f"""---
-name: {problem_name}
-max-output-size-K: 4096
+name: {_yaml_quote(spec.name)}
+{source_line}max-output-size-K: 4096
 
 limits:
   timeout: {timeout_sec}
@@ -221,15 +381,248 @@ validator:
   validatorOption: 1
 
 input:
-  readFromSTDIN: {"true" if read_from_stdin else "false"}
+  readFromSTDIN: {read_stdin}
 """
     (prob_dir / "problem.yaml").write_text(problem_yaml, encoding="utf-8")
+
     stmt_dir = prob_dir / "problem_statement"
     stmt_dir.mkdir(parents=True, exist_ok=True)
-    (stmt_dir / "problem.en.tex").write_text(
-        f"\\problemname{{{problem_name}}}\n", encoding="utf-8"
-    )
+    safe_tex_title = spec.name.replace("{", "").replace("}", "")
+    tex_body = f"\\problemname{{{safe_tex_title}}}\n"
+    if spec.source_url:
+        tex_body += f"% Source: {spec.source_url}\n"
+    (stmt_dir / "problem.en.tex").write_text(tex_body, encoding="utf-8")
+    if spec.statement_md_path is not None and spec.statement_md_path.is_file():
+        shutil.copy2(spec.statement_md_path, stmt_dir / "statement.md")
+
+    if include_submissions and spec.submissions_dir is not None and spec.submissions_dir.is_dir():
+        bucket_map = {
+            "AC": "accepted",
+            "WA": "wrong_answer",
+            "TLE": "time_limit_exceeded",
+            "RE": "run_time_error",
+        }
+        for src_name, clics_name in bucket_map.items():
+            src_bucket = spec.submissions_dir / src_name
+            if not src_bucket.is_dir():
+                continue
+            dest_bucket = prob_dir / "submissions" / clics_name
+            copied_files = [p for p in sorted(src_bucket.iterdir()) if p.is_file()]
+            if copied_files:
+                dest_bucket.mkdir(parents=True, exist_ok=True)
+                for sol_file in copied_files:
+                    shutil.copy2(sol_file, dest_bucket / sol_file.name)
+
     return in_files
+
+
+def _build_contest_yaml_for_mode(
+    py_exe: str,
+    problem_name: str,
+    *,
+    defer_exec_to_bridge: bool = False,
+) -> str:
+    return _render_contest_yaml(
+        py_exe,
+        [
+            ContestProblemSpec(
+                letter="A",
+                name=problem_name,
+                short_name=problem_name,
+                testcases_dir=Path("."),
+            )
+        ],
+        defer_exec_to_bridge=defer_exec_to_bridge,
+        auto_judge_letters="A",
+    )
+
+
+def build_cdp(
+    cdp_config_dir: Path,
+    testcases_dir: Path,
+    problem_name: str = "custom",
+    timeout_sec: int = 5,
+    read_from_stdin: bool = True,
+    allow_missing_ans: bool = False,
+    interactive_validator: Path | None = None,
+    validation_mode: str = "custom",
+    execution_mode: str = "standard",
+) -> list[Path]:
+    """Create a single-problem PC^2 Contest Data Package (CDP) from testcases."""
+    cdp_config_dir.mkdir(parents=True, exist_ok=True)
+    py_exe = sys.executable.replace("\\", "/")
+    resolved_mode = execution_mode.strip().lower()
+    if resolved_mode == "standard" and interactive_validator is not None:
+        resolved_mode = (
+            "interactive" if "interactive" in validation_mode.lower() else "custom_checker"
+        )
+    defer_exec = resolved_mode in {"interactive", "communication"}
+
+    spec = ContestProblemSpec(
+        letter="A",
+        name=problem_name,
+        short_name=problem_name,
+        testcases_dir=testcases_dir,
+        validator_path=interactive_validator,
+        execution_mode=resolved_mode,
+        validation_mode=validation_mode,
+        timeout_sec=timeout_sec,
+        read_from_stdin=read_from_stdin,
+        allow_missing_ans=allow_missing_ans,
+    )
+    contest_yaml = _render_contest_yaml(
+        py_exe,
+        [spec],
+        defer_exec_to_bridge=defer_exec,
+        auto_judge_letters="A",
+    )
+    (cdp_config_dir / "contest.yaml").write_text(contest_yaml, encoding="utf-8")
+    return _write_problem_package(
+        cdp_config_dir, spec, defer_exec_to_bridge=defer_exec
+    )
+
+
+def sanitize_cdp_short_name(raw: str, fallback: str) -> str:
+    """Return an ASCII directory-safe short-name for a PC^2 problem folder."""
+    slug = re.sub(r"[^A-Za-z0-9_]+", "_", raw).strip("_").lower()
+    return (slug[:36].strip("_")) or fallback
+
+
+def build_multi_problem_cdp(
+    export_root_dir: Path,
+    problems: list[ContestProblemSpec],
+    *,
+    contest_name: str = "CF-to-PC2 Contest",
+    short_name: str = "CFPC2",
+    duration: str = "5:00:00",
+    freeze_length: str = "1:00:00",
+    penalty_time: int = 20,
+    team_count: int = 20,
+    judge_count: int = 5,
+    running: bool = False,
+    include_submissions: bool = True,
+    create_zip: bool = True,
+) -> dict[str, Any]:
+    """Export a multi-problem PC^2 CDP directory (and optional ZIP) ready for direct import."""
+    if not problems:
+        raise ValueError("Select at least one problem to build a PC^2 contest.")
+
+    seen_letters: set[str] = set()
+    seen_shorts: set[str] = set()
+    normalized: list[ContestProblemSpec] = []
+    for idx, prob in enumerate(problems):
+        letter = prob.letter.strip().upper() or chr(ord("A") + idx)
+        if letter in seen_letters:
+            raise ValueError(f"Duplicate problem letter in contest: {letter}")
+        seen_letters.add(letter)
+
+        base_short = sanitize_cdp_short_name(
+            prob.short_name or f"{letter}_{prob.name}", f"prob_{letter.lower()}"
+        )
+        short = base_short
+        suffix = 2
+        while short in seen_shorts:
+            short = f"{base_short}_{suffix}"
+            suffix += 1
+        seen_shorts.add(short)
+
+        normalized.append(
+            ContestProblemSpec(
+                letter=letter,
+                name=prob.name.strip() or f"Problem {letter}",
+                short_name=short,
+                testcases_dir=prob.testcases_dir,
+                samples_dir=prob.samples_dir,
+                validator_path=prob.validator_path,
+                execution_mode=prob.execution_mode,
+                validation_mode=prob.validation_mode,
+                timeout_sec=prob.timeout_sec,
+                float_epsilon=prob.float_epsilon,
+                read_from_stdin=prob.read_from_stdin,
+                allow_missing_ans=prob.allow_missing_ans,
+                source_url=prob.source_url,
+                statement_md_path=prob.statement_md_path,
+                submissions_dir=prob.submissions_dir,
+            )
+        )
+
+    export_root_dir.mkdir(parents=True, exist_ok=True)
+    cdp_config_dir = export_root_dir / "config"
+    if cdp_config_dir.exists():
+        shutil.rmtree(cdp_config_dir)
+    cdp_config_dir.mkdir(parents=True, exist_ok=True)
+
+    has_deferred = any(
+        p.execution_mode.strip().lower() in {"interactive", "communication"}
+        for p in normalized
+    )
+    py_exe = sys.executable.replace("\\", "/")
+    contest_yaml = _render_contest_yaml(
+        py_exe,
+        normalized,
+        contest_name=contest_name.strip() or "CF-to-PC2 Contest",
+        short_name=sanitize_cdp_short_name(short_name, "cfpc2"),
+        duration=duration.strip() or "5:00:00",
+        freeze_length=freeze_length.strip() or "1:00:00",
+        penalty_time=max(0, int(penalty_time)),
+        team_count=max(1, int(team_count)),
+        judge_count=max(1, int(judge_count)),
+        running=running,
+        defer_exec_to_bridge=has_deferred,
+        auto_judge_letters="All",
+    )
+    (cdp_config_dir / "contest.yaml").write_text(contest_yaml, encoding="utf-8")
+
+    summary_problems: list[dict[str, Any]] = []
+    for prob in normalized:
+        in_files = _write_problem_package(
+            cdp_config_dir,
+            prob,
+            defer_exec_to_bridge=has_deferred,
+            include_submissions=include_submissions,
+        )
+        summary_problems.append(
+            {
+                "letter": prob.letter,
+                "name": prob.name,
+                "short_name": prob.short_name,
+                "execution_mode": prob.execution_mode,
+                "timeout_sec": prob.timeout_sec,
+                "testcase_count": len(in_files),
+                "source_url": prob.source_url,
+            }
+        )
+
+    manifest_path = export_root_dir / "contest_manifest.json"
+    manifest = {
+        "contest_name": contest_name.strip() or "CF-to-PC2 Contest",
+        "short_name": sanitize_cdp_short_name(short_name, "cfpc2"),
+        "config_dir": str(cdp_config_dir),
+        "defer_exec_to_bridge": has_deferred,
+        "problems": summary_problems,
+    }
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+
+    zip_path: Path | None = None
+    if create_zip:
+        safe_zip_stem = sanitize_cdp_short_name(short_name or contest_name, "pc2_contest")
+        zip_path = export_root_dir / f"{safe_zip_stem}_cdp.zip"
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for item in sorted(cdp_config_dir.rglob("*")):
+                if item.is_file():
+                    zf.write(item, item.relative_to(export_root_dir))
+
+    return {
+        "export_dir": str(export_root_dir),
+        "config_dir": str(cdp_config_dir),
+        "zip_path": str(zip_path) if zip_path else "",
+        "manifest_path": str(manifest_path),
+        "problem_count": len(normalized),
+        "defer_exec_to_bridge": has_deferred,
+        "problems": summary_problems,
+    }
 
 
 def clear_execute_dir(work_dir: Path) -> None:

@@ -1,0 +1,568 @@
+from __future__ import annotations
+
+import gc
+import json
+import subprocess
+import tkinter as tk
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from pc2_bridge.cdp import ContestProblemSpec, build_multi_problem_cdp
+from pc2_bridge.runner import verify_pc2_contest_load, wait_for_verdicts
+from python_app.cf_parser import DetectedContest, DetectedProblem
+from python_app.dumper import ContestDumper, DumpOptions, ProblemFlowState
+from python_app.problem_db import (
+    ProblemDatabase,
+    add_problem_from_url_to_db,
+    inspect_problem_dir_for_db,
+)
+
+
+def _make_standard_problem(
+    root: Path,
+    folder: str = "A",
+    *,
+    name: str = "Sum Two",
+    url: str = "https://codeforces.com/contest/900/problem/A",
+) -> Path:
+    p = root / folder
+    (p / "inputs").mkdir(parents=True, exist_ok=True)
+    (p / "samples").mkdir(parents=True, exist_ok=True)
+    (p / "solutions" / "AC").mkdir(parents=True, exist_ok=True)
+    (p / "solutions" / "WA").mkdir(parents=True, exist_ok=True)
+    (p / "inputs" / "1.in").write_text("2 3\n", encoding="utf-8")
+    (p / "inputs" / "1.ans").write_text("5\n", encoding="utf-8")
+    (p / "samples" / "01.in").write_text("1 2\n", encoding="utf-8")
+    (p / "samples" / "01.ans").write_text("3\n", encoding="utf-8")
+    (p / "solutions" / "AC" / "101_ac.py").write_text(
+        "a, b = map(int, input().split()); print(a + b)\n", encoding="utf-8"
+    )
+    (p / "solutions" / "WA" / "102_wa.py").write_text(
+        "print(999)\n", encoding="utf-8"
+    )
+    (p / "statement.md").write_text(f"# {folder}. {name}\nAdd two numbers.\n", encoding="utf-8")
+    (p / "problem.json").write_text(
+        json.dumps(
+            {
+                "index": folder,
+                "name": name,
+                "url": url,
+                "time_limit": "2.0 seconds",
+                "memory_limit": "256 megabytes",
+                "tags": ["math", "implementation"],
+                "rating": 800,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (p / "problem_type.json").write_text(
+        json.dumps({"problem_type": "standard"}), encoding="utf-8"
+    )
+    return p
+
+
+def _make_float_problem(root: Path, folder: str = "B") -> Path:
+    p = root / folder
+    (p / "inputs").mkdir(parents=True, exist_ok=True)
+    (p / "inputs" / "1.in").write_text("3\n", encoding="utf-8")
+    (p / "inputs" / "1.ans").write_text("1.500000\n", encoding="utf-8")
+    (p / "problem.json").write_text(
+        json.dumps(
+            {
+                "index": folder,
+                "name": "Half Float",
+                "url": "https://codeforces.com/contest/900/problem/B",
+                "time_limit": "1.5 seconds",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (p / "problem_type.json").write_text(
+        json.dumps(
+            {
+                "problem_type": "standard",
+                "checker_type": "float_tolerance",
+                "float_epsilon": 1e-4,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return p
+
+
+def _make_custom_checker_problem(root: Path, folder: str = "C") -> Path:
+    p = root / folder
+    (p / "inputs").mkdir(parents=True, exist_ok=True)
+    (p / "custom_checker" / "cdp").mkdir(parents=True, exist_ok=True)
+    (p / "custom_checker" / "ac_runs").mkdir(parents=True, exist_ok=True)
+    (p / "custom_checker" / "cdp" / "stale.txt").write_text("skip me", encoding="utf-8")
+    (p / "inputs" / "1.in").write_text("10\n", encoding="utf-8")
+    (p / "problem.json").write_text(
+        json.dumps(
+            {
+                "index": folder,
+                "name": "Split Pair",
+                "url": "https://codeforces.com/contest/900/problem/C",
+                "time_limit": "2.0 seconds",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (p / "problem_type.json").write_text(
+        json.dumps({"problem_type": "custom_checker"}), encoding="utf-8"
+    )
+    (p / "custom_checker" / "checker.py").write_text(
+        "import sys\n"
+        "n = int(open(sys.argv[1]).read())\n"
+        "a, b = map(int, sys.stdin.read().split())\n"
+        "sys.exit(42 if a + b == n else 43)\n",
+        encoding="utf-8",
+    )
+    return p
+
+
+def _make_interactive_problem(root: Path, folder: str = "D") -> Path:
+    p = root / folder
+    (p / "inputs").mkdir(parents=True, exist_ok=True)
+    (p / "interactive").mkdir(parents=True, exist_ok=True)
+    (p / "inputs" / "1.in").write_text("42\n", encoding="utf-8")
+    (p / "problem.json").write_text(
+        json.dumps(
+            {
+                "index": folder,
+                "name": "Guess Secret",
+                "url": "https://codeforces.com/gym/101021/problem/1",
+                "time_limit": "2.0 seconds",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (p / "problem_type.json").write_text(
+        json.dumps({"problem_type": "interactive", "is_interactive": True}),
+        encoding="utf-8",
+    )
+    (p / "interactive" / "validator.py").write_text(
+        "import sys\n"
+        "sec = int(open(sys.argv[1]).read())\n"
+        "print('1 100', flush=True)\n"
+        "parts = sys.stdin.readline().strip().split()\n"
+        "sys.exit(42 if len(parts) == 2 and parts[0] == '!' and int(parts[1]) == sec else 43)\n",
+        encoding="utf-8",
+    )
+    return p
+
+
+def test_problem_database_crud_import_and_readiness(tmp_path: Path) -> None:
+    dumps = tmp_path / "dumps"
+    contest_dir = dumps / "contest_900"
+    _make_standard_problem(contest_dir, "A")
+    _make_float_problem(contest_dir, "B")
+    _make_custom_checker_problem(contest_dir, "C")
+    _make_interactive_problem(contest_dir, "D")
+
+    # Incomplete problem without .ans and without validator
+    incomplete = contest_dir / "E"
+    (incomplete / "inputs").mkdir(parents=True)
+    (incomplete / "inputs" / "1.in").write_text("1\n", encoding="utf-8")
+    (incomplete / "problem.json").write_text(
+        json.dumps(
+            {
+                "index": "E",
+                "name": "Broken Problem",
+                "url": "https://codeforces.com/group/uBT8fo9vzz/contest/658045/problem/E",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (incomplete / "problem_type.json").write_text(
+        json.dumps({"problem_type": "standard"}), encoding="utf-8"
+    )
+
+    db = ProblemDatabase(tmp_path / "problems_db")
+    imported = db.import_from_dumps_dir(dumps)
+    assert len(imported) == 5
+
+    by_id = {e.id: e for e in db.list_entries()}
+    assert "cf_contest_900_A" in by_id
+    assert "cf_contest_900_B" in by_id
+    assert "cf_contest_900_C" in by_id
+    assert "cf_gym_101021_1" in by_id
+    assert "cf_group_uBT8fo9vzz_658045_E" in by_id
+
+    assert by_id["cf_contest_900_A"].pc2_ready is True
+    assert by_id["cf_contest_900_A"].source_url == "https://codeforces.com/contest/900/problem/A"
+    assert by_id["cf_contest_900_A"].has_solutions == {"AC": 1, "WA": 1}
+    assert by_id["cf_contest_900_B"].problem_type == "float_tolerance"
+    assert by_id["cf_contest_900_B"].float_epsilon == pytest.approx(1e-4)
+    assert by_id["cf_contest_900_C"].problem_type == "custom_checker"
+    assert by_id["cf_gym_101021_1"].problem_type == "interactive"
+
+    # Transient subdirs inside custom_checker were skipped on copy
+    c_entry_dir = by_id["cf_contest_900_C"].entry_dir(db.db_dir)
+    assert (c_entry_dir / "custom_checker" / "checker.py").is_file()
+    assert not (c_entry_dir / "custom_checker" / "cdp").exists()
+    assert not (c_entry_dir / "custom_checker" / "ac_runs").exists()
+
+    # Incomplete standard problem reports readiness note and blocks contest export
+    broken_entry = by_id["cf_group_uBT8fo9vzz_658045_E"]
+    assert broken_entry.pc2_ready is False
+    assert "Missing .ans" in broken_entry.readiness_note
+    with pytest.raises(ValueError, match="not PC\\^2 ready"):
+        db.build_pc2_contest([broken_entry.id], tmp_path / "fail_export")
+
+    # Search and problem_type filters
+    assert [e.id for e in db.list_entries(search="uBT8fo9vzz")] == [
+        "cf_group_uBT8fo9vzz_658045_E"
+    ]
+    assert [e.id for e in db.list_entries(problem_type="float_tolerance")] == [
+        "cf_contest_900_B"
+    ]
+    assert [e.id for e in db.list_entries(search="math")] == ["cf_contest_900_A"]
+
+    # Source URL override works when adding a folder without URL in problem.json
+    no_url_dir = _make_standard_problem(tmp_path / "manual", "F", name="Manual Prob", url="")
+    manual_entry = db.add_from_problem_dir(
+        no_url_dir, source_url="https://codeforces.com/contest/901/problem/F"
+    )
+    assert manual_entry.id == "cf_contest_901_F"
+    assert manual_entry.source_url == "https://codeforces.com/contest/901/problem/F"
+
+    # Remove entry deletes files and index record
+    assert db.remove_entry(manual_entry.id, delete_files=True) is True
+    assert db.get_entry(manual_entry.id) is None
+    assert not manual_entry.entry_dir(db.db_dir).exists()
+
+    # inspect_problem_dir_for_db reflects readiness cleanly
+    inspected = inspect_problem_dir_for_db(contest_dir / "D")
+    assert inspected.problem_type == "interactive"
+    assert inspected.pc2_ready is True
+
+
+@pytest.mark.asyncio
+async def test_add_problem_from_url_to_db(tmp_path: Path) -> None:
+    prepared_dir = _make_standard_problem(
+        tmp_path / "work" / "group_658045",
+        "L",
+        name="Lucky Group Prob",
+        url="https://codeforces.com/group/uBT8fo9vzz/contest/658045/problem/L",
+    )
+    p_l = DetectedProblem(
+        index="L",
+        name="Lucky Group Prob",
+        url="https://codeforces.com/group/uBT8fo9vzz/contest/658045/problem/L",
+    )
+    p_other = DetectedProblem(
+        index="A",
+        name="Other",
+        url="https://codeforces.com/group/uBT8fo9vzz/contest/658045/problem/A",
+    )
+    contest = DetectedContest(
+        contest_id=658045,
+        kind="group",
+        group_id="uBT8fo9vzz",
+        title="Group Round",
+        url="https://codeforces.com/group/uBT8fo9vzz/contest/658045",
+        base_path="/group/uBT8fo9vzz/contest/658045",
+        problems=[p_other, p_l],
+    )
+
+    dumper = ContestDumper(object())  # type: ignore[arg-type]
+    db = ProblemDatabase(tmp_path / "problems_db")
+
+    with (
+        patch.object(dumper, "detect_contest", new=AsyncMock(return_value=contest)),
+        patch.object(
+            dumper,
+            "run_problem_steps",
+            new=AsyncMock(return_value=ProblemFlowState(index="L", output_dir=prepared_dir)),
+        ) as mock_run,
+    ):
+        entry = await add_problem_from_url_to_db(
+            dumper,
+            db,
+            "https://codeforces.com/group/uBT8fo9vzz/contest/658045/problem/L",
+            work_output_dir=tmp_path / "work",
+            extra_steps=[],
+            options=DumpOptions(),
+        )
+
+    assert mock_run.await_count == 1
+    assert entry.id == "cf_group_uBT8fo9vzz_658045_L"
+    assert entry.source_url == "https://codeforces.com/group/uBT8fo9vzz/contest/658045/problem/L"
+    assert entry.pc2_ready is True
+    assert (entry.entry_dir(db.db_dir) / "inputs" / "1.ans").is_file()
+
+    # Whole contest URL (without /problem/<index>) refuses ambiguous single add
+    with (
+        patch.object(dumper, "detect_contest", new=AsyncMock(return_value=contest)),
+        pytest.raises(ValueError, match="whole contest"),
+    ):
+        await add_problem_from_url_to_db(
+            dumper,
+            db,
+            "https://codeforces.com/group/uBT8fo9vzz/contest/658045",
+            work_output_dir=tmp_path / "work",
+            extra_steps=[],
+        )
+
+
+def test_build_multi_problem_cdp_non_deferred_and_deferred_bridges(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    p_std = _make_standard_problem(src, "A")
+    p_flt = _make_float_problem(src, "B")
+    p_chk = _make_custom_checker_problem(src, "C")
+    p_int = _make_interactive_problem(src, "D")
+
+    db = ProblemDatabase(tmp_path / "problems_db")
+    for pdir in (p_std, p_flt, p_chk, p_int):
+        db.add_from_problem_dir(pdir)
+
+    # 1. Non-deferred CDP (standard + float_tolerance + custom_checker)
+    export_std = tmp_path / "export_std"
+    res_std = db.build_pc2_contest(
+        ["cf_contest_900_A", "cf_contest_900_B", "cf_contest_900_C"],
+        export_std,
+        contest_name="Regional Warmup",
+        short_name="REG1",
+        running=True,
+        include_submissions=True,
+        create_zip=True,
+    )
+    assert res_std["defer_exec_to_bridge"] is False
+    assert res_std["problem_count"] == 3
+    cfg_std = Path(res_std["config_dir"])
+    contest_yaml_std = (cfg_std / "contest.yaml").read_text(encoding="utf-8")
+    assert "name: 'Regional Warmup'" in contest_yaml_std
+    assert "letter: A" in contest_yaml_std
+    assert "letter: B" in contest_yaml_std
+    assert "letter: C" in contest_yaml_std
+    assert "letters: All" in contest_yaml_std
+    assert "execCmd: '{:basename}.exe'" in contest_yaml_std
+
+    # Critical regression check: float_tolerance YAML must NOT include a `validator:` block,
+    # otherwise PC^2 ContestSnakeYAMLLoader skips validator_flags!
+    flt_short = res_std["problems"][1]["short_name"]
+    flt_yaml = (cfg_std / flt_short / "problem.yaml").read_text(encoding="utf-8")
+    assert "validator_flags: float_tolerance 0.0001" in flt_yaml
+    assert "\nvalidator:\n" not in flt_yaml
+
+    std_short = res_std["problems"][0]["short_name"]
+    assert (cfg_std / std_short / "data" / "sample" / "01.in").is_file()
+    assert (cfg_std / std_short / "submissions" / "accepted" / "101_ac.py").is_file()
+    assert (cfg_std / std_short / "submissions" / "wrong_answer" / "102_wa.py").is_file()
+    zip_path = Path(res_std["zip_path"])
+    assert zip_path.is_file()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        names = zf.namelist()
+        assert "config/contest.yaml" in names
+        assert f"config/{std_short}/data/secret/1.ans" in names
+
+    # 2. Mixed deferred CDP (+ interactive) + execute built JAR validators directly
+    export_mix = tmp_path / "export_mix"
+    res_mix = db.build_pc2_contest(
+        ["cf_contest_900_A", "cf_contest_900_B", "cf_contest_900_C", "cf_gym_101021_1"],
+        export_mix,
+        contest_name="Mixed Contest",
+        short_name="MIX4",
+    )
+    assert res_mix["defer_exec_to_bridge"] is True
+    cfg_mix = Path(res_mix["config_dir"])
+    mix_yaml = (cfg_mix / "contest.yaml").read_text(encoding="utf-8")
+    assert 'execCmd:' in mix_yaml and '-V\'' in mix_yaml
+
+    # Run the packaged pc2_judge_bridge.jar directly for deferred_standard, deferred_float,
+    # and deferred_custom_checker to confirm java -> worker.py -> feedback exit codes 42/43.
+    cases = [
+        (0, "a, b = map(int, input().split()); print(a + b)\n", "print(99)\n", "accepted"),
+        (1, "print('1.50001')\n", "print('1.9')\n", "accepted"),
+        (2, "n = int(input()); print(4, n - 4)\n", "print(1, 2)\n", "accepted"),
+    ]
+    for idx, ac_code, wa_code, exp_ac_judgement in cases:
+        pshort = res_mix["problems"][idx]["short_name"]
+        jar = cfg_mix / pshort / "output_validators" / "validator" / "pc2_judge_bridge.jar"
+        in_file = cfg_mix / pshort / "data" / "secret" / "1.in"
+        ans_file = cfg_mix / pshort / "data" / "secret" / "1.ans"
+        assert jar.is_file()
+
+        run_dir = tmp_path / f"jar_run_{idx}"
+        run_dir.mkdir()
+        sol = run_dir / "sol.py"
+        fb_ac = run_dir / "fb_ac"
+        fb_wa = run_dir / "fb_wa"
+
+        sol.write_text(ac_code, encoding="utf-8")
+        p_ac = subprocess.run(
+            ["java", "-jar", str(jar), str(in_file), str(ans_file), str(fb_ac)],
+            cwd=str(run_dir),
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert p_ac.returncode == 42, f"idx={idx} stderr={p_ac.stderr}"
+        assert (fb_ac / "judgement.txt").read_text(encoding="utf-8").strip() == exp_ac_judgement
+
+        sol.write_text(wa_code, encoding="utf-8")
+        p_wa = subprocess.run(
+            ["java", "-jar", str(jar), str(in_file), str(ans_file), str(fb_wa)],
+            cwd=str(run_dir),
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert p_wa.returncode == 43, f"idx={idx} stderr={p_wa.stderr}"
+        assert (fb_wa / "judgement.txt").read_text(encoding="utf-8").strip() == "wrong-answer"
+
+
+def test_direct_build_multi_problem_cdp_validation_errors(tmp_path: Path) -> None:
+    tc = tmp_path / "tc"
+    tc.mkdir()
+    (tc / "1.in").write_text("1\n", encoding="utf-8")
+    (tc / "1.ans").write_text("1\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="at least one"):
+        build_multi_problem_cdp(tmp_path / "e0", [])
+
+    specs = [
+        ContestProblemSpec(letter="A", name="P1", short_name="dup", testcases_dir=tc),
+        ContestProblemSpec(letter="A", name="P2", short_name="dup", testcases_dir=tc),
+    ]
+    with pytest.raises(ValueError, match="Duplicate problem letter"):
+        build_multi_problem_cdp(tmp_path / "e_dup", specs)
+
+
+def test_verify_pc2_contest_load_and_wait_for_verdicts(tmp_path: Path) -> None:
+    pc2 = tmp_path / "pc2"
+    (pc2 / "bin").mkdir(parents=True)
+    (pc2 / "bin" / "pc2server.bat").write_text("@echo off\n", encoding="utf-8")
+    (pc2 / "pc2v9.ini").write_text("[pc2]\n", encoding="utf-8")
+
+    cdp_cfg = tmp_path / "cdp" / "config"
+    cdp_cfg.mkdir(parents=True)
+    (cdp_cfg / "contest.yaml").write_text("name: 'Demo'\n", encoding="utf-8")
+
+    fake_proc = SimpleNamespace(poll=lambda: None, kill=lambda: None, wait=lambda timeout=None: 0)
+    fake_list = subprocess.CompletedProcess(
+        args=["pc2submit.bat"],
+        returncode=5,  # PC^2 returns exit code 5 on --list success
+        stdout=(
+            "Contacting server at localhost:50002\n"
+            "Problems\n"
+            "   A - Sum Two\n"
+            "   B - Half Float\n"
+            "Languages\n"
+            "   Python\n"
+        ),
+        stderr="",
+    )
+    with (
+        patch("pc2_bridge.runner.subprocess.Popen", return_value=fake_proc),
+        patch("pc2_bridge.runner.wait_for_server"),
+        patch("pc2_bridge.runner.run_cmd", return_value=fake_list),
+        patch("pc2_bridge.runner._shutdown_pc2_processes") as mock_shut,
+    ):
+        loaded = verify_pc2_contest_load(cdp_cfg, pc2_dir=pc2)
+
+    assert loaded == ["A - Sum Two", "B - Half Float"]
+    assert mock_shut.call_count == 1
+
+    # wait_for_verdicts must wait past any problem name showing blank verdict (two spaces)
+    polls = [
+        {1: "Run 1 at 0 by team1  Sum Two Python"},
+        {1: "Run 1 at 0 by team1 Yes Sum Two Python"},
+    ]
+    with patch("pc2_bridge.runner.list_runs", side_effect=polls):
+        res = wait_for_verdicts(pc2 / "bin", tmp_path, [1], max_wait_sec=5)
+    assert "Yes Sum Two Python" in res[1]
+
+
+def test_problem_db_gui_page_save_reorder_and_export(tmp_path: Path) -> None:
+    try:
+        root_probe = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"Tk display unavailable: {exc}")
+    root_probe.destroy()
+    del root_probe
+    gc.collect()
+
+    from python_app.gui import CodeforcesDumperApp
+
+    cfg_path = tmp_path / "config.json"
+    app: CodeforcesDumperApp | None = CodeforcesDumperApp(
+        host="127.0.0.1",
+        port=0,
+        default_output_dir=tmp_path,
+        config_path=cfg_path,
+    )
+    try:
+        app.root.withdraw()
+
+        p_a = DetectedProblem(
+            index="A",
+            name="Alpha",
+            url="https://codeforces.com/contest/900/problem/A",
+            statement_text="# A\nAlpha",
+        )
+        p_b = DetectedProblem(
+            index="B",
+            name="Half Float",
+            url="https://codeforces.com/contest/900/problem/B",
+            statement_text="# B\nHalf",
+        )
+        contest = DetectedContest(
+            contest_id=900,
+            kind="contest",
+            title="Round 900",
+            url="https://codeforces.com/contest/900",
+            base_path="/contest/900",
+            problems=[p_a, p_b],
+        )
+        cdir = app.runtime.dumper.contest_output_dir(contest, tmp_path)
+        _make_standard_problem(cdir, "A", name="Alpha")
+        _make_float_problem(cdir, "B")
+        app._apply_detected_contest(contest)
+
+        # Save all selected problems from Contest & Problems into Problem DB
+        saved = app.save_active_or_selected_to_db(use_selected_only=True)
+        assert len(saved) == 2
+
+        # Switch to the single-window Problem DB & Contest Builder page
+        app.show_page("db")
+        app.root.update_idletasks()
+        assert app.current_page == "db"
+        assert not [w for w in app.root.winfo_children() if isinstance(w, tk.Toplevel)]
+
+        page = app.problem_db_page
+        assert len(page.db_tree.get_children()) == 2
+
+        # Select both into the contest builder and swap order so B becomes Problem A
+        page._selected_order = ["cf_contest_900_A", "cf_contest_900_B"]
+        page.refresh_entries()
+        page.sel_tree.selection_set("cf_contest_900_B")
+        page._move_selected(-1)
+        assert page._selected_order == ["cf_contest_900_B", "cf_contest_900_A"]
+
+        first_item = page.sel_tree.item(page.sel_tree.get_children()[0], "values")
+        assert first_item[0] == "A"
+        assert "Half Float" in first_item[1]
+
+        # Generate the ready-to-import PC^2 CDP folder + ZIP from the UI
+        page.contest_name_var.set("My Custom PC2 Contest")
+        page.short_name_var.set("MY900")
+        page.export_dir_var.set(str(tmp_path / "exported_cdp"))
+        page._on_generate_contest()
+
+        cfg_out = tmp_path / "exported_cdp" / "config"
+        assert (cfg_out / "contest.yaml").is_file()
+        assert (tmp_path / "exported_cdp" / "MY900_cdp.zip").is_file()
+        assert "Generated 2 problem(s)" in page.export_status_lbl.cget("text")
+    finally:
+        if app is not None:
+            app._on_close()
+            app = None
+        gc.collect()

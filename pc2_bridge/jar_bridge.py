@@ -76,7 +76,7 @@ public class Pc2JudgeBridge {
             extractResource("/judge.py", judgePy);
 
             List<String> cmd = new ArrayList<>();
-            if ("interactive".equals(mode) || "communication".equals(mode)) {
+            if (!"custom_checker".equals(mode) && !"output_only".equals(mode)) {
                 Path workerPy = workTmp.resolve("worker.py");
                 extractResource("/worker.py", workerPy);
                 cmd.add(pyExe);
@@ -339,6 +339,125 @@ def _run_communication(
     return proc.returncode
 
 
+def _run_submission_once(
+    sol_cmd: list[str],
+    in_file: Path,
+    fb_dir: Path,
+    timeout_sec: int,
+) -> tuple[bool, int, str]:
+    exec_dir = Path.cwd()
+    in_data = in_file.read_text(encoding="utf-8", errors="replace") if in_file.is_file() else ""
+    try:
+        proc = subprocess.run(
+            sol_cmd,
+            cwd=str(exec_dir),
+            input=in_data,
+            capture_output=True,
+            text=True,
+            timeout=max(1.0, float(timeout_sec)),
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        _write_feedback(fb_dir, "time-limit-exceeded", f"Exceeded {timeout_sec}s time limit")
+        return False, 43, ""
+
+    if proc.returncode != 0:
+        err_txt = (proc.stderr or "").strip()
+        _write_feedback(fb_dir, "run-time-error", err_txt or f"Solution exited with code {proc.returncode}")
+        return False, 43, proc.stdout
+    return True, 0, proc.stdout
+
+
+def _tokens_match(got_tok: str, exp_tok: str, float_eps: float | None) -> bool:
+    if got_tok == exp_tok:
+        return True
+    if float_eps is None:
+        return False
+    try:
+        got_val = float(got_tok)
+        exp_val = float(exp_tok)
+    except ValueError:
+        return False
+    if not (got_val == got_val and exp_val == exp_val):
+        return False
+    return abs(got_val - exp_val) <= float_eps * max(1.0, abs(exp_val))
+
+
+def _run_deferred_standard(
+    sol_cmd: list[str],
+    judge_py: Path,
+    in_file: Path,
+    ans_file: Path,
+    fb_dir: Path,
+    timeout_sec: int,
+) -> int:
+    ok, fail_rc, team_out = _run_submission_once(sol_cmd, in_file, fb_dir, timeout_sec)
+    if not ok:
+        return fail_rc
+    float_eps: float | None = None
+    with contextlib.suppress(OSError, ValueError):
+        raw_meta = judge_py.read_text(encoding="utf-8").strip()
+        if raw_meta.startswith("EPS="):
+            raw_val = raw_meta[4:].strip()
+            if raw_val and raw_val.lower() != "none":
+                float_eps = float(raw_val)
+
+    exp_out = ans_file.read_text(encoding="utf-8", errors="replace") if ans_file.is_file() else ""
+    got_tokens = team_out.split()
+    exp_tokens = exp_out.split()
+    if len(got_tokens) != len(exp_tokens):
+        _write_feedback(
+            fb_dir,
+            "wrong-answer",
+            f"Token count mismatch: got {len(got_tokens)}, expected {len(exp_tokens)}",
+        )
+        return 43
+    for idx, (gt, et) in enumerate(zip(got_tokens, exp_tokens, strict=True), start=1):
+        if not _tokens_match(gt, et, float_eps):
+            _write_feedback(
+                fb_dir,
+                "wrong-answer",
+                f"Token {idx} mismatch: got {gt!r}, expected {et!r}",
+            )
+            return 43
+    _write_feedback(fb_dir, "accepted", "OK")
+    return 42
+
+
+def _run_deferred_custom_checker(
+    sol_cmd: list[str],
+    judge_py: Path,
+    in_file: Path,
+    ans_file: Path,
+    fb_dir: Path,
+    timeout_sec: int,
+) -> int:
+    ok, fail_rc, team_out = _run_submission_once(sol_cmd, in_file, fb_dir, timeout_sec)
+    if not ok:
+        return fail_rc
+    chk_proc = subprocess.run(
+        [sys.executable, "-u", str(judge_py), str(in_file), str(ans_file), str(fb_dir)],
+        cwd=str(Path.cwd()),
+        input=team_out,
+        capture_output=True,
+        text=True,
+        timeout=max(5.0, float(timeout_sec) * 2.0),
+        check=False,
+    )
+    jm_path = fb_dir / "judgemessage.txt"
+    judge_msg = jm_path.read_text(encoding="utf-8", errors="replace").strip() if jm_path.is_file() else ""
+    if not judge_msg and chk_proc.stderr:
+        judge_msg = chk_proc.stderr.strip()
+    if chk_proc.returncode == 42:
+        _write_feedback(fb_dir, "accepted", judge_msg)
+        return 42
+    if chk_proc.returncode == 43:
+        _write_feedback(fb_dir, "wrong-answer", judge_msg or "Checker returned exit 43 (WA)")
+        return 43
+    _write_feedback(fb_dir, "judge-error", f"Checker exited with code {chk_proc.returncode}")
+    return chk_proc.returncode
+
+
 def main() -> int:
     mode = sys.argv[1]
     timeout_sec = max(1, int(sys.argv[2]))
@@ -354,7 +473,11 @@ def main() -> int:
 
     if mode == "interactive":
         return _run_interactive(sol_cmd, judge_py, in_file, ans_file, fb_dir, timeout_sec)
-    return _run_communication(sol_cmd, judge_py, in_file, ans_file, fb_dir, timeout_sec)
+    if mode == "communication":
+        return _run_communication(sol_cmd, judge_py, in_file, ans_file, fb_dir, timeout_sec)
+    if mode == "deferred_custom_checker":
+        return _run_deferred_custom_checker(sol_cmd, judge_py, in_file, ans_file, fb_dir, timeout_sec)
+    return _run_deferred_standard(sol_cmd, judge_py, in_file, ans_file, fb_dir, timeout_sec)
 
 
 if __name__ == "__main__":
@@ -395,18 +518,26 @@ def _ensure_compiled_bridge_class(cache_dir: Path) -> Path:
 
 def build_validator_bridge_jar(
     dest_jar_path: Path,
-    judge_script_path: Path,
+    judge_script_path: Path | None = None,
     *,
     execution_mode: str = "custom_checker",
     timeout_sec: int = 5,
+    float_epsilon: float | None = None,
     python_exe: str | None = None,
 ) -> Path:
-    """Package a self-contained PC^2 CLICS validator JAR wrapping a Python checker/validator/harness."""
-    if not judge_script_path.is_file():
-        raise FileNotFoundError(f"Judge script not found: {judge_script_path}")
+    """Package a self-contained PC^2 CLICS validator JAR wrapping a Python judge/runner."""
+    if judge_script_path is not None:
+        if not judge_script_path.is_file():
+            raise FileNotFoundError(f"Judge script not found: {judge_script_path}")
+        judge_bytes = judge_script_path.read_bytes()
+    else:
+        if execution_mode not in {"deferred_standard", "deferred_float"}:
+            raise FileNotFoundError(
+                f"Judge script path is required for execution_mode={execution_mode!r}."
+            )
+        judge_bytes = f"EPS={float_epsilon!r}\n".encode()
 
     py_exe = (python_exe or sys.executable).strip()
-    judge_bytes = judge_script_path.read_bytes()
     cache_root = Path(tempfile.gettempdir()) / "pc2_bridge_jar_cache"
     cls_file = _ensure_compiled_bridge_class(cache_root)
 
@@ -414,7 +545,7 @@ def build_validator_bridge_jar(
     key_hash.update(cls_file.read_bytes())
     key_hash.update(judge_bytes)
     key_hash.update(_WORKER_PY_SOURCE.encode("utf-8"))
-    key_hash.update(f"|{execution_mode}|{timeout_sec}|{py_exe}".encode())
+    key_hash.update(f"|{execution_mode}|{timeout_sec}|{float_epsilon}|{py_exe}".encode())
     cached_jar = cache_root / f"bridge_{key_hash.hexdigest()[:20]}.jar"
 
     if not cached_jar.is_file():

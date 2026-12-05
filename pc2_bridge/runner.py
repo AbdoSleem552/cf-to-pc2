@@ -67,9 +67,48 @@ __all__ = [
     "run_solutions_in_pc2",
     "save_run_outputs",
     "submit_solution",
+    "verify_pc2_contest_load",
     "wait_for_server",
     "wait_for_verdicts",
 ]
+
+
+def _shutdown_pc2_processes(
+    pc2_bin: Path,
+    work_dir: Path,
+    procs: tuple[subprocess.Popen[str] | None, ...],
+) -> None:
+    try:
+        run_cmd(
+            [
+                str(pc2_bin / "pc2tools.bat"),
+                "--login",
+                "administrator1",
+                "--password",
+                "administrator1",
+                "--shutdown",
+            ],
+            cwd=work_dir,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    for proc in procs:
+        if proc is not None and proc.poll() is None:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                )
+            else:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
 
 
 def wait_for_server(
@@ -184,7 +223,7 @@ def wait_for_verdicts(
             line = latest.get(rid, "")
             if (
                 not line
-                or re.search(r"\bby\s+\S+\s{2,}custom\b", line)
+                or re.search(r"\bby\s+\S+\s{2,}", line)
                 or any(tok.lower() in line.lower() for tok in pending_markers)
             ):
                 all_done = False
@@ -398,42 +437,94 @@ def run_solutions_in_pc2(
 
                 return results
             finally:
-                try:
-                    run_cmd(
-                        [
-                            str(pc2_bin / "pc2tools.bat"),
-                            "--login",
-                            "administrator1",
-                            "--password",
-                            "administrator1",
-                            "--shutdown",
-                        ],
-                        cwd=work_dir,
-                        timeout=10,
-                    )
-                except (OSError, subprocess.SubprocessError):
-                    pass
-
-                for proc in (aj_proc, server_proc):
-                    if proc is not None and proc.poll() is None:
-                        if os.name == "nt":
-                            subprocess.run(
-                                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                                capture_output=True,
-                                timeout=5,
-                                check=False,
-                            )
-                        else:
-                            proc.terminate()
-                            try:
-                                proc.wait(timeout=5)
-                            except subprocess.TimeoutExpired:
-                                proc.kill()
+                _shutdown_pc2_processes(pc2_bin, work_dir, (aj_proc, server_proc))
     finally:
         if not keep_temp:
             shutil.rmtree(work_dir, ignore_errors=True)
         else:
             log(f"Kept temp directory: {work_dir}")
+
+
+def verify_pc2_contest_load(
+    cdp_config_dir: Path,
+    *,
+    pc2_dir: Path | None = None,
+    config_path: Path = DEFAULT_CONFIG_PATH,
+    on_log: Callable[[str], None] | None = None,
+) -> list[str]:
+    """Boot a sandboxed `pc2server.bat --load` against `cdp_config_dir` and list loaded problems."""
+
+    def log(msg: str) -> None:
+        if on_log:
+            on_log(msg)
+
+    contest_yaml = cdp_config_dir / "contest.yaml"
+    if not contest_yaml.is_file():
+        raise FileNotFoundError(f"contest.yaml not found in {cdp_config_dir}")
+
+    pc2_root = resolve_pc2_dir(pc2_dir, config_path=config_path)
+    pc2_bin = pc2_root / "bin"
+    work_dir = Path(tempfile.mkdtemp(prefix="pc2_verify_cdp_"))
+    server_proc: subprocess.Popen[str] | None = None
+    try:
+        ini_path = work_dir / "pc2v9.ini"
+        shutil.copy2(pc2_root / "pc2v9.ini", ini_path)
+        with (work_dir / "server.log").open("w", encoding="utf-8") as server_log:
+            server_proc = subprocess.Popen(
+                [
+                    str(pc2_bin / "pc2server.bat"),
+                    "--nogui",
+                    "--login",
+                    "site1",
+                    "--password",
+                    "site1",
+                    "--contestpassword",
+                    "contestpass",
+                    "--load",
+                    str(cdp_config_dir.resolve()),
+                    "--ini",
+                    str(ini_path),
+                ],
+                cwd=str(work_dir),
+                stdout=server_log,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            log(f"Booting PC^2 server to verify {cdp_config_dir}...")
+            wait_for_server(pc2_bin, work_dir, server_proc)
+
+            res = run_cmd(
+                [
+                    str(pc2_bin / "pc2submit.bat"),
+                    "--login",
+                    "team1",
+                    "--password",
+                    "team1",
+                    "--list",
+                ],
+                cwd=work_dir,
+                timeout=15,
+            )
+            if "Problems" not in res.stdout and "Languages" not in res.stdout:
+                raise RuntimeError(
+                    f"pc2submit --list failed ({res.returncode}): {res.stderr or res.stdout}"
+                )
+            problems_out: list[str] = []
+            in_probs = False
+            for line in res.stdout.splitlines():
+                stripped = line.strip()
+                if stripped.lower().startswith("problems"):
+                    in_probs = True
+                    continue
+                if stripped.lower().startswith("languages"):
+                    break
+                if in_probs and stripped:
+                    problems_out.append(stripped)
+            log(f"PC^2 loaded {len(problems_out)} problem(s) successfully.")
+            return problems_out
+    finally:
+        _shutdown_pc2_processes(pc2_bin, work_dir, (server_proc,))
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def create_demo_files(base_dir: Path) -> tuple[Path, list[SubmissionSpec]]:

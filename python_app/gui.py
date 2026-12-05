@@ -77,6 +77,7 @@ from .output_verifier import (
     test_output_only_wrong_for_problem,
     verify_ac_outputs_for_problem,
 )
+from .problem_db import ProblemDatabase, ProblemDBEntry
 from .solutions_dumper import (
     SolutionDumpConfig,
     SolutionFetcher,
@@ -90,6 +91,7 @@ from .ui import (
     ClaudeChatPanel,
     ModelsPage,
     PipelineGraphCanvas,
+    ProblemDBPage,
     ProblemDetailWindow,
     ProblemWorkspacePanel,
     SettingsPage,
@@ -110,6 +112,7 @@ __all__ = [
     "CodeforcesDumperApp",
     "ModelsPage",
     "PipelineGraphCanvas",
+    "ProblemDBPage",
     "ProblemDetailWindow",
     "ProblemWorkspacePanel",
     "launch_gui",
@@ -146,6 +149,11 @@ class CodeforcesDumperApp:
         if not cfg_out.is_absolute():
             cfg_out = REPO_ROOT / cfg_out
         self.default_output = default_output_dir or cfg_out
+        db_out = Path(cfg.problem_db_dir or "problems_db")
+        if not db_out.is_absolute():
+            base_for_db = self.config_path.parent if config_path is not None else REPO_ROOT
+            db_out = base_for_db / db_out
+        self.problem_db = ProblemDatabase(db_out)
         self._initial_output_str = str(self.default_output)
         self._output_dir_modified = False
         initial_profile = resolve_active_model_profile(config_path=self.config_path)
@@ -165,7 +173,7 @@ class CodeforcesDumperApp:
         self._sidebar_visible = True
         self._attachments_visible = False
         self.current_page: Literal[
-            "contest", "workflow", "docs", "chat", "models", "settings"
+            "contest", "db", "workflow", "docs", "chat", "models", "settings"
         ] = "contest"
         self.nav_buttons: dict[str, tk.Button] = {}
         self.sidebar_prob_buttons: dict[str, tk.Button] = {}
@@ -318,15 +326,16 @@ class CodeforcesDumperApp:
         ).pack(fill="x", pady=(0, 6))
 
         def _make_nav_cmd(
-            page_id: Literal["contest", "workflow", "docs", "chat", "models", "settings"],
+            page_id: Literal["contest", "db", "workflow", "docs", "chat", "models", "settings"],
         ) -> Callable[[], None]:
             return lambda: self.show_page(page_id)
 
         nav_items: tuple[
-            tuple[Literal["contest", "workflow", "docs", "chat", "models", "settings"], str],
+            tuple[Literal["contest", "db", "workflow", "docs", "chat", "models", "settings"], str],
             ...,
         ] = (
             ("contest", "Contest & Problems"),
+            ("db", "Problem DB & Contest"),
             ("workflow", "Workflow Graph"),
             ("docs", "Statement & Files"),
             ("chat", "Agent Chat"),
@@ -428,6 +437,7 @@ class CodeforcesDumperApp:
         self.page_stage = tk.Frame(self.main_paned, bg=PALETTE["bg"])
 
         self.contest_page = self._build_contest_page(self.page_stage)
+        self.problem_db_page = ProblemDBPage(self.page_stage, self)
         self.workspace_panel = ProblemWorkspacePanel(
             self.page_stage,
             model_name=self.active_model,
@@ -586,7 +596,16 @@ class CodeforcesDumperApp:
             pady=4,
             font=("Segoe UI", 8),
         )
-        self.attachments_btn.pack(side="left")
+        self.attachments_btn.pack(side="left", padx=(0, 6))
+
+        make_button(
+            actions,
+            "+ Save to DB",
+            self._on_save_selected_to_db,
+            padx=10,
+            pady=4,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="left")
 
         self.dump_btn = make_button(
             actions,
@@ -681,12 +700,13 @@ class CodeforcesDumperApp:
 
     def show_page(
         self,
-        page_key: Literal["contest", "workflow", "docs", "chat", "models", "settings"],
+        page_key: Literal["contest", "db", "workflow", "docs", "chat", "models", "settings"],
     ) -> None:
         """Switch the single active page inside the main window cleanly."""
         self.current_page = page_key
         for frame in (
             self.contest_page,
+            self.problem_db_page,
             self.workspace_panel,
             self.models_page,
             self.settings_page,
@@ -695,6 +715,7 @@ class CodeforcesDumperApp:
 
         titles = {
             "contest": "Contest & Problems",
+            "db": "Problem DB & PC^2 Contest Builder",
             "workflow": "Workflow Graph",
             "docs": "Statement & Files",
             "chat": "Agent Chat",
@@ -705,6 +726,9 @@ class CodeforcesDumperApp:
 
         if page_key == "contest":
             self.contest_page.pack(fill="both", expand=True)
+        elif page_key == "db":
+            self.problem_db_page.sync_from_app()
+            self.problem_db_page.pack(fill="both", expand=True)
         elif page_key in {"workflow", "docs", "chat"}:
             self.workspace_panel.set_view_mode(page_key)
             self.workspace_panel.pack(fill="both", expand=True)
@@ -787,7 +811,7 @@ class CodeforcesDumperApp:
         if self.problems_tree.exists(index):
             self.problems_tree.selection_set(index)
         self._refresh_sidebar_problems()
-        if self.current_page in {"contest", "models", "settings"}:
+        if self.current_page in {"contest", "db", "models", "settings"}:
             self.show_page("workflow")
 
     def _refresh_inline_attachments(self) -> None:
@@ -1308,6 +1332,68 @@ class CodeforcesDumperApp:
         self.workspace_panel.update_state(prob, flow, force_chat=True)
         self.detail_windows[index] = self.workspace_panel
         self._refresh_sidebar_problems()
+
+    def save_active_or_selected_to_db(
+        self, *, use_selected_only: bool = True
+    ) -> list[ProblemDBEntry]:
+        """Save the active or checked contest problems (with source links & PC^2 files) to Problem DB."""
+        if not self.current_contest:
+            messagebox.showinfo(
+                "No Contest Loaded",
+                "Detect a contest or add a problem by URL in Problem DB first.",
+                parent=self.root,
+            )
+            return []
+
+        if use_selected_only and self.selected_indices:
+            indices = [
+                p.index
+                for p in self.current_contest.problems
+                if p.index in self.selected_indices
+            ]
+        elif self.active_problem_index:
+            indices = [self.active_problem_index]
+        elif self.selected_indices:
+            indices = [
+                p.index
+                for p in self.current_contest.problems
+                if p.index in self.selected_indices
+            ]
+        else:
+            indices = [self.current_contest.problems[0].index] if self.current_contest.problems else []
+
+        saved: list[ProblemDBEntry] = []
+        for idx in indices:
+            prob = next(
+                (p for p in self.current_contest.problems if p.index == idx), None
+            )
+            flow = self.problem_flows.get(idx)
+            if prob is None or flow is None:
+                continue
+            prob_dir = self._ensure_problem_dir_seeded(self.current_contest, prob, flow)
+            saved.append(
+                self.problem_db.add_from_problem_dir(
+                    prob_dir,
+                    source_url=prob.url,
+                    title_override=prob.name,
+                )
+            )
+        if saved:
+            self.problem_db_page.refresh_entries()
+            self.status_label.configure(
+                text=f"Saved {len(saved)} problem(s) to Problem DB"
+            )
+        return saved
+
+    def _on_save_selected_to_db(self) -> None:
+        saved = self.save_active_or_selected_to_db(use_selected_only=True)
+        if saved:
+            ready = sum(1 for e in saved if e.pc2_ready)
+            messagebox.showinfo(
+                "Saved to Problem DB",
+                f"Saved {len(saved)} problem(s) to {self.problem_db.db_dir} ({ready} PC^2 ready).",
+                parent=self.root,
+            )
         self.show_page("workflow")
 
     def _popout_problem_window(self, index: str) -> None:

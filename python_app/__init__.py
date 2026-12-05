@@ -117,6 +117,12 @@ from .output_verifier import (
     test_output_only_wrong_for_problem,
     verify_ac_outputs_for_problem,
 )
+from .problem_db import (
+    ProblemDatabase,
+    ProblemDBEntry,
+    add_problem_from_url_to_db,
+    inspect_problem_dir_for_db,
+)
 from .server import CodeforcesBridgeServer
 from .solutions_dumper import (
     SolutionDumpConfig,
@@ -148,6 +154,8 @@ __all__ = [
     "PipelineEdge",
     "PipelineStep",
     "ProblemContext",
+    "ProblemDBEntry",
+    "ProblemDatabase",
     "ProblemFlowState",
     "SampleTest",
     "SkipStep",
@@ -155,6 +163,7 @@ __all__ = [
     "SolutionFetcher",
     "StepRecord",
     "SubmissionCandidate",
+    "add_problem_from_url_to_db",
     "build_communication_runner_message",
     "build_custom_checker_message",
     "build_generator_update_message",
@@ -177,6 +186,7 @@ __all__ = [
     "generate_output_only_suite_with_ai",
     "generate_standard_tests_with_ai",
     "get_backend",
+    "inspect_problem_dir_for_db",
     "is_daily_quota_exhausted_error",
     "is_interactive_problem_dir",
     "is_pdf_only_problem_dir",

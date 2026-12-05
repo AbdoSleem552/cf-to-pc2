@@ -201,6 +201,7 @@ class AppConfig:
     bridge_host: str = "127.0.0.1"
     bridge_port: int = 8765
     output_dir: str = "dumps"
+    problem_db_dir: str = "problems_db"
     save_html: bool = True
     save_markdown: bool = True
     save_samples: bool = True
@@ -264,6 +265,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         bridge_host=str(raw.get("bridge_host") or "127.0.0.1").strip(),
         bridge_port=int(raw.get("bridge_port") or 8765),
         output_dir=str(raw.get("output_dir") or "dumps").strip(),
+        problem_db_dir=str(raw.get("problem_db_dir") or "problems_db").strip(),
         save_html=_parse_bool(raw.get("save_html"), True),
         save_markdown=_parse_bool(raw.get("save_markdown"), True),
         save_samples=_parse_bool(raw.get("save_samples"), True),
