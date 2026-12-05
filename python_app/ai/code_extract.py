@@ -267,7 +267,7 @@ async def run_python_generator_file(
         stdout_bytes, stderr_bytes = await asyncio.wait_for(
             proc.communicate(), timeout=timeout_s
         )
-    except asyncio.TimeoutError as exc:
+    except TimeoutError as exc:
         proc.kill()
         await proc.communicate()
         raise RuntimeError(

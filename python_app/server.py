@@ -108,7 +108,7 @@ class CodeforcesBridgeServer:
             return
         try:
             await asyncio.wait_for(self._connected_event.wait(), timeout=timeout)
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             raise ExtensionTimeoutError(
                 f"Timed out waiting {timeout}s for browser extension to connect."
             ) from exc
@@ -152,7 +152,7 @@ class CodeforcesBridgeServer:
         try:
             await ws.send_str(json.dumps(payload))
             return await asyncio.wait_for(fut, timeout=timeout_s)
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             raise ExtensionTimeoutError(
                 f"Extension did not answer request {req_id} within {timeout_s:.1f}s."
             ) from exc
