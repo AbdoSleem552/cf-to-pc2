@@ -482,6 +482,22 @@ def _infer_disk_cache(prob_dir: Path, prob: DetectedProblem) -> dict[str, Any]:
                 "duration_ms": 0,
             }
 
+    manifest_file = prob_dir / "solutions" / "manifest.json"
+    if manifest_file.is_file():
+        saved_files.append("solutions/manifest.json")
+        detail = "Cached on disk (solutions/)"
+        try:
+            m_data = json.loads(manifest_file.read_text(encoding="utf-8"))
+            c = m_data.get("counts") or {}
+            detail = f"AC:{c.get('AC', 0)} WA:{c.get('WA', 0)} TLE:{c.get('TLE', 0)} RE:{c.get('RE', 0)}"
+            for sol in m_data.get("solutions") or []:
+                rel = sol.get("file")
+                if rel:
+                    saved_files.append(f"solutions/{rel}")
+        except (OSError, json.JSONDecodeError):
+            pass
+        steps["dump_solutions"] = {"status": "done", "detail": detail, "duration_ms": 0}
+
     if not steps:
         return {}
     return {"steps": steps, "saved_files": saved_files, "chat_log": []}
@@ -608,6 +624,10 @@ def _is_cached_step_valid(
             and inputs_dir.is_dir()
             and any(inputs_dir.glob("*.in"))
         )
+    if step_key == "dump_solutions":
+        if status == "skipped":
+            return True
+        return (prob_dir / "solutions" / "manifest.json").is_file()
     return True
 
 

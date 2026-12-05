@@ -21,7 +21,7 @@ from .ai_agent import (
     make_detect_type_pipeline_step,
     make_generate_tests_pipeline_step,
 )
-from .cf_parser import DetectedContest, DetectedProblem
+from .cf_parser import DetectedContest, DetectedProblem, ParsedTarget
 from .config import REPO_ROOT, load_config
 from .dumper import (
     ContestDumper,
@@ -35,6 +35,11 @@ from .dumper import (
 )
 from .models import BridgeError, ExtensionNotConnectedError
 from .server import CodeforcesBridgeServer
+from .solutions_dumper import (
+    SolutionDumpConfig,
+    SolutionFetcher,
+    make_dump_solutions_pipeline_step,
+)
 
 logger = logging.getLogger("cf_bridge.gui")
 
@@ -238,12 +243,14 @@ class ProblemDetailWindow:
         on_close: Callable[[str], None],
         on_run_ai_detect: Callable[[str], None] | None = None,
         on_run_ai_generate: Callable[[str], None] | None = None,
+        on_run_dump_solutions: Callable[[str], None] | None = None,
     ) -> None:
         self.problem = problem
         self.flow = flow
         self._on_close_cb = on_close
         self._on_run_ai_detect = on_run_ai_detect
         self._on_run_ai_generate = on_run_ai_generate
+        self._on_run_dump_solutions = on_run_dump_solutions
         self._last_chat_sig: tuple[int, int] = (-1, -1)
         self._last_stmt_content: str | None = None
         self._last_samples_content: str | None = None
@@ -323,6 +330,17 @@ class ProblemDetailWindow:
                 self._trigger_ai_generate,
                 bg=PALETTE["success"],
                 hover_bg=PALETTE["success_hover"],
+                padx=10,
+                pady=4,
+            ).pack(side="left", padx=(0, 6))
+
+        if self._on_run_dump_solutions is not None:
+            _make_button(
+                right,
+                "Dump Solutions",
+                self._trigger_dump_solutions,
+                bg="#7c3aed",
+                hover_bg="#6d28d9",
                 padx=10,
                 pady=4,
             ).pack(side="left", padx=(0, 6))
@@ -449,6 +467,11 @@ class ProblemDetailWindow:
         if self._on_run_ai_generate is not None:
             self.show_live_chat_tab()
             self._on_run_ai_generate(self.problem.index)
+
+    def _trigger_dump_solutions(self) -> None:
+        if self._on_run_dump_solutions is not None:
+            self.show_live_chat_tab()
+            self._on_run_dump_solutions(self.problem.index)
 
     def show_live_chat_tab(self) -> None:
         self.notebook.select(self.chat_tab)
@@ -592,6 +615,26 @@ class ProblemDetailWindow:
                 info_lines.extend(
                     ["", "Detected Problem Type (problem_type.json):", pt_file.read_text(encoding="utf-8")]
                 )
+            sol_manifest = flow.output_dir / "solutions" / "manifest.json"
+            if sol_manifest.is_file():
+                try:
+                    m_data = json.loads(sol_manifest.read_text(encoding="utf-8"))
+                    c = m_data.get("counts") or {}
+                    info_lines.extend(
+                        [
+                            "",
+                            (
+                                f"Dumped Solutions (AC:{c.get('AC', 0)} WA:{c.get('WA', 0)} "
+                                f"TLE:{c.get('TLE', 0)} RE:{c.get('RE', 0)}):"
+                            ),
+                            *[
+                                f"  {s.get('file')} ({s.get('language')}, passed={s.get('passed_test_count')})"
+                                for s in (m_data.get("solutions") or [])
+                            ],
+                        ]
+                    )
+                except (OSError, json.JSONDecodeError):
+                    pass
         if flow.error:
             info_lines.extend(["", f"Error: {flow.error}"])
         files_body = "\n".join(info_lines)
@@ -622,7 +665,8 @@ class CodeforcesDumperApp:
         self.runtime = _BridgeRuntime(host=host, port=port)
         self.runtime.start()
 
-        cfg_out = Path(load_config().output_dir)
+        cfg = load_config()
+        cfg_out = Path(cfg.output_dir)
         if not cfg_out.is_absolute():
             cfg_out = REPO_ROOT / cfg_out
         self.default_output = default_output_dir or cfg_out
@@ -637,6 +681,20 @@ class CodeforcesDumperApp:
         self.dump_options = DumpOptions()
         self.enable_ai_detect_type = False
         self.enable_ai_generate_tests = False
+        self.enable_dump_solutions = False
+        langs = [
+            tok.strip()
+            for tok in cfg.solution_languages.split(",")
+            if tok.strip()
+        ]
+        self.solution_config = SolutionDumpConfig(
+            ac_count=cfg.solutions_ac_count,
+            wa_count=cfg.solutions_wa_count,
+            tle_count=cfg.solutions_tle_count,
+            re_count=cfg.solutions_re_count,
+            languages=langs or None,
+        )
+        self.solution_fetcher = SolutionFetcher(self.runtime.server)
         self._setup_styles()
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -1114,6 +1172,14 @@ class CodeforcesDumperApp:
             steps.append(make_detect_type_pipeline_step())
         if self.enable_ai_generate_tests:
             steps.append(make_generate_tests_pipeline_step())
+        if self.enable_dump_solutions:
+            steps.append(
+                make_dump_solutions_pipeline_step(
+                    self.runtime.server,
+                    config=self.solution_config,
+                    fetcher=self.solution_fetcher,
+                )
+            )
         return steps
 
     def _rebuild_flows(self) -> None:
@@ -1258,6 +1324,54 @@ class CodeforcesDumperApp:
             _on_detail_close,
             on_run_ai_detect=self._run_ai_detect_for_problem,
             on_run_ai_generate=self._run_ai_generate_for_problem,
+            on_run_dump_solutions=self._run_dump_solutions_for_problem,
+        )
+
+    def _run_dump_solutions_for_problem(self, index: str) -> None:
+        contest = self.current_contest
+        if not contest:
+            return
+        target = ParsedTarget(
+            kind=contest.kind,
+            contest_id=contest.contest_id,
+            group_id=contest.group_id,
+            explicit_kind=True,
+        )
+
+        def _coro(
+            prob_dir: Path, on_chat: Callable[[str, str, bool], None]
+        ) -> Coroutine[Any, Any, dict[str, Any]]:
+            async def _run() -> dict[str, Any]:
+                res = await self.solution_fetcher.dump_solutions_for_problem(
+                    contest,
+                    target,
+                    index,
+                    prob_dir,
+                    config=self.solution_config,
+                    on_log=lambda msg: on_chat("tool", msg, False),
+                )
+                if int(res["total"]) == 0:
+                    raise SkipStep(
+                        "No viewable AC/WA/TLE/RE sources found (enable Coach Mode on Gym if hidden)"
+                    )
+                return res
+
+            return _run()
+
+        def _finish(result: dict[str, Any], flow: ProblemFlowState) -> str:
+            for rel in result.get("saved_files") or []:
+                if rel not in flow.saved_files:
+                    flow.saved_files.append(rel)
+            c = result.get("counts") or {}
+            return f"AC:{c.get('AC', 0)} WA:{c.get('WA', 0)} TLE:{c.get('TLE', 0)} RE:{c.get('RE', 0)}"
+
+        self._run_single_ai_step(
+            index=index,
+            step_key="dump_solutions",
+            step_label="Dump Solutions",
+            coro_factory=_coro,
+            finish_handler=_finish,
+            require_extension=True,
         )
 
     def _run_ai_detect_for_problem(self, index: str) -> None:
@@ -1315,11 +1429,18 @@ class CodeforcesDumperApp:
             Coroutine[Any, Any, dict[str, Any]],
         ],
         finish_handler: Callable[[dict[str, Any], ProblemFlowState], str],
+        require_extension: bool = False,
     ) -> None:
         if self._busy or not self.current_contest:
             messagebox.showinfo(
                 "Busy",
-                "Wait for the current operation to finish before running this AI step.",
+                "Wait for the current operation to finish before running this step.",
+            )
+            return
+        if require_extension and not self.runtime.server.is_connected:
+            messagebox.showwarning(
+                "Extension Not Connected",
+                "Connect the browser extension first before fetching Codeforces submissions.",
             )
             return
         contest = self.current_contest
@@ -1487,7 +1608,7 @@ class CodeforcesDumperApp:
         dlg = tk.Toplevel(self.root)
         _enable_windows_polish(dlg)
         dlg.title("Dump & Pipeline Options")
-        dlg.geometry("430x335")
+        dlg.geometry("460x450")
         dlg.resizable(False, False)
         dlg.configure(bg=PALETTE["card"])
         dlg.transient(self.root)
@@ -1505,6 +1626,7 @@ class CodeforcesDumperApp:
             ("Cache completed steps by contest/gym ID", tk.BooleanVar(value=self.dump_options.use_cache)),
             ("Detect problem type via AI (detect_problem_type.md)", tk.BooleanVar(value=self.enable_ai_detect_type)),
             ("Generate standard tests via AI (generate_tests_standard.md)", tk.BooleanVar(value=self.enable_ai_generate_tests)),
+            ("Dump AC / WA / TLE / RE solutions", tk.BooleanVar(value=self.enable_dump_solutions)),
         ]
         for label, var in vars_map:
             tk.Checkbutton(
@@ -1521,6 +1643,59 @@ class CodeforcesDumperApp:
                 font=("Segoe UI", 9),
                 anchor="w",
             ).pack(fill="x", pady=3)
+
+        sol_row = tk.Frame(frame, bg=PALETTE["card"])
+        sol_row.pack(fill="x", pady=(10, 4))
+
+        count_vars: dict[str, tk.StringVar] = {}
+        for label, val in (
+            ("AC", self.solution_config.ac_count),
+            ("WA", self.solution_config.wa_count),
+            ("TLE", self.solution_config.tle_count),
+            ("RE", self.solution_config.re_count),
+        ):
+            tk.Label(
+                sol_row,
+                text=f"{label}:",
+                bg=PALETTE["card"],
+                fg=PALETTE["muted"],
+                font=("Segoe UI", 9, "bold"),
+            ).pack(side="left", padx=(0, 4))
+            var_s = tk.StringVar(value=str(val))
+            count_vars[label] = var_s
+            tk.Entry(
+                sol_row,
+                textvariable=var_s,
+                width=4,
+                bg=PALETTE["surface"],
+                fg=PALETTE["text"],
+                insertbackground=PALETTE["text"],
+                relief="flat",
+                justify="center",
+                font=("Consolas", 9),
+            ).pack(side="left", padx=(0, 10), ipady=2)
+
+        lang_row = tk.Frame(frame, bg=PALETTE["card"])
+        lang_row.pack(fill="x", pady=(4, 4))
+        tk.Label(
+            lang_row,
+            text="Languages (blank=any, e.g. cpp,py):",
+            bg=PALETTE["card"],
+            fg=PALETTE["muted"],
+            font=("Segoe UI", 9),
+        ).pack(side="left", padx=(0, 8))
+        lang_var = tk.StringVar(
+            value=",".join(self.solution_config.languages or [])
+        )
+        tk.Entry(
+            lang_row,
+            textvariable=lang_var,
+            bg=PALETTE["surface"],
+            fg=PALETTE["text"],
+            insertbackground=PALETTE["text"],
+            relief="flat",
+            font=("Consolas", 9),
+        ).pack(side="left", fill="x", expand=True, ipady=2)
 
         btn_row = tk.Frame(frame, bg=PALETTE["card"])
         btn_row.pack(fill="x", pady=(12, 0))
@@ -1539,6 +1714,12 @@ class CodeforcesDumperApp:
                 parent=dlg,
             )
 
+        def _parse_int(raw_val: str, fallback: int) -> int:
+            try:
+                return max(0, int(raw_val.strip()))
+            except ValueError:
+                return fallback
+
         def _save() -> None:
             self.dump_options = DumpOptions(
                 save_html=vars_map[0][1].get(),
@@ -1550,6 +1731,19 @@ class CodeforcesDumperApp:
             )
             self.enable_ai_detect_type = vars_map[6][1].get()
             self.enable_ai_generate_tests = vars_map[7][1].get()
+            self.enable_dump_solutions = vars_map[8][1].get()
+            langs = [
+                tok.strip()
+                for tok in lang_var.get().split(",")
+                if tok.strip()
+            ]
+            self.solution_config = SolutionDumpConfig(
+                ac_count=_parse_int(count_vars["AC"].get(), self.solution_config.ac_count),
+                wa_count=_parse_int(count_vars["WA"].get(), self.solution_config.wa_count),
+                tle_count=_parse_int(count_vars["TLE"].get(), self.solution_config.tle_count),
+                re_count=_parse_int(count_vars["RE"].get(), self.solution_config.re_count),
+                languages=langs or None,
+            )
             if self.current_contest and not self._busy:
                 self._rebuild_flows()
                 self._refresh_problem_tree()

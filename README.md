@@ -16,8 +16,11 @@ cf-to-pc2/
 │   └── icons/
 ├── python_app/             # Python desktop GUI, WebSocket/HTTP bridge, parser & dumper
 │   ├── gui.py              # Modern dark desktop GUI (detect & dump contests/gyms)
-│   ├── cf_parser.py        # Codeforces contest/gym/problem HTML + sample parser
-│   ├── dumper.py           # Async contest/gym detector & dumper
+│   ├── cf_parser.py        # Codeforces contest/gym/problem/status HTML parser
+│   ├── dumper.py           # Async contest/gym detector, step cache & sequential dumper
+│   ├── solutions_dumper.py # Dumps AC/WA/TLE/RE submissions into solutions/
+│   ├── ai_agent.py         # Antigravity SDK prompt runner + test generator
+│   ├── config.py           # Loads config.json settings & API key
 │   ├── server.py           # CodeforcesBridgeServer (async WebSocket + HTTP API)
 │   ├── client.py           # CodeforcesBridgeClient (sync HTTP client)
 │   ├── models.py           # ExtensionRequest / ExtensionResponse / exceptions

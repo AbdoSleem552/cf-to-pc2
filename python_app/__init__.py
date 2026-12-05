@@ -14,6 +14,8 @@ from .cf_parser import (
     DetectedProblem,
     ParsedTarget,
     SampleTest,
+    SubmissionCandidate,
+    language_to_extension,
 )
 from .client import CodeforcesBridgeClient
 from .config import (
@@ -45,6 +47,11 @@ from .models import (
     ExtensionTimeoutError,
 )
 from .server import CodeforcesBridgeServer
+from .solutions_dumper import (
+    SolutionDumpConfig,
+    SolutionFetcher,
+    make_dump_solutions_pipeline_step,
+)
 
 __all__ = [
     "CONFIG_PATH",
@@ -68,16 +75,21 @@ __all__ = [
     "ProblemFlowState",
     "SampleTest",
     "SkipStep",
+    "SolutionDumpConfig",
+    "SolutionFetcher",
     "StepRecord",
+    "SubmissionCandidate",
     "clear_contest_step_cache",
     "detect_problem_type_with_ai",
     "generate_standard_tests_with_ai",
     "is_transient_busy_error",
+    "language_to_extension",
     "list_prompts",
     "load_config",
     "load_problem_step_cache",
     "load_prompt",
     "make_detect_type_pipeline_step",
+    "make_dump_solutions_pipeline_step",
     "make_generate_tests_pipeline_step",
     "resolve_gemini_api_key",
     "resolve_gemini_model",

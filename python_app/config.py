@@ -21,6 +21,11 @@ class AppConfig:
     ai_max_api_retries: int = 20
     ai_busy_retry_attempts: int = 8
     ai_busy_retry_initial_delay_s: float = 4.0
+    solutions_ac_count: int = 2
+    solutions_wa_count: int = 2
+    solutions_tle_count: int = 2
+    solutions_re_count: int = 2
+    solution_languages: str = ""
     bridge_host: str = "127.0.0.1"
     bridge_port: int = 8765
     output_dir: str = "dumps"
@@ -46,6 +51,11 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         ai_busy_retry_initial_delay_s=max(
             0.5, float(raw.get("ai_busy_retry_initial_delay_s", 4.0))
         ),
+        solutions_ac_count=max(0, int(raw.get("solutions_ac_count", 2))),
+        solutions_wa_count=max(0, int(raw.get("solutions_wa_count", 2))),
+        solutions_tle_count=max(0, int(raw.get("solutions_tle_count", 2))),
+        solutions_re_count=max(0, int(raw.get("solutions_re_count", 2))),
+        solution_languages=str(raw.get("solution_languages") or "").strip(),
         bridge_host=str(raw.get("bridge_host") or "127.0.0.1").strip(),
         bridge_port=int(raw.get("bridge_port") or 8765),
         output_dir=str(raw.get("output_dir") or "dumps").strip(),
