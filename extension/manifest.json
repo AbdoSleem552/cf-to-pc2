@@ -1,10 +1,11 @@
 {
   "manifest_version": 3,
   "name": "Codeforces Python Bridge",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Connects Codeforces in your browser to a local Python app so Python can execute requests on Codeforces endpoints with method and data.",
   "permissions": [
     "alarms",
+    "declarativeNetRequest",
     "storage",
     "tabs",
     "scripting"

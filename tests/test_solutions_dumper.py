@@ -445,3 +445,289 @@ async def test_solution_dumper_skips_na_sources_and_picks_next_valid(
             worker_task.cancel()
             await asyncio.gather(worker_task, return_exceptions=True)
             await session.close()
+
+
+@pytest.mark.asyncio
+async def test_group_contest_status_api_headers_html_pagination_and_cache_retry(
+    tmp_path: Path,
+) -> None:
+    api_calls: list[dict[str, Any]] = []
+    manager_enabled = False
+
+    async def mock_handler(cmd: dict[str, Any]) -> dict[str, Any]:
+        ep = cmd["endpoint"]
+        if ep == "/api/contest.status":
+            api_calls.append(cmd)
+            if not manager_enabled:
+                fail_payload = {
+                    "status": "FAILED",
+                    "comment": "contestId: Contest with id 658045 not found",
+                }
+                return {
+                    "ok": False,
+                    "status": 400,
+                    "headers": {"content-type": "application/json"},
+                    "body": json.dumps(fail_payload),
+                    "json": fail_payload,
+                    "executed_in": "background",
+                }
+            ok_payload = {
+                "status": "OK",
+                "result": [
+                    {
+                        "id": 9001,
+                        "problem": {"index": "L"},
+                        "verdict": "OK",
+                        "programmingLanguage": "C++20 (GCC 13-64)",
+                        "author": {"members": [{"handle": "mgr"}]},
+                        "timeConsumedMillis": 31,
+                        "memoryConsumedBytes": 102400,
+                        "passedTestCount": 12,
+                    }
+                ],
+            }
+            # Simulate text body JSON without pre-parsed `.json`
+            return {
+                "ok": True,
+                "status": 200,
+                "headers": {"content-type": "text/plain"},
+                "body": json.dumps(ok_payload),
+                "json": None,
+                "executed_in": "content_script",
+            }
+        if ep == "/group/uBT8fo9vzz/contest/658045/status":
+            # Page 1 contains ONLY a CE row (not in VERDICT_TO_BUCKET); pagination must continue!
+            html_p1 = """
+            <table class="status-frame-datatable">
+              <tr data-submission-id="7001">
+                <td><a href="/group/uBT8fo9vzz/contest/658045/submission/7001">7001</a></td>
+                <td>now</td><td><a href="/profile/u1">u1</a></td>
+                <td><a href="/group/uBT8fo9vzz/contest/658045/problem/A">A</a></td>
+                <td>GNU C++17</td>
+                <td><span class="submissionVerdictWrapper" submissionverdict="COMPILATION_ERROR">Compilation error</span></td>
+                <td>0 ms</td><td>0 KB</td>
+              </tr>
+            </table>
+            """
+            return {"ok": True, "status": 200, "body": html_p1, "executed_in": "content_script"}
+        if ep == "/group/uBT8fo9vzz/contest/658045/status/page/2":
+            html_p2 = """
+            <table class="status-frame-datatable">
+              <tr data-submission-id="7002">
+                <td><a href="/group/uBT8fo9vzz/contest/658045/submission/7002">7002</a></td>
+                <td>now</td><td><a href="/profile/u2">u2</a></td>
+                <td><a href="/group/uBT8fo9vzz/contest/658045/problem/A">A</a></td>
+                <td>GNU C++17</td>
+                <td><span class="submissionVerdictWrapper" submissionverdict="OK">Accepted</span></td>
+                <td>15 ms</td><td>100 KB</td>
+              </tr>
+            </table>
+            """
+            return {"ok": True, "status": 200, "body": html_p2, "executed_in": "content_script"}
+        if ep == "/group/uBT8fo9vzz/data/submitSource":
+            return {
+                "ok": True,
+                "status": 200,
+                "json": {"source": "int main() { return 0; }\n"},
+                "body": '{"source":"int main() { return 0; }\\n"}',
+                "executed_in": "content_script",
+            }
+        return {"ok": False, "status": 404, "body": "", "executed_in": "content_script"}
+
+    async with CodeforcesBridgeServer(host="127.0.0.1", port=0) as server:
+        session = aiohttp.ClientSession()
+        ws = await session.ws_connect(server.ws_url)
+        await ws.send_json({"type": "hello", "client": "mock-ext", "version": "1.0.0"})
+        await ws.receive_json()
+
+        async def worker() -> None:
+            async for msg in ws:
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    data = json.loads(msg.data)
+                    if data.get("type") == "request":
+                        reply = await mock_handler(data)
+                        await ws.send_json({"type": "response", "id": data["id"], **reply})
+
+        worker_task = asyncio.create_task(worker())
+        try:
+            await server.wait_for_extension(timeout=2.0)
+            contest = DetectedContest(
+                contest_id=658045,
+                kind="group",
+                group_id="uBT8fo9vzz",
+                title="Maze Debugger Contest",
+                url="https://codeforces.com/group/uBT8fo9vzz/contest/658045",
+                base_path="/group/uBT8fo9vzz/contest/658045",
+                problems=[
+                    DetectedProblem(index="A", name="A", url="https://codeforces.com/group/uBT8fo9vzz/contest/658045/problem/A"),
+                    DetectedProblem(index="L", name="L", url="https://codeforces.com/group/uBT8fo9vzz/contest/658045/problem/L"),
+                ],
+            )
+            target = parse_contest_input("https://codeforces.com/group/uBT8fo9vzz/contest/658045")
+            fetcher = SolutionFetcher(server)
+            cfg = SolutionDumpConfig(ac_count=1, wa_count=0, tle_count=0, re_count=0, max_status_pages=2, request_delay_s=0.0)
+
+            logs_a: list[str] = []
+            res_a = await fetcher.dump_solutions_for_problem(
+                contest, target, "A", tmp_path / "A", config=cfg, on_log=logs_a.append
+            )
+            assert res_a["counts"]["AC"] == 1
+            assert (tmp_path / "A" / "solutions" / "AC" / "7002.cpp").is_file()
+            assert any("manager access" in m for m in logs_a)
+            assert any("expected v1.1.0" in m for m in logs_a)
+            assert api_calls[0]["params"] == {"contestId": "658045", "from": "1", "count": "5000"}
+            assert api_calls[0]["headers"]["Accept"] == "*/*"
+            assert (
+                api_calls[0]["headers"]["Referer"]
+                == "https://codeforces.com/group/uBT8fo9vzz/contest/658045/standings/groupmates/true"
+            )
+
+            # Now user has manager session; dumping L must NOT be stuck on incomplete HTML cache for A!
+            manager_enabled = True
+            res_l = await fetcher.dump_solutions_for_problem(
+                contest, target, "L", tmp_path / "L", config=cfg
+            )
+            assert len(api_calls) == 2
+            assert res_l["counts"]["AC"] == 1
+            assert (tmp_path / "L" / "solutions" / "AC" / "9001.cpp").is_file()
+
+            # Cached full API pool satisfies subsequent problem checks without extra API calls,
+            # while force_refresh=True hits /api/contest.status again.
+            await fetcher.get_contest_candidates(contest, target, problem_index="L")
+            assert len(api_calls) == 2
+            await fetcher.get_contest_candidates(contest, target, problem_index="L", force_refresh=True)
+            assert len(api_calls) == 3
+        finally:
+            await ws.close()
+            worker_task.cancel()
+            await asyncio.gather(worker_task, return_exceptions=True)
+            await session.close()
+
+
+@pytest.mark.asyncio
+async def test_per_problem_status_html_fallback_and_runtime_skip_step(
+    tmp_path: Path,
+) -> None:
+    requested_paths: list[str] = []
+    submit_cmds: list[dict[str, Any]] = []
+
+    async def mock_handler(cmd: dict[str, Any]) -> dict[str, Any]:
+        ep = cmd["endpoint"]
+        requested_paths.append(ep)
+        if ep == "/api/contest.status":
+            return {
+                "ok": False,
+                "status": 400,
+                "json": {"status": "FAILED", "comment": "contestId: not found"},
+                "body": '{"status":"FAILED"}',
+                "executed_in": "content_script",
+            }
+        if ep == "/group/uBT8fo9vzz/contest/658045/status/L":
+            html_l = """
+            <table class="status-frame-datatable">
+              <tr data-submission-id="8801">
+                <td><a class="view-source" href="#">8801</a></td>
+                <td>now</td><td><a href="/profile/mgr">mgr</a></td>
+                <td><a href="/group/uBT8fo9vzz/contest/658045/problem/L">L</a></td>
+                <td>C++23 (GCC 14-64)</td>
+                <td><span class="submissionVerdictWrapper" submissionverdict="OK">Accepted</span></td>
+                <td>15 ms</td><td>100 KB</td>
+              </tr>
+            </table>
+            """
+            return {"ok": True, "status": 200, "body": html_l, "executed_in": "content_script"}
+        if ep == "/group/uBT8fo9vzz/data/submitSource":
+            submit_cmds.append(cmd)
+            return {
+                "ok": True,
+                "status": 200,
+                "json": {"source": "int main() { return 0; }\n"},
+                "body": '{"source":"int main() { return 0; }\\n"}',
+                "executed_in": "content_script",
+            }
+        return {"ok": False, "status": 404, "body": "", "executed_in": "content_script"}
+
+    async with CodeforcesBridgeServer(host="127.0.0.1", port=0) as server:
+        session = aiohttp.ClientSession()
+        ws = await session.ws_connect(server.ws_url)
+        await ws.send_json({"type": "hello", "client": "mock-ext", "version": "1.1.0"})
+        await ws.receive_json()
+
+        async def worker() -> None:
+            async for msg in ws:
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    data = json.loads(msg.data)
+                    if data.get("type") == "request":
+                        reply = await mock_handler(data)
+                        await ws.send_json({"type": "response", "id": data["id"], **reply})
+
+        worker_task = asyncio.create_task(worker())
+        try:
+            await server.wait_for_extension(timeout=2.0)
+            contest = DetectedContest(
+                contest_id=658045,
+                kind="group",
+                group_id="uBT8fo9vzz",
+                title="Maze Debugger Contest",
+                url="https://codeforces.com/group/uBT8fo9vzz/contest/658045",
+                base_path="/group/uBT8fo9vzz/contest/658045",
+                problems=[
+                    DetectedProblem(index="L", name="L", url="https://codeforces.com/group/uBT8fo9vzz/contest/658045/problem/L")
+                ],
+            )
+            target = parse_contest_input("https://codeforces.com/group/uBT8fo9vzz/contest/658045")
+            fetcher = SolutionFetcher(server)
+            res = await fetcher.dump_solutions_for_problem(
+                contest,
+                target,
+                "L",
+                tmp_path / "L",
+                config=SolutionDumpConfig(ac_count=1, wa_count=0, tle_count=0, re_count=0, request_delay_s=0.0),
+            )
+            assert res["counts"]["AC"] == 1
+            assert (tmp_path / "L" / "solutions" / "AC" / "8801.cpp").is_file()
+            assert "/group/uBT8fo9vzz/contest/658045/status/L" in requested_paths
+            assert len(submit_cmds) == 1
+            assert submit_cmds[0]["endpoint"] == "/group/uBT8fo9vzz/data/submitSource"
+            assert submit_cmds[0]["include_csrf"] is True
+            assert (
+                submit_cmds[0]["headers"]["Referer"]
+                == "https://codeforces.com/group/uBT8fo9vzz/contest/658045/status/L"
+            )
+            assert submit_cmds[0]["headers"]["X-Requested-With"] == "XMLHttpRequest"
+        finally:
+            await ws.close()
+            worker_task.cancel()
+            await asyncio.gather(worker_task, return_exceptions=True)
+            await session.close()
+
+    # BridgeRuntime.submit must route SkipStep to on_error cleanly instead of crashing futures.
+    import threading
+
+    from python_app.pipeline.models import SkipStep
+    from python_app.ui.runtime import BridgeRuntime
+
+    rt = BridgeRuntime("127.0.0.1", 0)
+    rt.start()
+    done_ev = threading.Event()
+    captured: list[Exception] = []
+
+    class _DummyTk:
+        def after(self, _ms: int, fn: Any) -> None:
+            fn()
+
+    async def _raise_skip() -> None:
+        raise SkipStep("nothing to dump")
+
+    try:
+        rt.submit(
+            _raise_skip(),
+            _DummyTk(),  # type: ignore[arg-type]
+            lambda _r: done_ev.set(),
+            lambda exc: (captured.append(exc), done_ev.set()),
+        )
+        assert done_ev.wait(timeout=3.0)
+        assert len(captured) == 1
+        assert isinstance(captured[0], SkipStep)
+    finally:
+        rt.stop()

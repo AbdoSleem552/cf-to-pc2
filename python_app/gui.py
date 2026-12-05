@@ -1447,6 +1447,7 @@ class CodeforcesDumperApp:
                         index,
                         prob_dir,
                         config=self.solution_config,
+                        force_refresh=True,
                         on_log=lambda msg: on_chat("tool", msg, False),
                     )
                     if int(res["total"]) == 0:

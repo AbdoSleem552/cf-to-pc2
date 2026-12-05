@@ -37,6 +37,20 @@ def verdict_text_to_code(raw_verdict: str) -> str:
     return upper or "UNKNOWN"
 
 
+def extract_status_submission_ids(html_text: str) -> list[int]:
+    """Return all raw `data-submission-id` values from a Codeforces status table."""
+    if not html_text or not html_text.strip():
+        return []
+    doc = lxml_html.fromstring(html_text)
+    rows = doc.xpath('//table[contains(@class, "status-frame-datatable")]//tr[@data-submission-id]')
+    ids: list[int] = []
+    for row in rows:
+        raw_id = (row.get("data-submission-id") or "").strip()
+        if raw_id.isdigit():
+            ids.append(int(raw_id))
+    return ids
+
+
 def parse_status_page_html(
     html_text: str, target: ParsedTarget
 ) -> list[SubmissionCandidate]:
@@ -46,7 +60,9 @@ def parse_status_page_html(
     candidates: list[SubmissionCandidate] = []
 
     for row in rows:
-        sub_links = row.xpath('.//a[contains(@href, "/submission/")]')
+        sub_links = row.xpath(
+            './/a[contains(@href, "/submission/") or contains(@class, "view-source")]'
+        )
         if not sub_links:
             # Submissions without a hyperlink have hidden source code in Gym/contest.
             continue

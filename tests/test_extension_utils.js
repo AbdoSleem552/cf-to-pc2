@@ -168,3 +168,22 @@ test("wsUrlToProbeUrl maps ws/wss URLs to HTTP /status probe URLs", () => {
   assert.equal(utils.wsUrlToProbeUrl("http://127.0.0.1:8765/ws"), null);
   assert.equal(utils.wsUrlToProbeUrl("not-a-url"), null);
 });
+
+test("extractCustomReferer validates Codeforces URLs and prepareFetchRequest strips Referer header", () => {
+  const ref = "https://codeforces.com/group/uBT8fo9vzz/contest/658045/standings/groupmates/true";
+  assert.equal(utils.extractCustomReferer({ Accept: "*/*", Referer: ref }), ref);
+  assert.equal(utils.extractCustomReferer({ referer: "https://evil.com/x" }), null);
+
+  const prep = utils.prepareFetchRequest({
+    endpoint: "/api/contest.status",
+    method: "GET",
+    params: { contestId: "658045", from: "1", count: "5000" },
+    headers: { Accept: "*/*", Referer: ref },
+  });
+  assert.equal(
+    prep.url,
+    "https://codeforces.com/api/contest.status?contestId=658045&from=1&count=5000"
+  );
+  assert.equal(prep.fetchOptions.headers.Accept, "*/*");
+  assert.equal(prep.fetchOptions.headers.Referer, undefined);
+});

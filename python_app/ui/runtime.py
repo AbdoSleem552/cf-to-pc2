@@ -9,6 +9,7 @@ from typing import Any
 
 from ..dumper import ContestDumper
 from ..models import BridgeError
+from ..pipeline.models import SkipStep
 from ..server import CodeforcesBridgeServer
 
 logger = logging.getLogger("cf_bridge.gui")
@@ -73,7 +74,14 @@ class BridgeRuntime:
                     on_success(res)
 
                 tk_root.after(0, _deliver_ok)
-            except (BridgeError, ValueError, OSError, RuntimeError, LookupError) as exc:
+            except (
+                BridgeError,
+                SkipStep,
+                ValueError,
+                OSError,
+                RuntimeError,
+                LookupError,
+            ) as exc:
 
                 def _deliver_err(captured: Exception = exc) -> None:
                     on_error(captured)

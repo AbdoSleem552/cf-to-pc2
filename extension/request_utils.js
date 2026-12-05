@@ -239,6 +239,18 @@
     return "form";
   }
 
+  function extractCustomReferer(headers) {
+    if (!isPlainObject(headers)) {
+      return null;
+    }
+    const raw = getHeaderValue(headers, "referer");
+    if (typeof raw !== "string") {
+      return null;
+    }
+    const trimmed = raw.trim();
+    return isAllowedCodeforcesUrl(trimmed) ? trimmed : null;
+  }
+
   function prepareFetchRequest(command, options = {}) {
     const method = String(command.method || "GET").trim().toUpperCase();
     if (!method) {
@@ -258,6 +270,8 @@
         }
       }
     }
+    // Referer is a forbidden Fetch header in JS; it is applied via DNR session rules when provided.
+    deleteHeaderCaseInsensitive(headers, "referer");
 
     const timeoutMs =
       typeof command.timeout_ms === "number" && command.timeout_ms > 0
@@ -522,6 +536,7 @@
     isAllowedCodeforcesUrl,
     resolveEndpointUrl,
     appendQueryParams,
+    extractCustomReferer,
     extractCsrfFromHtml,
     extractHandleFromHtml,
     prepareFetchRequest,

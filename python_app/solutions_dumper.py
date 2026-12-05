@@ -3,22 +3,31 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import json
+import logging
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+logger = logging.getLogger("cf_bridge.solutions")
+_EXPECTED_EXTENSION_VERSION = "1.1.0"
+
 from .cf_parser import (
+    CF_BASE_URL,
     VERDICT_TO_BUCKET,
     DetectedContest,
     ParsedTarget,
     SubmissionCandidate,
+    extract_status_submission_ids,
+    is_cloudflare_or_login_wall,
     is_valid_submission_source,
     language_to_extension,
     parse_status_page_html,
     parse_submission_source_html,
 )
 from .dumper import PipelineStep, ProblemContext, SkipStep
+from .models import ExtensionResponse
 from .server import CodeforcesBridgeServer
 
 TARGET_BUCKETS: tuple[str, ...] = ("AC", "WA", "TLE", "RE")
@@ -71,33 +80,128 @@ def _candidate_priority(cand: SubmissionCandidate) -> tuple[int, int, int]:
     return (passed_rank, lang_rank, -cand.passed_test_count)
 
 
+def _submit_source_endpoints(base_path: str) -> list[str]:
+    """Return AJAX submitSource endpoint(s), prioritizing `/group/<id>/data/submitSource`."""
+    group_match = re.match(r"^(/group/[A-Za-z0-9]+)(?:/|$)", base_path.strip())
+    if group_match:
+        return [f"{group_match.group(1)}/data/submitSource", "/data/submitSource"]
+    return ["/data/submitSource"]
+
+
+def _parse_api_json(resp: ExtensionResponse) -> dict[str, Any] | None:
+    if isinstance(resp.json, dict):
+        return resp.json
+    raw = resp.body.lstrip()
+    if raw.startswith("{"):
+        try:
+            parsed = json.loads(resp.body)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def _parse_contest_status_rows(
+    rows: list[Any], contest: DetectedContest, seen_ids: set[int]
+) -> list[SubmissionCandidate]:
+    """Convert Codeforces `contest.status` API objects into `SubmissionCandidate`s."""
+    contest_url = contest.url or f"{CF_BASE_URL}{contest.base_path}"
+    out: list[SubmissionCandidate] = []
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        verdict = str(item.get("verdict") or "")
+        bucket = VERDICT_TO_BUCKET.get(verdict)
+        if bucket is None:
+            continue
+        sub_id = int(item.get("id") or 0)
+        if sub_id <= 0 or sub_id in seen_ids:
+            continue
+        prob_obj = item.get("problem") or {}
+        prob_idx = str(prob_obj.get("index") or "").strip()
+        if not prob_idx:
+            continue
+        author_obj = item.get("author") or {}
+        members = author_obj.get("members") or []
+        author = (
+            str(members[0].get("handle") or "")
+            if members
+            else str(author_obj.get("teamName") or "")
+        )
+        seen_ids.add(sub_id)
+        out.append(
+            SubmissionCandidate(
+                submission_id=sub_id,
+                problem_index=prob_idx,
+                verdict=verdict,
+                bucket=bucket,
+                language=str(item.get("programmingLanguage") or ""),
+                author=author,
+                time_ms=item.get("timeConsumedMillis"),
+                memory_bytes=item.get("memoryConsumedBytes"),
+                passed_test_count=int(item.get("passedTestCount") or 0),
+                url=f"{contest_url}/submission/{sub_id}",
+            )
+        )
+    return out
+
+
 class SolutionFetcher:
     """Fetches and dumps AC/WA/TLE/RE submissions for a contest or gym."""
 
     def __init__(self, server: CodeforcesBridgeServer) -> None:
         self.server = server
         self._contest_pool_cache: dict[tuple[str, int], list[SubmissionCandidate]] = {}
+        self._contest_pool_from_api: dict[tuple[str, int], bool] = {}
+
+    def invalidate_contest_cache(self, contest: DetectedContest) -> None:
+        """Clear any in-memory submission pool cached for `contest`."""
+        cache_key = (contest.base_path, contest.contest_id)
+        self._contest_pool_cache.pop(cache_key, None)
+        self._contest_pool_from_api.pop(cache_key, None)
 
     async def get_contest_candidates(
         self,
         contest: DetectedContest,
         target: ParsedTarget,
         *,
+        problem_index: str | None = None,
+        force_refresh: bool = False,
         max_status_pages: int = 6,
         on_log: Callable[[str], None] | None = None,
     ) -> list[SubmissionCandidate]:
         cache_key = (contest.base_path, contest.contest_id)
-        if cache_key in self._contest_pool_cache:
-            return self._contest_pool_cache[cache_key]
+        if not force_refresh and cache_key in self._contest_pool_cache:
+            cached = self._contest_pool_cache[cache_key]
+            from_api = self._contest_pool_from_api.get(cache_key, False)
+            idx_norm = problem_index.strip().upper() if problem_index else ""
+            has_problem = not idx_norm or any(
+                c.problem_index.strip().upper() == idx_norm for c in cached
+            )
+            if cached and (from_api or has_problem):
+                return cached
 
         def log(msg: str) -> None:
+            logger.info("%s", msg)
             if on_log:
                 on_log(msg)
 
         candidates: list[SubmissionCandidate] = []
         seen_ids: set[int] = set()
+        api_succeeded = False
 
-        # 1. Fast Codeforces API lookup (works for public contests and many gyms).
+        # 1. Fast Codeforces API lookup (for group contests, requires manager role
+        # and the group standings referer when calling /api/contest.status).
+        contest_url = contest.url or (
+            f"{CF_BASE_URL}{contest.base_path}" if contest.base_path.startswith("/") else ""
+        )
+        api_headers: dict[str, str] = {"Accept": "*/*"}
+        if contest.kind == "group" and contest_url:
+            api_headers["Referer"] = f"{contest_url.rstrip('/')}/standings/groupmates/true"
+        elif contest_url:
+            api_headers["Referer"] = contest_url
+
         log(f"Querying /api/contest.status for {contest.kind} #{contest.contest_id}...")
         api_resp = await self.server.get(
             "/api/contest.status",
@@ -106,68 +210,122 @@ class SolutionFetcher:
                 "from": "1",
                 "count": "5000",
             },
+            headers=api_headers,
+            timeout_ms=60000,
         )
+        api_json = _parse_api_json(api_resp)
         if (
             api_resp.ok
-            and isinstance(api_resp.json, dict)
-            and api_resp.json.get("status") == "OK"
+            and isinstance(api_json, dict)
+            and api_json.get("status") == "OK"
         ):
-            rows = api_resp.json.get("result") or []
-            for item in rows:
-                verdict = str(item.get("verdict") or "")
-                bucket = VERDICT_TO_BUCKET.get(verdict)
-                if bucket is None:
-                    continue
-                sub_id = int(item.get("id") or 0)
-                if sub_id <= 0 or sub_id in seen_ids:
-                    continue
-                prob_obj = item.get("problem") or {}
-                prob_idx = str(prob_obj.get("index") or "").strip()
-                if not prob_idx:
-                    continue
-                members = (item.get("author") or {}).get("members") or []
-                author = str(members[0].get("handle") or "") if members else ""
-                seen_ids.add(sub_id)
-                candidates.append(
-                    SubmissionCandidate(
-                        submission_id=sub_id,
-                        problem_index=prob_idx,
-                        verdict=verdict,
-                        bucket=bucket,
-                        language=str(item.get("programmingLanguage") or ""),
-                        author=author,
-                        time_ms=item.get("timeConsumedMillis"),
-                        memory_bytes=item.get("memoryConsumedBytes"),
-                        passed_test_count=int(item.get("passedTestCount") or 0),
-                        url=f"{contest.url}/submission/{sub_id}",
-                    )
+            api_succeeded = True
+            rows = api_json.get("result") or []
+            candidates.extend(_parse_contest_status_rows(rows, contest, seen_ids))
+            log(f"Found {len(candidates)} candidate submission(s) via CF API ({len(rows)} row(s)).")
+        else:
+            comment = (
+                str(api_json.get("comment") or "").strip()
+                if isinstance(api_json, dict)
+                else ""
+            )
+            detail = (
+                comment
+                or api_resp.error
+                or api_resp.status_text
+                or "unexpected response"
+            )
+            log(
+                f"/api/contest.status unavailable "
+                f"(HTTP {api_resp.status}, via {api_resp.executed_in}): {detail}"
+            )
+            client_info = self.server.status_dict().get("client_info") or {}
+            ext_ver = str(client_info.get("version") or "")
+            if ext_ver and ext_ver != _EXPECTED_EXTENSION_VERSION:
+                log(
+                    f"Extension v{ext_ver} connected (expected v{_EXPECTED_EXTENSION_VERSION}); "
+                    "reload the unpacked extension in Chrome/Edge to enable Referer injection."
                 )
-            log(f"Found {len(candidates)} candidate submission(s) via CF API.")
-
-        # 2. HTML status fallback / supplement (essential for private gyms or group contests).
-        if not candidates:
-            for page in range(1, max(1, max_status_pages) + 1):
-                status_path = (
-                    f"{contest.base_path}/status"
-                    if page == 1
-                    else f"{contest.base_path}/status/page/{page}"
+            if contest.kind == "group":
+                log(
+                    "Note: /api/contest.status for group contests requires manager access "
+                    "in the group and an active Codeforces login in your browser."
                 )
-                log(f"Scanning HTML status page {page}: {status_path}...")
-                page_resp = await self.server.get(status_path)
-                if not page_resp.ok or not page_resp.body:
-                    break
-                parsed = parse_status_page_html(page_resp.body, target)
-                new_count = 0
-                for cand in parsed:
-                    if cand.submission_id not in seen_ids:
-                        seen_ids.add(cand.submission_id)
-                        candidates.append(cand)
-                        new_count += 1
-                if new_count == 0:
-                    break
 
-        self._contest_pool_cache[cache_key] = candidates
+        # 2. HTML status fallback when /api/contest.status is unavailable.
+        if not api_succeeded:
+            idx_clean = problem_index.strip() if problem_index else ""
+            raw_total = 0
+            if idx_clean:
+                prob_cands, raw_total = await self._scan_html_status_pages(
+                    f"{contest.base_path}/status/{idx_clean}",
+                    target,
+                    seen_ids,
+                    max_status_pages,
+                    log,
+                )
+                candidates.extend(prob_cands)
+            if not idx_clean or raw_total == 0:
+                gen_cands, _ = await self._scan_html_status_pages(
+                    f"{contest.base_path}/status",
+                    target,
+                    seen_ids,
+                    max_status_pages,
+                    log,
+                )
+                candidates.extend(gen_cands)
+
+        if api_succeeded:
+            if candidates:
+                self._contest_pool_cache[cache_key] = candidates
+                self._contest_pool_from_api[cache_key] = True
+            else:
+                self.invalidate_contest_cache(contest)
+        elif candidates:
+            existing = list(self._contest_pool_cache.get(cache_key) or [])
+            by_id = {c.submission_id: c for c in existing}
+            for cand in candidates:
+                by_id[cand.submission_id] = cand
+            self._contest_pool_cache[cache_key] = list(by_id.values())
+            self._contest_pool_from_api[cache_key] = False
+        elif cache_key not in self._contest_pool_cache:
+            self.invalidate_contest_cache(contest)
         return candidates
+
+    async def _scan_html_status_pages(
+        self,
+        base_status_path: str,
+        target: ParsedTarget,
+        seen_ids: set[int],
+        max_status_pages: int,
+        log: Callable[[str], None],
+    ) -> tuple[list[SubmissionCandidate], int]:
+        collected: list[SubmissionCandidate] = []
+        seen_raw_ids: set[int] = set()
+        for page in range(1, max(1, max_status_pages) + 1):
+            status_path = (
+                base_status_path if page == 1 else f"{base_status_path}/page/{page}"
+            )
+            log(f"Scanning HTML status page {page}: {status_path}...")
+            page_resp = await self.server.get(status_path)
+            if not page_resp.ok or not page_resp.body:
+                break
+            wall = is_cloudflare_or_login_wall(page_resp.body, page_resp.status)
+            if wall:
+                log(wall)
+                break
+            raw_ids = extract_status_submission_ids(page_resp.body)
+            if raw_ids and all(rid in seen_raw_ids for rid in raw_ids):
+                break
+            seen_raw_ids.update(raw_ids)
+            parsed = parse_status_page_html(page_resp.body, target)
+            if not raw_ids and not parsed:
+                break
+            for cand in parsed:
+                if cand.submission_id not in seen_ids:
+                    seen_ids.add(cand.submission_id)
+                    collected.append(cand)
+        return collected, len(seen_raw_ids)
 
     def select_problem_candidates(
         self,
@@ -191,45 +349,84 @@ class SolutionFetcher:
 
         return grouped
 
+    async def _request_with_backoff(
+        self,
+        method: str,
+        endpoint: str,
+        *,
+        data: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        data_type: str = "auto",
+        include_csrf: bool = False,
+        timeout_ms: int = 15000,
+    ) -> ExtensionResponse:
+        resp = await self.server.request(
+            endpoint,
+            method=method,
+            data=data,
+            headers=headers,
+            data_type=data_type,
+            include_csrf=include_csrf,
+            timeout_ms=timeout_ms,
+        )
+        if resp.status in {429, 503}:
+            await asyncio.sleep(1.5)
+            resp = await self.server.request(
+                endpoint,
+                method=method,
+                data=data,
+                headers=headers,
+                data_type=data_type,
+                include_csrf=include_csrf,
+                timeout_ms=timeout_ms,
+            )
+        return resp
+
     async def fetch_submission_source(
         self,
         base_path: str,
         candidate: SubmissionCandidate,
     ) -> str | None:
-        # 1. Try fast AJAX endpoint with CSRF token.
-        ajax_resp = await self.server.post(
-            "/data/submitSource",
-            data={"submissionId": str(candidate.submission_id)},
-            data_type="form",
-            include_csrf=True,
-            timeout_ms=15000,
+        base_clean = base_path.rstrip("/")
+        prob_suffix = f"/{candidate.problem_index.strip()}" if candidate.problem_index.strip() else ""
+        status_ref = (
+            f"{CF_BASE_URL}{base_clean}/status{prob_suffix}"
+            if base_clean.startswith("/")
+            else CF_BASE_URL
         )
-        if ajax_resp.status in {429, 503}:
-            await asyncio.sleep(1.5)
-            ajax_resp = await self.server.post(
-                "/data/submitSource",
+        ajax_headers = {
+            "Referer": status_ref,
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "X-Requested-With": "XMLHttpRequest",
+        }
+        # 1. Try fast AJAX endpoint with CSRF token (group path first for group contests).
+        for endpoint in _submit_source_endpoints(base_clean):
+            ajax_resp = await self._request_with_backoff(
+                "POST",
+                endpoint,
                 data={"submissionId": str(candidate.submission_id)},
+                headers=ajax_headers,
                 data_type="form",
                 include_csrf=True,
                 timeout_ms=15000,
             )
-        if (
-            ajax_resp.ok
-            and isinstance(ajax_resp.json, dict)
-            and isinstance(ajax_resp.json.get("source"), str)
-        ):
-            normalized = (
-                ajax_resp.json["source"].replace("\r\n", "\n").replace("\r", "\n")
-            )
-            if is_valid_submission_source(normalized):
-                return normalized
+            ajax_json = _parse_api_json(ajax_resp)
+            if (
+                ajax_resp.ok
+                and isinstance(ajax_json, dict)
+                and isinstance(ajax_json.get("source"), str)
+            ):
+                normalized = (
+                    ajax_json["source"].replace("\r\n", "\n").replace("\r", "\n")
+                )
+                if is_valid_submission_source(normalized):
+                    return normalized
 
         # 2. Fallback to full submission HTML page.
-        sub_path = f"{base_path}/submission/{candidate.submission_id}"
-        html_resp = await self.server.get(sub_path, timeout_ms=15000)
-        if html_resp.status in {429, 503}:
-            await asyncio.sleep(1.5)
-            html_resp = await self.server.get(sub_path, timeout_ms=15000)
+        sub_path = f"{base_clean}/submission/{candidate.submission_id}"
+        html_resp = await self._request_with_backoff(
+            "GET", sub_path, headers={"Referer": status_ref}, timeout_ms=15000
+        )
         if html_resp.ok and html_resp.body:
             return parse_submission_source_html(html_resp.body)
         return None
@@ -242,6 +439,7 @@ class SolutionFetcher:
         problem_dir: Path,
         *,
         config: SolutionDumpConfig | None = None,
+        force_refresh: bool = False,
         on_log: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         cfg = config or SolutionDumpConfig()
@@ -253,6 +451,8 @@ class SolutionFetcher:
         pool = await self.get_contest_candidates(
             contest,
             target,
+            problem_index=problem_index,
+            force_refresh=force_refresh,
             max_status_pages=cfg.max_status_pages,
             on_log=log,
         )

@@ -18,6 +18,96 @@ let heartbeatTimer = null;
 let connectGeneration = 0;
 let recentLogs = [];
 let initPromise = null;
+let dnrRuleCounter = 1000;
+
+function allocateDnrRuleId() {
+  dnrRuleCounter = dnrRuleCounter >= 29000 ? 1000 : dnrRuleCounter + 1;
+  return dnrRuleCounter;
+}
+
+function getTabPreferenceScore(tab, preferredUrl) {
+  let score = 0;
+  if (tab.active) score += 10;
+  if (tab.status === "complete") score += 5;
+  if (!preferredUrl || !tab.url) {
+    return score;
+  }
+  try {
+    const pref = new URL(preferredUrl);
+    const tabUrl = new URL(tab.url);
+    const prefPath = pref.pathname.replace(/\/+$/, "");
+    const tabPath = tabUrl.pathname.replace(/\/+$/, "");
+    if (prefPath && tabPath === prefPath) {
+      score += 100;
+    } else {
+      const contestMatch = prefPath.match(/^(\/group\/[A-Za-z0-9]+\/contest\/\d+|\/(?:contest|gym)\/\d+)/);
+      if (contestMatch && tabPath.startsWith(contestMatch[1])) {
+        score += 60;
+      } else {
+        const groupMatch = prefPath.match(/^(\/group\/[A-Za-z0-9]+)/);
+        if (groupMatch && tabPath.startsWith(groupMatch[1])) {
+          score += 30;
+        }
+      }
+    }
+  } catch {
+    // Ignore malformed URLs during tab scoring
+  }
+  return score;
+}
+
+async function withTemporaryRefererRule(targetUrl, customReferer, fn) {
+  if (
+    !customReferer ||
+    typeof chrome === "undefined" ||
+    !chrome.declarativeNetRequest ||
+    typeof chrome.declarativeNetRequest.updateSessionRules !== "function"
+  ) {
+    return await fn();
+  }
+  const ruleId = allocateDnrRuleId();
+  let filterPrefix = String(targetUrl || "").split("#")[0].split("?")[0];
+  try {
+    const parsedTarget = new URL(targetUrl);
+    filterPrefix = `${parsedTarget.origin}${parsedTarget.pathname}`;
+  } catch {
+    // Keep stripped fallback prefix
+  }
+  let ruleInstalled = false;
+  try {
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: [ruleId],
+      addRules: [
+        {
+          id: ruleId,
+          priority: 1,
+          action: {
+            type: "modifyHeaders",
+            requestHeaders: [
+              { header: "Referer", operation: "set", value: customReferer },
+            ],
+          },
+          condition: {
+            urlFilter: `|${filterPrefix}*`,
+            resourceTypes: ["xmlhttprequest", "other"],
+          },
+        },
+      ],
+    });
+    ruleInstalled = true;
+  } catch {
+    ruleInstalled = false;
+  }
+  try {
+    return await fn();
+  } finally {
+    if (ruleInstalled) {
+      await chrome.declarativeNetRequest
+        .updateSessionRules({ removeRuleIds: [ruleId] })
+        .catch(() => {});
+    }
+  }
+}
 
 function updateBadge() {
   if (connectionState === "connected") {
@@ -168,7 +258,7 @@ async function ensureTabContentScript(tabId) {
   return await chrome.tabs.sendMessage(tabId, { type: "PING" });
 }
 
-async function findSameOriginTab(targetOrigin) {
+async function findSameOriginTab(targetOrigin, preferredUrl = null) {
   const tabs = await getCodeforcesTabs();
   const sameOriginTabs = tabs.filter((tab) => {
     if (!tab.url) return false;
@@ -184,11 +274,11 @@ async function findSameOriginTab(targetOrigin) {
   }
 
   sameOriginTabs.sort((a, b) => {
-    if (Boolean(a.active) !== Boolean(b.active)) {
-      return a.active ? -1 : 1;
-    }
-    if ((a.status === "complete") !== (b.status === "complete")) {
-      return a.status === "complete" ? -1 : 1;
+    const scoreDiff =
+      getTabPreferenceScore(b, preferredUrl) -
+      getTabPreferenceScore(a, preferredUrl);
+    if (scoreDiff !== 0) {
+      return scoreDiff;
     }
     return (b.lastAccessed || 0) - (a.lastAccessed || 0);
   });
@@ -277,7 +367,10 @@ async function handleBridgeRequest(msg) {
 
   let targetUrl;
   try {
-    targetUrl = CFBridgeUtils.resolveEndpointUrl(command.endpoint);
+    targetUrl = CFBridgeUtils.appendQueryParams(
+      CFBridgeUtils.resolveEndpointUrl(command.endpoint),
+      command.params
+    );
   } catch (err) {
     const errResult = {
       ok: false,
@@ -306,55 +399,62 @@ async function handleBridgeRequest(msg) {
   }
 
   const targetOrigin = new URL(targetUrl).origin;
-  let result = null;
+  const customReferer = CFBridgeUtils.extractCustomReferer(command.headers);
+  const preferredUrl = customReferer || targetUrl;
 
-  if (command.context !== "background") {
-    const tab = await findSameOriginTab(targetOrigin);
-    if (tab) {
-      try {
-        result = await chrome.tabs.sendMessage(tab.id, {
-          type: "EXECUTE_REQUEST",
-          command,
-        });
-      } catch {
-        result = null;
+  const result = await withTemporaryRefererRule(targetUrl, customReferer, async () => {
+    let innerResult = null;
+
+    if (command.context !== "background") {
+      const tab = await findSameOriginTab(targetOrigin, preferredUrl);
+      if (tab) {
+        try {
+          innerResult = await chrome.tabs.sendMessage(tab.id, {
+            type: "EXECUTE_REQUEST",
+            command,
+          });
+        } catch {
+          innerResult = null;
+        }
+      } else if (command.require_tab) {
+        innerResult = {
+          ok: false,
+          status: 0,
+          status_text: "",
+          url: targetUrl,
+          redirected: false,
+          headers: {},
+          body: "",
+          body_encoding: "utf-8",
+          json: null,
+          executed_in: "none",
+          error: `No open Codeforces tab found for ${targetOrigin} and require_tab=true.`,
+        };
       }
-    } else if (command.require_tab) {
-      result = {
-        ok: false,
-        status: 0,
-        status_text: "",
-        url: targetUrl,
-        redirected: false,
-        headers: {},
-        body: "",
-        body_encoding: "utf-8",
-        json: null,
-        executed_in: "none",
-        error: `No open Codeforces tab found for ${targetOrigin} and require_tab=true.`,
-      };
-    }
-  }
-
-  if (!result) {
-    const needsCsrf =
-      command.include_csrf ||
-      (command.data &&
-        typeof command.data === "object" &&
-        command.data.csrf_token === "__AUTO__");
-
-    let csrfToken = null;
-    if (needsCsrf) {
-      const info = await fetchCsrfFromBackground(targetOrigin);
-      csrfToken = info.csrf_token;
     }
 
-    result = await CFBridgeUtils.executeFetch(command, {
-      baseOrigin: targetOrigin,
-      csrfToken,
-      executedIn: "background",
-    });
-  }
+    if (!innerResult) {
+      const needsCsrf =
+        command.include_csrf ||
+        (command.data &&
+          typeof command.data === "object" &&
+          command.data.csrf_token === "__AUTO__");
+
+      let csrfToken = null;
+      if (needsCsrf) {
+        const info = await fetchCsrfFromBackground(targetOrigin);
+        csrfToken = info.csrf_token;
+      }
+
+      innerResult = await CFBridgeUtils.executeFetch(command, {
+        baseOrigin: targetOrigin,
+        csrfToken,
+        executedIn: "background",
+      });
+    }
+
+    return innerResult;
+  });
 
   await appendLog({
     ts: startedAt,
@@ -431,7 +531,7 @@ async function connectWebSocket(force = false) {
     sendWsJson({
       type: "hello",
       client: "codeforces-python-bridge",
-      version: "1.0.0",
+      version: "1.1.0",
     });
 
     heartbeatTimer = setInterval(() => {

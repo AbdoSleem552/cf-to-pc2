@@ -13,6 +13,7 @@ from .models import (
 )
 from .statement_parser import parse_contest_list_page, parse_problems_statements_html
 from .status_parser import (
+    extract_status_submission_ids,
     parse_status_page_html,
     parse_submission_source_html,
     verdict_text_to_code,
@@ -28,6 +29,7 @@ __all__ = [
     "ParsedTarget",
     "SampleTest",
     "SubmissionCandidate",
+    "extract_status_submission_ids",
     "is_cloudflare_or_login_wall",
     "is_valid_submission_source",
     "language_to_extension",
