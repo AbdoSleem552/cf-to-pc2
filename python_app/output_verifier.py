@@ -11,10 +11,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from pc2_bridge import SubmissionSpec, extension_to_pc2_language, run_solutions_in_pc2
+from pc2_bridge import (
+    SubmissionSpec,
+    extension_to_pc2_language,
+    run_interactive_in_pc2,
+    run_solutions_in_pc2,
+)
 
+from .cf_parser import is_valid_submission_source
 from .config import load_config
-from .dumper import GraphTransition, PipelineStep, ProblemContext, SkipStep
+from .dumper import (
+    GraphTransition,
+    PipelineStep,
+    ProblemContext,
+    SkipStep,
+    is_interactive_problem_dir,
+)
 
 SUPPORTED_PC2_EXTENSIONS = {".cpp", ".cc", ".cxx", ".c++", ".c", ".py", ".java"}
 
@@ -101,6 +113,15 @@ def resolve_problem_verification_mode(
     return ("standard", None, False)
 
 
+def _is_valid_runnable_solution(path: Path) -> bool:
+    if not path.is_file() or path.suffix.lower() not in SUPPORTED_PC2_EXTENSIONS:
+        return False
+    try:
+        return is_valid_submission_source(path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return False
+
+
 def find_solutions_by_bucket(
     problem_dir: Path,
     bucket: str,
@@ -125,11 +146,7 @@ def find_solutions_by_bucket(
                     continue
                 rel = str(item.get("file") or "")
                 candidate = (problem_dir / "solutions" / rel).resolve()
-                if (
-                    candidate.is_file()
-                    and candidate.suffix.lower() in SUPPORTED_PC2_EXTENSIONS
-                    and candidate not in seen
-                ):
+                if _is_valid_runnable_solution(candidate) and candidate not in seen:
                     seen.add(candidate)
                     ordered.append(candidate)
         except (OSError, json.JSONDecodeError):
@@ -137,11 +154,7 @@ def find_solutions_by_bucket(
 
     for path in sorted(bucket_dir.iterdir()):
         resolved = path.resolve()
-        if (
-            resolved.is_file()
-            and resolved.suffix.lower() in SUPPORTED_PC2_EXTENSIONS
-            and resolved not in seen
-        ):
+        if _is_valid_runnable_solution(resolved) and resolved not in seen:
             seen.add(resolved)
             ordered.append(resolved)
 
@@ -621,7 +634,12 @@ def make_run_ac_pc2_pipeline_step(
         ctx.emit_chat("step", summary, step_label="Run AC (PC^2)", force_emit=True)
         return summary
 
-    return PipelineStep("run_ac_pc2", "Run AC (PC^2)", _step_run_ac_pc2)
+    return PipelineStep(
+        "run_ac_pc2",
+        "Run AC (PC^2)",
+        _step_run_ac_pc2,
+        branch="standard",
+    )
 
 
 def make_verify_outputs_pipeline_step(
@@ -654,7 +672,12 @@ def make_verify_outputs_pipeline_step(
         ctx.emit_chat("step", summary, step_label="Verify Outputs", force_emit=True)
         return summary
 
-    return PipelineStep("verify_outputs", "Verify Outputs", _step_verify_outputs)
+    return PipelineStep(
+        "verify_outputs",
+        "Verify Outputs",
+        _step_verify_outputs,
+        branch="standard",
+    )
 
 
 @dataclass(frozen=True)
@@ -941,6 +964,7 @@ def make_check_bucket_pipeline_step(
         spec.step_label,
         _step_check_bucket,
         cycle_targets=("generate_tests",),
+        branch="standard",
     )
 
 
@@ -966,3 +990,362 @@ def make_check_re_pipeline_step(
     return make_check_bucket_pipeline_step(
         "RE", max_solutions=max_solutions, pc2_dir=pc2_dir
     )
+
+
+async def _run_interactive_bucket_check(
+    problem_dir: Path,
+    buckets: tuple[str, ...],
+    *,
+    expect_ac: bool,
+    out_subdir: str,
+    summary_filename: str,
+    max_per_bucket: int | None = None,
+    pc2_dir: Path | None = None,
+    on_log: Callable[[str], None] | None = None,
+    on_warning: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    inputs_dir = problem_dir / "inputs"
+    in_files = sorted(inputs_dir.glob("*.in")) if inputs_dir.is_dir() else []
+    if not in_files:
+        raise SkipStep("No generated inputs in inputs/")
+
+    validator_path = problem_dir / "interactive" / "validator.py"
+    if not validator_path.is_file():
+        raise SkipStep("Missing interactive/validator.py (run Interactive Setup first)")
+
+    tagged_files: list[tuple[str, Path]] = []
+    for bucket in buckets:
+        for path in find_solutions_by_bucket(
+            problem_dir, bucket, max_solutions=max_per_bucket
+        ):
+            tagged_files.append((bucket, path))
+    if not tagged_files:
+        b_str = "/".join(buckets)
+        raise SkipStep(f"No runnable solutions found in solutions/{{{b_str}}}/")
+
+    cfg = load_config()
+    effective_pc2 = pc2_dir or (Path(cfg.pc2_dir) if cfg.pc2_dir else None)
+    timeout_sec = parse_time_limit_seconds(problem_dir, default_sec=5)
+
+    specs = [
+        SubmissionSpec(path=p, language=extension_to_pc2_language(p))
+        for _bucket, p in tagged_files
+    ]
+    inter_dir = problem_dir / "interactive"
+    run_out_dir = inter_dir / out_subdir
+    cdp_dir = inter_dir / "cdp" / "config"
+
+    results = await asyncio.to_thread(
+        run_interactive_in_pc2,
+        inputs_dir,
+        specs,
+        validator_path,
+        output_dir=run_out_dir,
+        pc2_dir=effective_pc2,
+        cdp_dir=cdp_dir,
+        timeout_sec=timeout_sec,
+        on_log=on_log,
+    )
+
+    warnings: list[dict[str, Any]] = []
+    summary_items: list[dict[str, Any]] = []
+    saved_files: list[str] = []
+    matched_count = 0
+    unexpected_ac_count = 0
+
+    def warn(msg: str) -> None:
+        if on_warning:
+            on_warning(msg)
+
+    for (bucket, sol_path), res in zip(tagged_files, results, strict=True):
+        sol_name = sol_path.name
+        sol_stem = sol_path.stem
+        rel_sub = f"solutions/{bucket}/{sol_name}"
+        verdict_line = res.verdict_line
+        actual = classify_pc2_verdict(verdict_line)
+        j_msg = str(getattr(res, "judge_message", "") or "").strip()
+
+        if res.output_dir is not None:
+            for tc_stem, tc_path in sorted(res.testcase_outputs.items()):
+                _ = tc_path
+                saved_files.append(f"interactive/{out_subdir}/{sol_stem}/{tc_stem}.interaction.log")
+            if (res.output_dir / "verdict.txt").is_file():
+                saved_files.append(f"interactive/{out_subdir}/{sol_stem}/verdict.txt")
+            if (res.output_dir / "judgemessage.txt").is_file():
+                saved_files.append(f"interactive/{out_subdir}/{sol_stem}/judgemessage.txt")
+
+        if expect_ac:
+            matched = actual == "AC"
+            status = "matched" if matched else "ac_failed"
+            if matched:
+                matched_count += 1
+            else:
+                msg = (
+                    f"[WARNING] Interactive AC solution {sol_name} failed ({actual}: {verdict_line})"
+                    + (f" | {j_msg}" if j_msg else "")
+                )
+                warnings.append(
+                    {
+                        "bucket": bucket,
+                        "solution": sol_name,
+                        "actual_verdict": actual,
+                        "verdict_line": verdict_line,
+                        "judge_message": j_msg,
+                        "message": msg,
+                    }
+                )
+                warn(msg)
+        else:
+            matched = actual in _NON_AC_REJECTION_VERDICTS
+            if matched:
+                matched_count += 1
+                status = "matched" if actual == bucket else "rejected_non_ac"
+                if actual != bucket and on_log:
+                    on_log(
+                        f"[OK] Interactive {bucket} solution {sol_name}: rejected as {actual} (non-AC is valid)"
+                    )
+            elif actual == "AC":
+                unexpected_ac_count += 1
+                status = "unexpected_ac"
+                msg = (
+                    f"[WARNING] Interactive {bucket} solution {sol_name} passed validator with exit 42 (Yes)!"
+                    + (f" | {j_msg}" if j_msg else "")
+                )
+                warnings.append(
+                    {
+                        "bucket": bucket,
+                        "solution": sol_name,
+                        "reason": "unexpected_ac",
+                        "actual_verdict": actual,
+                        "verdict_line": verdict_line,
+                        "judge_message": j_msg,
+                        "message": msg,
+                    }
+                )
+                warn(msg)
+            else:
+                status = "verdict_mismatch"
+                ce = str(res.compile_error or "").strip()
+                note = j_msg or (_preview_text(ce, 120) if ce else "")
+                msg = (
+                    f"[WARNING] Interactive {bucket} solution {sol_name} finished with {actual} "
+                    f"({verdict_line})" + (f" | {note}" if note else "")
+                )
+                warnings.append(
+                    {
+                        "bucket": bucket,
+                        "solution": sol_name,
+                        "reason": "verdict_mismatch",
+                        "actual_verdict": actual,
+                        "verdict_line": verdict_line,
+                        "judge_message": j_msg,
+                        "message": msg,
+                    }
+                )
+                warn(msg)
+
+        summary_items.append(
+            {
+                "bucket": bucket,
+                "solution": sol_name,
+                "stem": sol_stem,
+                "rel_path": rel_sub,
+                "language": res.language,
+                "run_id": res.run_id,
+                "verdict_line": verdict_line,
+                "actual_verdict": actual,
+                "matched": matched,
+                "status": status,
+                "judge_message": j_msg,
+                "compile_error": res.compile_error,
+            }
+        )
+
+    payload: dict[str, Any] = {
+        "updated_at": dt.datetime.now().astimezone().isoformat(),
+        "expect_ac": expect_ac,
+        "input_count": len(in_files),
+        "checked_count": len(summary_items),
+        "matched_count": matched_count,
+        "unexpected_ac_count": unexpected_ac_count,
+        "warning_count": len(warnings),
+        "warnings": warnings,
+        "solutions": summary_items,
+    }
+    summary_path = inter_dir / summary_filename
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
+    summary_path.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    saved_files.append(f"interactive/{summary_filename}")
+    payload["summary_path"] = str(summary_path)
+    payload["saved_files"] = saved_files
+    return payload
+
+
+async def test_interactive_ac_for_problem(
+    problem_dir: Path,
+    *,
+    max_ac: int = 4,
+    pc2_dir: Path | None = None,
+    on_log: Callable[[str], None] | None = None,
+    on_warning: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Run dumped AC solutions against `interactive/validator.py` (expect exit 42)."""
+    return await _run_interactive_bucket_check(
+        problem_dir,
+        ("AC",),
+        expect_ac=True,
+        out_subdir="ac_runs",
+        summary_filename="ac_summary.json",
+        max_per_bucket=max(1, min(4, int(max_ac))),
+        pc2_dir=pc2_dir,
+        on_log=on_log,
+        on_warning=on_warning,
+    )
+
+
+async def test_interactive_wrong_for_problem(
+    problem_dir: Path,
+    *,
+    max_per_bucket: int | None = None,
+    pc2_dir: Path | None = None,
+    on_log: Callable[[str], None] | None = None,
+    on_warning: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Run dumped WA/TLE/RE solutions against `interactive/validator.py` (expect non-AC)."""
+    return await _run_interactive_bucket_check(
+        problem_dir,
+        ("WA", "TLE", "RE"),
+        expect_ac=False,
+        out_subdir="wrong_runs",
+        summary_filename="wrong_summary.json",
+        max_per_bucket=max_per_bucket,
+        pc2_dir=pc2_dir,
+        on_log=on_log,
+        on_warning=on_warning,
+    )
+
+
+def make_interactive_test_ac_pipeline_step(
+    *, max_ac: int = 4, pc2_dir: Path | None = None
+) -> PipelineStep:
+    """Create a PipelineStep validating PC^2 interactive validator on AC solutions (exit 42)."""
+
+    async def _step(ctx: ProblemContext) -> str | GraphTransition:
+        res = await test_interactive_ac_for_problem(
+            ctx.problem_dir,
+            max_ac=max_ac,
+            pc2_dir=pc2_dir,
+            on_log=lambda m: ctx.emit_chat(
+                "tool", m, step_label="Test Interactive AC (PC^2)"
+            ),
+            on_warning=lambda w: ctx.emit_chat(
+                "retry", w, step_label="Test Interactive AC (PC^2)", force_emit=True
+            ),
+        )
+        for rel in res["saved_files"]:
+            if rel not in ctx.flow.saved_files:
+                ctx.flow.saved_files.append(rel)
+
+        matched = int(res["matched_count"])
+        total = int(res["checked_count"])
+        warn_cnt = int(res["warning_count"])
+        summary = (
+            f"{matched}/{total} AC passed, {warn_cnt} warning(s)"
+            if warn_cnt
+            else f"{matched}/{total} AC passed (exit 42)"
+        )
+        ctx.emit_chat(
+            "step", summary, step_label="Test Interactive AC (PC^2)", force_emit=True
+        )
+        failed = [s for s in (res.get("solutions") or []) if not s.get("matched")]
+        has_setup = any(s.key == "interactive_setup" for s in ctx.flow.steps)
+        if failed and has_setup and ctx.cycle_count < ctx.max_cycles:
+            names = ", ".join(str(x.get("solution") or "") for x in failed)
+            return GraphTransition(
+                detail=summary,
+                jump_to="interactive_setup",
+                reason=f"AC failed interactive validator: {names}",
+                feedback={"mode": "ac_failed", "solutions": failed},
+            )
+        return summary
+
+    return PipelineStep(
+        "interactive_test_ac",
+        "Test Interactive AC (PC^2)",
+        _step,
+        cycle_targets=("interactive_setup",),
+        branch="interactive",
+    )
+
+
+def make_interactive_test_wrong_pipeline_step(
+    *, max_per_bucket: int | None = None, pc2_dir: Path | None = None
+) -> PipelineStep:
+    """Create a PipelineStep testing PC^2 interactive validator against WA/TLE/RE solutions."""
+
+    async def _step(ctx: ProblemContext) -> str | GraphTransition:
+        res = await test_interactive_wrong_for_problem(
+            ctx.problem_dir,
+            max_per_bucket=max_per_bucket,
+            pc2_dir=pc2_dir,
+            on_log=lambda m: ctx.emit_chat(
+                "tool", m, step_label="Test Interactive Wrong (PC^2)"
+            ),
+            on_warning=lambda w: ctx.emit_chat(
+                "retry", w, step_label="Test Interactive Wrong (PC^2)", force_emit=True
+            ),
+        )
+        for rel in res["saved_files"]:
+            if rel not in ctx.flow.saved_files:
+                ctx.flow.saved_files.append(rel)
+
+        matched = int(res["matched_count"])
+        total = int(res["checked_count"])
+        warn_cnt = int(res["warning_count"])
+        unexp_ac = int(res["unexpected_ac_count"])
+        summary = (
+            f"{matched}/{total} Wrong rejected, {warn_cnt} warning(s)"
+            + (f" ({unexp_ac} got 42!)" if unexp_ac else "")
+            if warn_cnt
+            else f"{matched}/{total} Wrong rejected"
+        )
+        ctx.emit_chat(
+            "step", summary, step_label="Test Interactive Wrong (PC^2)", force_emit=True
+        )
+        escaping = [
+            s
+            for s in (res.get("solutions") or [])
+            if s.get("status") == "unexpected_ac"
+        ]
+        has_setup = any(s.key == "interactive_setup" for s in ctx.flow.steps)
+        if escaping and has_setup and ctx.cycle_count < ctx.max_cycles:
+            names = ", ".join(str(x.get("solution") or "") for x in escaping)
+            return GraphTransition(
+                detail=summary,
+                jump_to="interactive_setup",
+                reason=f"Wrong solution(s) got exit 42: {names}",
+                feedback={"mode": "wrong_passed", "solutions": escaping},
+            )
+        return summary
+
+    return PipelineStep(
+        "interactive_test_wrong",
+        "Test Interactive Wrong (PC^2)",
+        _step,
+        cycle_targets=("interactive_setup",),
+        branch="interactive",
+    )
+
+
+def make_finish_pipeline_step() -> PipelineStep:
+    """Create the terminal End node where both standard and interactive branches converge."""
+
+    async def _step_finish(ctx: ProblemContext) -> str:
+        branch_lbl = (
+            "interactive" if is_interactive_problem_dir(ctx.problem_dir) else "standard"
+        )
+        return f"Completed ({branch_lbl} path)"
+
+    return PipelineStep("finish", "End", _step_finish, branch="")

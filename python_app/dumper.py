@@ -17,6 +17,7 @@ from .cf_parser import (
     DetectedProblem,
     ParsedTarget,
     is_cloudflare_or_login_wall,
+    is_valid_submission_source,
     parse_contest_input,
     parse_contest_list_page,
     parse_problems_statements_html,
@@ -296,6 +297,20 @@ class PipelineStep:
     label: str
     handler: Callable[[ProblemContext], Awaitable[str | GraphTransition]]
     cycle_targets: tuple[str, ...] = ()
+    branch: str = ""  # "" | "standard" | "interactive"
+
+
+def is_interactive_problem_dir(prob_dir: Path) -> bool:
+    """Return True when `problem_type.json` marks the problem as interactive."""
+    pt_file = prob_dir / "problem_type.json"
+    if not pt_file.is_file():
+        return False
+    try:
+        data = json.loads(pt_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    ptype = str(data.get("problem_type") or "").lower()
+    return bool(data.get("is_interactive")) or ptype == "interactive"
 
 
 def _is_cf_host_url(url: str) -> bool:
@@ -533,7 +548,7 @@ def _infer_disk_cache(prob_dir: Path, prob: DetectedProblem) -> dict[str, Any]:
             }
 
     manifest_file = prob_dir / "solutions" / "manifest.json"
-    if manifest_file.is_file():
+    if manifest_file.is_file() and _manifest_solutions_valid(prob_dir):
         saved_files.append("solutions/manifest.json")
         detail = "Cached on disk (solutions/)"
         try:
@@ -621,6 +636,40 @@ def _infer_disk_cache(prob_dir: Path, prob: DetectedProblem) -> dict[str, Any]:
         except (OSError, json.JSONDecodeError, TypeError, ValueError):
             pass
         steps[step_key] = {"status": "done", "detail": detail, "duration_ms": 0}
+
+    val_file = prob_dir / "interactive" / "validator.py"
+    igen_file = prob_dir / "interactive" / "generator.py"
+    if val_file.is_file() and igen_file.is_file() and inputs_dir.is_dir():
+        in_files = sorted(p.name for p in inputs_dir.glob("*.in") if p.is_file())
+        if in_files:
+            saved_files.extend(["interactive/generator.py", "interactive/validator.py"])
+            steps["interactive_setup"] = {
+                "status": "done",
+                "detail": f"Validator + {len(in_files)} interactive input(s)",
+                "duration_ms": 0,
+            }
+
+    for fname, step_key, prefix_lbl in (
+        ("ac_summary.json", "interactive_test_ac", "AC"),
+        ("wrong_summary.json", "interactive_test_wrong", "Wrong"),
+    ):
+        isum = prob_dir / "interactive" / fname
+        if isum.is_file():
+            saved_files.append(f"interactive/{fname}")
+            detail = f"Cached interactive {prefix_lbl} runs"
+            try:
+                idata = json.loads(isum.read_text(encoding="utf-8"))
+                matched = int(idata.get("matched_count", 0))
+                total = int(idata.get("checked_count", 0))
+                warn_cnt = int(idata.get("warning_count", 0))
+                detail = (
+                    f"{matched}/{total} {prefix_lbl} passed, {warn_cnt} warning(s)"
+                    if warn_cnt
+                    else f"{matched}/{total} {prefix_lbl} matched"
+                )
+            except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                pass
+            steps[step_key] = {"status": "done", "detail": detail, "duration_ms": 0}
 
     if not steps:
         return {}
@@ -723,6 +772,32 @@ def clear_contest_step_cache(contest_id: int, output_dir: Path) -> int:
     return removed
 
 
+def _manifest_solutions_valid(prob_dir: Path) -> bool:
+    """Return False if manifest is missing or any dumped solution file contains 'N/A'/invalid source."""
+    manifest_file = prob_dir / "solutions" / "manifest.json"
+    if not manifest_file.is_file():
+        return False
+    try:
+        data = json.loads(manifest_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    for item in data.get("solutions") or []:
+        rel = str(item.get("file") or "")
+        if not rel:
+            return False
+        sol_path = prob_dir / "solutions" / rel
+        if not sol_path.is_file():
+            return False
+        try:
+            if not is_valid_submission_source(
+                sol_path.read_text(encoding="utf-8", errors="replace")
+            ):
+                return False
+        except OSError:
+            return False
+    return True
+
+
 def _is_cached_step_valid(
     step_key: str,
     status: str,
@@ -772,7 +847,7 @@ def _is_cached_step_valid(
     if step_key == "dump_solutions":
         if status == "skipped":
             return True
-        return (prob_dir / "solutions" / "manifest.json").is_file()
+        return _manifest_solutions_valid(prob_dir)
     if step_key == "run_ac_pc2":
         if status == "skipped":
             return True
@@ -787,6 +862,24 @@ def _is_cached_step_valid(
             return True
         bucket = check_bucket_map[step_key]
         return (prob_dir / "check_outputs" / bucket / "summary.json").is_file()
+    if step_key == "interactive_setup":
+        if status == "skipped":
+            return True
+        inputs_dir = prob_dir / "inputs"
+        return (
+            (prob_dir / "interactive" / "validator.py").is_file()
+            and (prob_dir / "interactive" / "generator.py").is_file()
+            and inputs_dir.is_dir()
+            and any(inputs_dir.glob("*.in"))
+        )
+    if step_key == "interactive_test_ac":
+        if status == "skipped":
+            return True
+        return (prob_dir / "interactive" / "ac_summary.json").is_file()
+    if step_key == "interactive_test_wrong":
+        if status == "skipped":
+            return True
+        return (prob_dir / "interactive" / "wrong_summary.json").is_file()
     return True
 
 
@@ -808,16 +901,67 @@ class ContestDumper:
 
     @staticmethod
     def get_pipeline_edges(steps: list[PipelineStep]) -> list[PipelineEdge]:
-        """Build directed forward edges and feedback cycle edges for a step list."""
+        """Build directed forward/branch edges and feedback cycle edges for a step list."""
         edges: list[PipelineEdge] = []
         present = {s.key for s in steps}
-        for src, dst in itertools.pairwise(steps):
-            edges.append(PipelineEdge(source=src.key, target=dst.key, kind="next"))
+        has_branches = any(s.branch == "standard" for s in steps) and any(
+            s.branch == "interactive" for s in steps
+        )
+
+        if not has_branches:
+            for src, dst in itertools.pairwise(steps):
+                edges.append(PipelineEdge(source=src.key, target=dst.key, kind="next"))
+        else:
+            trunk: list[PipelineStep] = []
+            std_branch: list[PipelineStep] = []
+            int_branch: list[PipelineStep] = []
+            tail: list[PipelineStep] = []
+            seen_branch = False
+            for s in steps:
+                if s.branch == "standard":
+                    std_branch.append(s)
+                    seen_branch = True
+                elif s.branch == "interactive":
+                    int_branch.append(s)
+                    seen_branch = True
+                elif not seen_branch:
+                    trunk.append(s)
+                else:
+                    tail.append(s)
+
+            for src, dst in itertools.pairwise(trunk):
+                edges.append(PipelineEdge(source=src.key, target=dst.key, kind="next"))
+            for lane_name, lane in (("standard", std_branch), ("interactive", int_branch)):
+                if not lane:
+                    continue
+                if trunk:
+                    edges.append(
+                        PipelineEdge(
+                            source=trunk[-1].key,
+                            target=lane[0].key,
+                            kind="branch",
+                            label=lane_name,
+                        )
+                    )
+                for src, dst in itertools.pairwise(lane):
+                    edges.append(PipelineEdge(source=src.key, target=dst.key, kind="next"))
+                if tail:
+                    edges.append(
+                        PipelineEdge(source=lane[-1].key, target=tail[0].key, kind="next")
+                    )
+            if not std_branch and not int_branch and trunk and tail:
+                edges.append(
+                    PipelineEdge(source=trunk[-1].key, target=tail[0].key, kind="next")
+                )
+            for src, dst in itertools.pairwise(tail):
+                edges.append(PipelineEdge(source=src.key, target=dst.key, kind="next"))
 
         default_cycles = {
             "check_wa": ("generate_tests", "WA passed"),
             "check_tle": ("generate_tests", "TLE passed"),
             "check_re": ("generate_tests", "RE passed"),
+            "interactive_test_ac": ("interactive_setup", "AC failed"),
+            "interactive_test_wrong": ("interactive_setup", "Wrong passed"),
         }
         for step in steps:
             if step.cycle_targets:
@@ -1138,14 +1282,22 @@ class ContestDumper:
             prob_dir / "check_outputs" / "WA" / "summary.json",
             prob_dir / "check_outputs" / "TLE" / "summary.json",
             prob_dir / "check_outputs" / "RE" / "summary.json",
+            prob_dir / "interactive" / "ac_summary.json",
+            prob_dir / "interactive" / "wrong_summary.json",
         ]
         for stale in stale_files:
             stale.unlink(missing_ok=True)
 
+        active_branch = (
+            "interactive" if is_interactive_problem_dir(prob_dir) else "standard"
+        )
         for idx in range(target_idx, len(steps)):
             rec = flow.steps[idx]
-            # Keep already-dumped CF submissions cached across generator-refinement cycles.
+            step_def = steps[idx]
+            # Keep already-dumped CF submissions and inactive branch steps untouched across cycles.
             if rec.key == "dump_solutions" and rec.status == "done":
+                continue
+            if step_def.branch and step_def.branch != active_branch:
                 continue
             rec.status = "pending"
             rec.detail = ""
@@ -1154,7 +1306,53 @@ class ContestDumper:
     def _cached_check_cycle_feedback(
         prob_dir: Path, step_key: str
     ) -> GraphTransition | None:
-        """Return a GraphTransition if a cached WA/TLE/RE summary still has escaping solutions."""
+        """Return a GraphTransition if a cached check/validator summary needs generator/validator repair."""
+        if step_key == "interactive_test_ac":
+            sum_file = prob_dir / "interactive" / "ac_summary.json"
+            if not sum_file.is_file():
+                return None
+            try:
+                data = json.loads(sum_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return None
+            failed = [
+                item
+                for item in (data.get("solutions") or [])
+                if not item.get("matched")
+            ]
+            if not failed:
+                return None
+            names = ", ".join(str(x.get("solution") or "") for x in failed)
+            return GraphTransition(
+                detail=f"{data.get('matched_count', 0)}/{data.get('checked_count', 0)} AC passed",
+                jump_to="interactive_setup",
+                reason=f"Interactive AC failed cached validator: {names}",
+                feedback={"mode": "ac_failed", "solutions": failed},
+            )
+
+        if step_key == "interactive_test_wrong":
+            sum_file = prob_dir / "interactive" / "wrong_summary.json"
+            if not sum_file.is_file():
+                return None
+            try:
+                data = json.loads(sum_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return None
+            escaping = [
+                item
+                for item in (data.get("solutions") or [])
+                if item.get("status") == "unexpected_ac"
+            ]
+            if not escaping:
+                return None
+            names = ", ".join(str(x.get("solution") or "") for x in escaping)
+            return GraphTransition(
+                detail=f"{data.get('matched_count', 0)}/{data.get('checked_count', 0)} Wrong rejected",
+                jump_to="interactive_setup",
+                reason=f"Wrong solution(s) passed interactive validator (42): {names}",
+                feedback={"mode": "wrong_passed", "solutions": escaping},
+            )
+
         bucket_map = {"check_wa": "WA", "check_tle": "TLE", "check_re": "RE"}
         bucket = bucket_map.get(step_key)
         if bucket is None:
@@ -1334,6 +1532,31 @@ class ContestDumper:
             step = steps[step_idx]
             record = flow.steps[step_idx]
 
+            active_branch = (
+                "interactive"
+                if is_interactive_problem_dir(flow.output_dir)
+                else "standard"
+            )
+            if step.branch and step.branch != active_branch:
+                record.status = "skipped"
+                record.detail = f"Inactive branch ({active_branch} path)"
+                ctx.emit_chat(
+                    "step",
+                    f"Branch skipped ({active_branch} path): {step.label}",
+                    step_label=step.label,
+                    force_emit=True,
+                )
+                save_problem_step_cache(contest.contest_id, flow.output_dir, flow)
+                emit_prob()
+                step_idx += 1
+                continue
+
+            def _next_active_key(cur: int, branch_name: str = active_branch) -> str | None:
+                for cand in steps[cur + 1 :]:
+                    if not cand.branch or cand.branch == branch_name:
+                        return cand.key
+                return None
+
             bypass_cache = force_from_key is not None and step_idx >= key_to_idx.get(
                 force_from_key, len(steps)
             )
@@ -1379,8 +1602,8 @@ class ContestDumper:
                     step_label=step.label,
                     force_emit=True,
                 )
-                if step_idx + 1 < len(steps):
-                    flow.active_edge = (step.key, steps[step_idx + 1].key)
+                nxt_key = _next_active_key(step_idx)
+                flow.active_edge = (step.key, nxt_key) if nxt_key else None
                 emit_prob()
                 step_idx += 1
                 continue
@@ -1472,8 +1695,13 @@ class ContestDumper:
                     raise
                 break
 
-            if step_idx + 1 < len(steps):
-                flow.active_edge = (step.key, steps[step_idx + 1].key)
+            post_branch = (
+                "interactive"
+                if is_interactive_problem_dir(flow.output_dir)
+                else "standard"
+            )
+            nxt_key = _next_active_key(step_idx, post_branch)
+            flow.active_edge = (step.key, nxt_key) if nxt_key else None
             emit_prob()
             step_idx += 1
 

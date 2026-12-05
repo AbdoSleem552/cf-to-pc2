@@ -13,6 +13,7 @@ from .cf_parser import (
     DetectedContest,
     ParsedTarget,
     SubmissionCandidate,
+    is_valid_submission_source,
     language_to_extension,
     parse_status_page_html,
     parse_submission_source_html,
@@ -216,9 +217,12 @@ class SolutionFetcher:
             ajax_resp.ok
             and isinstance(ajax_resp.json, dict)
             and isinstance(ajax_resp.json.get("source"), str)
-            and ajax_resp.json["source"].strip()
         ):
-            return ajax_resp.json["source"].replace("\r\n", "\n").replace("\r", "\n")
+            normalized = (
+                ajax_resp.json["source"].replace("\r\n", "\n").replace("\r", "\n")
+            )
+            if is_valid_submission_source(normalized):
+                return normalized
 
         # 2. Fallback to full submission HTML page.
         sub_path = f"{base_path}/submission/{candidate.submission_id}"
@@ -273,17 +277,30 @@ class SolutionFetcher:
 
             bucket_dir = solutions_dir / bucket
             bucket_dir.mkdir(parents=True, exist_ok=True)
+            for existing in bucket_dir.iterdir():
+                if existing.is_file():
+                    try:
+                        txt = existing.read_text(encoding="utf-8", errors="replace")
+                        if not is_valid_submission_source(txt):
+                            existing.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
-            # Try up to 3x candidates in case some gym submissions deny source access.
-            max_tries = max(needed * 3, needed + 3)
+            # Try plenty of candidates in case multiple gym submissions return 'N/A' / hidden source.
+            max_tries = max(needed * 25, needed + 40)
             for cand in bucket_candidates[:max_tries]:
                 if counts[bucket] >= needed:
                     break
                 source = await self.fetch_submission_source(contest.base_path, cand)
                 if cfg.request_delay_s > 0:
                     await asyncio.sleep(cfg.request_delay_s)
-                if not source:
+                if not is_valid_submission_source(source):
+                    log(
+                        f"Skipped {bucket} submission {cand.submission_id} "
+                        "(source unavailable / N/A); trying another..."
+                    )
                     continue
+                assert source is not None
 
                 ext = language_to_extension(cand.language)
                 filename = f"{cand.submission_id}{ext}"

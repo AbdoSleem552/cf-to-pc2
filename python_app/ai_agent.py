@@ -93,8 +93,37 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
     return parsed
 
 
+_DAILY_QUOTA_MARKERS = (
+    "per day",
+    "perday",
+    "free_tier_requests",
+    "freetier",
+    "generate_content_free_tier_requests",
+    "generaterequestsperday",
+    "plan and billing details",
+)
+
+
+def is_daily_quota_exhausted_error(exc: BaseException) -> bool:
+    """Return True when Gemini API rejects due to daily/free-tier quota exhaustion."""
+    parts = [type(exc).__name__, str(exc)]
+    cause = getattr(exc, "__cause__", None)
+    if cause is not None:
+        parts.extend([type(cause).__name__, str(cause)])
+    combined = " ".join(parts).lower()
+    if any(marker in combined for marker in _DAILY_QUOTA_MARKERS):
+        return True
+    delay_match = re.search(r"retry\s*delay[:=\s]+(\d+)s", combined)
+    if delay_match and int(delay_match.group(1)) >= 300:
+        return True
+    hour_match = re.search(r"retry in\s+(\d+)\s*h", combined)
+    return bool(hour_match and int(hour_match.group(1)) >= 1)
+
+
 def is_transient_busy_error(exc: BaseException) -> bool:
-    """Return True when an exception looks like a busy/rate-limit/transient error."""
+    """Return True when an exception looks like a short-lived busy/rate-limit error."""
+    if is_daily_quota_exhausted_error(exc):
+        return False
     parts = [type(exc).__name__, str(exc)]
     cause = getattr(exc, "__cause__", None)
     if cause is not None:
@@ -224,6 +253,14 @@ async def run_prompt_with_agent(
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if is_daily_quota_exhausted_error(exc):
+                quota_msg = (
+                    f"Daily API quota exhausted for model '{selected_model}' (Free Tier / daily limit reached). "
+                    "Switch 'gemini_model' or API key in config.json, enable billing, or wait for daily reset."
+                )
+                if on_chat_event:
+                    on_chat_event("error", quota_msg, False)
+                raise RuntimeError(f"{quota_msg}\nOriginal error: {exc}") from exc
             if attempt >= outer_attempts or not is_transient_busy_error(exc):
                 raise
             delay = min(45.0, base_delay * (2 ** (attempt - 1)))
@@ -616,60 +653,14 @@ async def _generate_and_run_script(
         try:
             code = extract_python_code(raw_output)
             generator_path.write_text(code, encoding="utf-8")
-
-            inputs_dir.mkdir(parents=True, exist_ok=True)
-            for pattern in ("*.in", "*.ans"):
-                for stale in inputs_dir.glob(pattern):
-                    stale.unlink(missing_ok=True)
-            outputs_dir = problem_dir / "outputs"
-            if outputs_dir.is_dir():
-                for stale in outputs_dir.glob("*.ans"):
-                    stale.unlink(missing_ok=True)
-            (problem_dir / "verification_report.json").unlink(missing_ok=True)
-
-            if on_chat_event is not None:
-                on_chat_event(
-                    "tool",
-                    f"Running {generator_path.name} -> {inputs_dir}",
-                    False,
-                )
-
-            proc = await asyncio.create_subprocess_exec(
-                sys.executable,
-                str(generator_path),
-                str(inputs_dir),
-                cwd=str(problem_dir),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+            generated_files = await _run_python_generator_file(
+                generator_path,
+                inputs_dir,
+                problem_dir,
+                timeout_s=timeout_s,
+                clear_outputs_dir=problem_dir / "outputs",
+                on_chat_event=on_chat_event,
             )
-            try:
-                stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                    proc.communicate(), timeout=timeout_s
-                )
-            except asyncio.TimeoutError as exc:
-                proc.kill()
-                await proc.communicate()
-                raise RuntimeError(
-                    f"generator.py timed out after {timeout_s:.0f}s."
-                ) from exc
-
-            stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
-            stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
-
-            if on_chat_event is not None and stdout_text:
-                on_chat_event("tool", f"generator.py output:\n{stdout_text}", False)
-            if proc.returncode != 0:
-                raise RuntimeError(
-                    f"generator.py failed (exit {proc.returncode}): {stderr_text or stdout_text}"
-                )
-
-            generated_files = sorted(
-                p.name for p in inputs_dir.glob("*.in") if p.is_file()
-            )
-            if not generated_files:
-                raise RuntimeError(
-                    f"generator.py exited cleanly but produced no .in files in {inputs_dir}."
-                )
 
             return {
                 "generator_path": str(generator_path),
@@ -697,6 +688,297 @@ async def _generate_and_run_script(
                 "a ```python ... ``` fenced block (under ~240 lines, closed with ```). "
                 "Do NOT write any prose outside the code block.\n"
                 f"Previous partial output tail:\n{prev_tail}"
+            )
+
+    assert last_error is not None
+    raise last_error
+
+
+async def _run_python_generator_file(
+    generator_path: Path,
+    inputs_dir: Path,
+    cwd: Path,
+    *,
+    timeout_s: float = 60.0,
+    clear_outputs_dir: Path | None = None,
+    on_chat_event: ChatEventCallback | None = None,
+) -> list[str]:
+    """Clear stale test files and run a Python generator script into `inputs_dir`."""
+    inputs_dir.mkdir(parents=True, exist_ok=True)
+    for pattern in ("*.in", "*.ans"):
+        for stale in inputs_dir.glob(pattern):
+            stale.unlink(missing_ok=True)
+    if clear_outputs_dir is not None and clear_outputs_dir.is_dir():
+        for stale in clear_outputs_dir.glob("*.ans"):
+            stale.unlink(missing_ok=True)
+    (cwd / "verification_report.json").unlink(missing_ok=True)
+
+    if on_chat_event is not None:
+        on_chat_event("tool", f"Running {generator_path.name} -> {inputs_dir}", False)
+
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        str(generator_path),
+        str(inputs_dir),
+        cwd=str(cwd),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout_bytes, stderr_bytes = await asyncio.wait_for(
+            proc.communicate(), timeout=timeout_s
+        )
+    except asyncio.TimeoutError as exc:
+        proc.kill()
+        await proc.communicate()
+        raise RuntimeError(f"{generator_path.name} timed out after {timeout_s:.0f}s.") from exc
+
+    stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
+    stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+
+    if on_chat_event is not None and stdout_text:
+        on_chat_event("tool", f"{generator_path.name} output:\n{stdout_text}", False)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"{generator_path.name} failed (exit {proc.returncode}): {stderr_text or stdout_text}"
+        )
+
+    generated_files = sorted(p.name for p in inputs_dir.glob("*.in") if p.is_file())
+    if not generated_files:
+        raise RuntimeError(
+            f"{generator_path.name} exited cleanly but produced no .in files in {inputs_dir}."
+        )
+    return generated_files
+
+
+def extract_interactive_scripts(raw_text: str) -> tuple[str, str]:
+    """Extract and syntax-check `(generator_code, validator_code)` from AI output."""
+    lines = raw_text.splitlines()
+    blocks: list[str] = []
+    in_fence = False
+    cur: list[str] = []
+    for line in lines:
+        s = line.strip()
+        if not in_fence:
+            if re.match(r"^```(?:python|py)?\s*$", s, re.IGNORECASE):
+                in_fence = True
+                cur = []
+        else:
+            if re.match(r"^```\s*$", s):
+                blocks.append("\n".join(cur).strip())
+                in_fence = False
+                cur = []
+            else:
+                cur.append(line)
+    if in_fence and cur:
+        blocks.append("\n".join(cur).strip())
+
+    if len(blocks) < 2:
+        blocks = [
+            b.strip()
+            for b in re.findall(
+                r"```(?:python|py)?[^\n]*\r?\n(.*?)(?:\r?\n```|$)",
+                raw_text,
+                flags=re.DOTALL | re.IGNORECASE,
+            )
+            if b.strip()
+        ]
+
+    valid: list[str] = []
+    for b in blocks:
+        if not b:
+            continue
+        try:
+            ast.parse(b)
+            valid.append(b + "\n")
+        except SyntaxError as exc:
+            raise ValueError(f"Interactive script block has invalid Python syntax: {exc}") from exc
+
+    if len(valid) < 2:
+        raise ValueError(
+            "AI output must contain two valid ```python``` blocks: generator.py and validator.py."
+        )
+
+    gen_code: str | None = None
+    val_code: str | None = None
+    for code in valid:
+        head = "\n".join(code.splitlines()[:6]).lower()
+        if "validator" in head or "sys.exit(42)" in code or "judgemessage.txt" in code:
+            if val_code is None:
+                val_code = code
+            elif gen_code is None:
+                gen_code = code
+        else:
+            if gen_code is None:
+                gen_code = code
+            elif val_code is None:
+                val_code = code
+
+    return (gen_code or valid[0], val_code or valid[1])
+
+
+def build_interactive_validator_message(
+    problem_dir: Path,
+    feedback: dict[str, Any] | None = None,
+) -> str:
+    """Build user prompt message for generating or repairing interactive generator + PC^2 validator."""
+    parts: list[str] = [
+        f"Build/update PC^2 interactive test generator.py and CLICS validator.py for: {problem_dir}"
+    ]
+
+    problem_json_path = problem_dir / "problem.json"
+    if problem_json_path.is_file():
+        meta = json.loads(problem_json_path.read_text(encoding="utf-8"))
+        compact_meta = {
+            "index": meta.get("index"),
+            "name": meta.get("name"),
+            "url": meta.get("url"),
+            "time_limit": meta.get("time_limit"),
+            "memory_limit": meta.get("memory_limit"),
+            "input_output": meta.get("input_output"),
+        }
+        parts.append("## problem.json\n" + json.dumps(compact_meta, indent=2, ensure_ascii=False))
+
+    pt_path = problem_dir / "problem_type.json"
+    if pt_path.is_file():
+        parts.append("## problem_type.json\n" + pt_path.read_text(encoding="utf-8"))
+
+    stmt_md_path = problem_dir / "statement.md"
+    if stmt_md_path.is_file():
+        parts.append("## statement.md\n" + stmt_md_path.read_text(encoding="utf-8"))
+
+    samples_dir = problem_dir / "samples"
+    if samples_dir.is_dir():
+        for s_path in sorted(samples_dir.glob("*.in"))[:2]:
+            content = s_path.read_text(encoding="utf-8")
+            if len(content) <= 2000:
+                parts.append(f"## samples/{s_path.name}\n```\n{content.rstrip()}\n```")
+
+    if feedback:
+        old_gen = problem_dir / "interactive" / "generator.py"
+        old_val = problem_dir / "interactive" / "validator.py"
+        if old_gen.is_file():
+            parts.append(
+                f"## Existing interactive/generator.py\n```python\n{old_gen.read_text(encoding='utf-8').rstrip()}\n```"
+            )
+        if old_val.is_file():
+            parts.append(
+                f"## Existing interactive/validator.py\n```python\n{old_val.read_text(encoding='utf-8').rstrip()}\n```"
+            )
+
+        mode = str(feedback.get("mode") or "")
+        sols = list(feedback.get("solutions") or [])
+        fb_blocks: list[str] = []
+        for item in sols[:3]:
+            sol_name = str(item.get("solution") or "")
+            rel = str(item.get("rel_path") or "")
+            verdict_line = str(item.get("verdict_line") or "")
+            judge_msg = str(item.get("judge_message") or "")
+            src = ""
+            if rel and (problem_dir / rel).is_file():
+                src = (problem_dir / rel).read_text(encoding="utf-8", errors="replace")[:9000]
+            fb_blocks.append(
+                f"### {sol_name} (verdict: `{verdict_line}`)\n"
+                + (f"Validator feedback: `{judge_msg}`\n" if judge_msg else "")
+                + f"```\n{src.rstrip()}\n```"
+            )
+        header = (
+            "## REPAIR REQUIRED: Valid AC solution(s) failed against validator.py!\n"
+            "Fix protocol/flush/range bugs in `validator.py` so ALL valid AC solutions exit 42."
+            if mode == "ac_failed"
+            else "## REPAIR REQUIRED: Wrong solution(s) passed with exit code 42 (Yes)!\n"
+            "Update `generator.py` and/or `validator.py` so these solutions are rejected (exit 43 / TLE / RE)."
+        )
+        parts.append(header + "\n\n" + "\n\n".join(fb_blocks))
+
+    return "\n\n".join(parts)
+
+
+async def generate_interactive_suite_with_ai(
+    problem_dir: Path,
+    feedback: dict[str, Any] | None = None,
+    *,
+    api_key: str | None = None,
+    model: str | None = None,
+    prompts_dir: Path | None = None,
+    on_token: Callable[[str], None] | None = None,
+    on_chat_event: ChatEventCallback | None = None,
+    timeout_s: float = 60.0,
+    max_code_attempts: int = 3,
+) -> dict[str, Any]:
+    """Generate/update `interactive/generator.py`, `interactive/validator.py`, and `inputs/*.in`."""
+    pt_path = problem_dir / "problem_type.json"
+    if pt_path.is_file():
+        try:
+            pt_data = json.loads(pt_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            pt_data = {}
+        ptype = str(pt_data.get("problem_type") or "").lower()
+        is_int = bool(pt_data.get("is_interactive")) or ptype == "interactive"
+        if pt_data and not is_int:
+            raise SkipStep(f"Not an interactive problem (type={ptype or 'standard'})")
+
+    inter_dir = problem_dir / "interactive"
+    inter_dir.mkdir(parents=True, exist_ok=True)
+    generator_path = inter_dir / "generator.py"
+    validator_path = inter_dir / "validator.py"
+    inputs_dir = problem_dir / "inputs"
+
+    base_msg = build_interactive_validator_message(problem_dir, feedback=feedback)
+    current_msg = base_msg
+    extra_kwargs: dict[str, Any] = {}
+    if on_chat_event is not None:
+        extra_kwargs["on_chat_event"] = on_chat_event
+
+    last_error: Exception | None = None
+    for attempt in range(1, max(1, max_code_attempts) + 1):
+        raw_output = await run_prompt_with_agent(
+            "interactive_validator",
+            current_msg,
+            workspace_dir=problem_dir,
+            api_key=api_key,
+            model=model,
+            allow_write=False,
+            prompts_dir=prompts_dir,
+            on_token=on_token,
+            **extra_kwargs,
+        )
+        try:
+            gen_code, val_code = extract_interactive_scripts(raw_output)
+            generator_path.write_text(gen_code, encoding="utf-8")
+            validator_path.write_text(val_code, encoding="utf-8")
+            generated_files = await _run_python_generator_file(
+                generator_path,
+                inputs_dir,
+                problem_dir,
+                timeout_s=timeout_s,
+                clear_outputs_dir=problem_dir / "outputs",
+                on_chat_event=on_chat_event,
+            )
+            return {
+                "generator_path": str(generator_path),
+                "validator_path": str(validator_path),
+                "inputs_dir": str(inputs_dir),
+                "files": generated_files,
+                "count": len(generated_files),
+            }
+        except (ValueError, RuntimeError) as exc:
+            last_error = exc
+            if attempt >= max_code_attempts:
+                raise
+            if on_chat_event is not None:
+                on_chat_event(
+                    "retry",
+                    f"Interactive generator/validator invalid ({exc}). Retrying ({attempt + 1}/{max_code_attempts})...",
+                    False,
+                )
+            prev_tail = raw_output.strip()[-1200:]
+            current_msg = (
+                f"{base_msg}\n\n"
+                "## Repair Required\n"
+                f"Previous response failed: {exc}\n"
+                "Output TWO valid self-contained ```python``` fenced blocks: generator.py and validator.py.\n"
+                f"Previous output tail:\n{prev_tail}"
             )
 
     assert last_error is not None
@@ -845,4 +1127,98 @@ def make_generate_tests_pipeline_step(
         )
         return detail
 
-    return PipelineStep("generate_tests", "Generate Tests (AI)", _step_generate_tests)
+    return PipelineStep(
+        "generate_tests",
+        "Generate Tests (AI)",
+        _step_generate_tests,
+        branch="standard",
+    )
+
+
+def make_interactive_setup_pipeline_step(
+    *,
+    api_key: str | None = None,
+    model: str | None = None,
+    prompts_dir: Path | None = None,
+) -> PipelineStep:
+    """Create a PipelineStep for interactive problems (AI generator.py + PC^2 CLICS validator.py)."""
+
+    async def _step_interactive_setup(ctx: ProblemContext) -> str:
+        if not (ctx.problem_dir / "statement.md").is_file() and not (
+            ctx.problem_dir / "problem.json"
+        ).is_file():
+            raise SkipStep("No dumped statement files to inspect")
+
+        def _forward_chat(role: str, text: str, append: bool) -> None:
+            ctx.emit_chat(
+                role,
+                text,
+                step_label="Interactive Gen & Validator (AI)",
+                append_to_last=append,
+            )
+
+        feedback = ctx.pending_cycle_feedback
+        ctx.pending_cycle_feedback = None
+        if feedback:
+            mode = str(feedback.get("mode") or "")
+            sols = ", ".join(
+                str(x.get("solution") or "")
+                for x in (feedback.get("solutions") or [])
+            )
+            ctx.emit_chat(
+                "retry",
+                f"Repairing interactive validator/generator ({mode}: {sols}) via prompts/interactive_validator.md",
+                step_label="Interactive Gen & Validator (AI)",
+                force_emit=True,
+            )
+
+        res = await generate_interactive_suite_with_ai(
+            ctx.problem_dir,
+            feedback=feedback,
+            api_key=api_key,
+            model=model,
+            prompts_dir=prompts_dir,
+            on_chat_event=_forward_chat,
+        )
+
+        # Also materialize an authentic PC^2 interactive CDP package for reference/Linux PC^2.
+        from pc2_bridge import build_cdp
+
+        cdp_dir = ctx.problem_dir / "interactive" / "cdp" / "config"
+        val_path = Path(str(res["validator_path"]))
+        build_cdp(
+            cdp_dir,
+            ctx.problem_dir / "inputs",
+            timeout_sec=5,
+            allow_missing_ans=True,
+            interactive_validator=val_path,
+        )
+
+        for rel in (
+            "interactive/generator.py",
+            "interactive/validator.py",
+            "interactive/cdp/config/custom/problem.yaml",
+        ):
+            if rel not in ctx.flow.saved_files:
+                ctx.flow.saved_files.append(rel)
+        for fname in res["files"]:
+            rel = f"inputs/{fname}"
+            if rel not in ctx.flow.saved_files:
+                ctx.flow.saved_files.append(rel)
+
+        action_word = "Repaired" if feedback else "Built"
+        detail = f"{action_word} validator + {res['count']} interactive test(s)"
+        ctx.emit_chat(
+            "step",
+            detail,
+            step_label="Interactive Gen & Validator (AI)",
+            force_emit=True,
+        )
+        return detail
+
+    return PipelineStep(
+        "interactive_setup",
+        "Interactive Gen & Validator (AI)",
+        _step_interactive_setup,
+        branch="interactive",
+    )

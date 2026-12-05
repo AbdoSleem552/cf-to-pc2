@@ -259,6 +259,29 @@ def build_parser() -> argparse.ArgumentParser:
         chk_p.add_argument("--max", type=int, default=None, dest="max_solutions", help=f"Max {bucket_label} solutions to run")
         chk_p.add_argument("--pc2-dir", default=None, help="PC^2 install directory (overrides config.json / PC2_DIR)")
 
+    iset_p = sub.add_parser(
+        "setup-interactive",
+        help="Run prompts/interactive_validator.md to generate interactive/generator.py + PC^2 validator.py",
+    )
+    iset_p.add_argument("problem_dir", help="Path to dumped interactive problem folder")
+    iset_p.add_argument("--model", default=None, help="Model override (default: config.json / GEMINI_MODEL)")
+
+    iac_p = sub.add_parser(
+        "test-interactive-ac",
+        help="Test dumped AC solutions against interactive/validator.py (expect exit 42)",
+    )
+    iac_p.add_argument("problem_dir", help="Path to dumped interactive problem folder")
+    iac_p.add_argument("--max-ac", type=int, default=None, help="Number of AC solutions to test (1..4)")
+    iac_p.add_argument("--pc2-dir", default=None, help="PC^2 install directory")
+
+    iwr_p = sub.add_parser(
+        "test-interactive-wrong",
+        help="Test dumped WA/TLE/RE solutions against interactive/validator.py (expect non-AC)",
+    )
+    iwr_p.add_argument("problem_dir", help="Path to dumped interactive problem folder")
+    iwr_p.add_argument("--max", type=int, default=None, dest="max_solutions", help="Max wrong solutions per bucket")
+    iwr_p.add_argument("--pc2-dir", default=None, help="PC^2 install directory")
+
     return parser
 
 
@@ -390,6 +413,75 @@ def main(argv: list[str] | None = None) -> int:
                     Path(args.problem_dir),
                     bucket,
                     max_solutions=args.max_solutions,
+                    pc2_dir=pc2_path,
+                    on_log=lambda m: print(m, file=sys.stderr),
+                    on_warning=lambda w: print(w, file=sys.stderr),
+                )
+            )
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
+        except SkipStep as exc:
+            print(f"Skipped: {exc}")
+            return 0
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+    if args.command == "setup-interactive":
+        from python_app.ai_agent import generate_interactive_suite_with_ai
+        from python_app.dumper import SkipStep
+
+        try:
+            result = asyncio.run(
+                generate_interactive_suite_with_ai(
+                    Path(args.problem_dir), model=args.model
+                )
+            )
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
+        except SkipStep as exc:
+            print(f"Skipped: {exc}")
+            return 0
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+    if args.command == "test-interactive-ac":
+        from python_app.dumper import SkipStep
+        from python_app.output_verifier import test_interactive_ac_for_problem
+
+        cfg = load_config()
+        max_ac = cfg.max_ac_for_verify if args.max_ac is None else args.max_ac
+        pc2_path = Path(args.pc2_dir).expanduser() if args.pc2_dir else None
+        try:
+            result = asyncio.run(
+                test_interactive_ac_for_problem(
+                    Path(args.problem_dir),
+                    max_ac=max_ac,
+                    pc2_dir=pc2_path,
+                    on_log=lambda m: print(m, file=sys.stderr),
+                    on_warning=lambda w: print(w, file=sys.stderr),
+                )
+            )
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
+        except SkipStep as exc:
+            print(f"Skipped: {exc}")
+            return 0
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+    if args.command == "test-interactive-wrong":
+        from python_app.dumper import SkipStep
+        from python_app.output_verifier import test_interactive_wrong_for_problem
+
+        pc2_path = Path(args.pc2_dir).expanduser() if args.pc2_dir else None
+        try:
+            result = asyncio.run(
+                test_interactive_wrong_for_problem(
+                    Path(args.problem_dir),
+                    max_per_bucket=args.max_solutions,
                     pc2_dir=pc2_path,
                     on_log=lambda m: print(m, file=sys.stderr),
                     on_warning=lambda w: print(w, file=sys.stderr),

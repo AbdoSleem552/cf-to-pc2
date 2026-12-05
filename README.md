@@ -19,20 +19,21 @@ cf-to-pc2/
 │   ├── cf_parser.py        # Codeforces contest/gym/problem/status HTML parser
 │   ├── dumper.py           # Async contest/gym detector, step cache & sequential dumper
 │   ├── solutions_dumper.py # Dumps AC/WA/TLE/RE submissions into solutions/
-│   ├── output_verifier.py  # Runs 1-4 AC solutions via PC^2 & verifies outputs (EPS avg/warn)
-│   ├── ai_agent.py         # Antigravity SDK prompt runner + test generator
+│   ├── output_verifier.py  # Runs 1-4 AC solutions via PC^2 & verifies outputs (standard + interactive)
+│   ├── ai_agent.py         # Antigravity SDK prompt runner + standard/interactive test generator
 │   ├── config.py           # Loads config.json settings & API key
 │   ├── server.py           # CodeforcesBridgeServer (async WebSocket + HTTP API)
 │   ├── client.py           # CodeforcesBridgeClient (sync HTTP client)
 │   ├── models.py           # ExtensionRequest / ExtensionResponse / exceptions
-│   └── main.py             # Entrypoint (`gui`, `serve`, `send`, `detect-type`, `generate-tests`, `run-ac`, `verify-outputs`)
+│   └── main.py             # Entrypoint (`gui`, `serve`, `send`, `detect-type`, `generate-tests`, `setup-interactive`, `run-ac`, `verify-outputs`)
 ├── pc2_bridge/             # Separated PC^2 contest/judge automation package
-│   ├── runner.py           # CDP builder, pc2server/pc2aj runner, output collector
+│   ├── runner.py           # CDP builder, pc2server/pc2aj runner, interactive CLICS validator runner
 │   └── __main__.py         # Standalone PC^2 CLI (`python -m pc2_bridge`)
 ├── config.json             # Local config (API key, model, bridge host/port)
 ├── config.example.json     # Safe config template
 ├── prompts/                # AI prompt templates (Antigravity SDK)
 │   ├── detect_problem_type.md
+│   ├── interactive_validator.md
 │   └── README.md
 ├── examples/
 │   ├── example_requests.py
@@ -180,10 +181,16 @@ python -m python_app check-re dumps/106733/A
 
 # Manually run the AI generator-repair step on any WA/TLE/RE solutions that passed tests
 python -m python_app update-generator dumps/106733/A
+
+# Interactive problems: generate interactive/generator.py, PC^2 CLICS validator.py (42=AC, 43=WA), and CDP
+python -m python_app setup-interactive dumps/106733/B
+python -m python_app test-interactive-ac dumps/106733/B
+python -m python_app test-interactive-wrong dumps/106733/B
 ```
 
-Or run directly via the separated `pc2_bridge` package:
+Or run directly via the separated `pc2_bridge` package (supports `--validator` for custom validators and `--interactive` for interactive CLICS pipes):
 
 ```powershell
 python -m pc2_bridge --help
+python -m pc2_bridge --testcases dumps/106733/B/inputs --validator dumps/106733/B/interactive/validator.py --interactive dumps/106733/B/solutions/AC/sol.cpp:AC
 ```

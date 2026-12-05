@@ -776,6 +776,30 @@ def parse_status_page_html(
     return candidates
 
 
+_UNAVAILABLE_SOURCE_MARKERS = frozenset(
+    {
+        "n/a",
+        "none",
+        "null",
+        "source not available",
+        "source is not available",
+        "source code is not available",
+        "source unavailable",
+        "source is unavailable",
+    }
+)
+
+
+def is_valid_submission_source(source: str | None) -> bool:
+    """Return True when fetched submission source is non-empty and not an unavailable placeholder like 'N/A'."""
+    if not source:
+        return False
+    stripped = source.strip()
+    if not stripped:
+        return False
+    return stripped.lower() not in _UNAVAILABLE_SOURCE_MARKERS
+
+
 def parse_submission_source_html(html_text: str) -> str | None:
     """Extract submission source code from `<pre id='program-source-text'>`."""
     if not html_text or not html_text.strip():
@@ -786,4 +810,4 @@ def parse_submission_source_html(html_text: str) -> str | None:
         return None
     source = pres[0].text_content()
     source = source.replace("\r\n", "\n").replace("\r", "\n")
-    return source if source.strip() else None
+    return source if is_valid_submission_source(source) else None

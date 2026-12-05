@@ -4,6 +4,8 @@ from .runner import (
     build_cdp,
     extension_to_pc2_language,
     resolve_pc2_dir,
+    run_custom_validator,
+    run_interactive_in_pc2,
     run_solutions_in_pc2,
 )
 
@@ -13,5 +15,7 @@ __all__ = [
     "build_cdp",
     "extension_to_pc2_language",
     "resolve_pc2_dir",
+    "run_custom_validator",
+    "run_interactive_in_pc2",
     "run_solutions_in_pc2",
 ]
