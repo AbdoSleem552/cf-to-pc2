@@ -224,6 +224,13 @@ def build_parser() -> argparse.ArgumentParser:
     gen_p.add_argument("problem_dir", help="Path to dumped problem folder (e.g. dumps/106733/A)")
     gen_p.add_argument("--model", default=None, help="Model override (default: config.json / GEMINI_MODEL)")
 
+    upd_p = sub.add_parser(
+        "update-generator",
+        help="Run prompts/update_generator.md to break WA/TLE/RE solutions that passed tests",
+    )
+    upd_p.add_argument("problem_dir", help="Path to dumped problem folder (e.g. dumps/106733/A)")
+    upd_p.add_argument("--model", default=None, help="Model override (default: config.json / GEMINI_MODEL)")
+
     ac_p = sub.add_parser(
         "run-ac",
         help="Run 1..4 dumped AC solutions on inputs/*.in inside PC^2 and save ac_outputs/",
@@ -238,6 +245,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ver_p.add_argument("problem_dir", help="Path to dumped problem folder (e.g. dumps/106733/A)")
     ver_p.add_argument("--eps", type=float, default=None, help="Float tolerance EPS override (e.g. 1e-6)")
+
+    for cmd_name, bucket_label in (
+        ("check-wa", "WA"),
+        ("check-tle", "TLE"),
+        ("check-re", "RE"),
+    ):
+        chk_p = sub.add_parser(
+            cmd_name,
+            help=f"Run dumped {bucket_label} solutions on inputs/*.in inside PC^2 and check verdicts",
+        )
+        chk_p.add_argument("problem_dir", help="Path to dumped problem folder (e.g. dumps/106733/A)")
+        chk_p.add_argument("--max", type=int, default=None, dest="max_solutions", help=f"Max {bucket_label} solutions to run")
+        chk_p.add_argument("--pc2-dir", default=None, help="PC^2 install directory (overrides config.json / PC2_DIR)")
 
     return parser
 
@@ -296,6 +316,23 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
 
+    if args.command == "update-generator":
+        from python_app.ai_agent import update_generator_with_ai
+        from python_app.dumper import SkipStep
+
+        try:
+            result = asyncio.run(
+                update_generator_with_ai(Path(args.problem_dir), model=args.model)
+            )
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
+        except SkipStep as exc:
+            print(f"Skipped: {exc}")
+            return 0
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
     if args.command == "run-ac":
         from python_app.dumper import SkipStep
         from python_app.output_verifier import run_ac_solutions_in_pc2_for_problem
@@ -330,6 +367,33 @@ def main(argv: list[str] | None = None) -> int:
                 Path(args.problem_dir),
                 eps_override=args.eps,
                 on_warning=lambda w: print(w, file=sys.stderr),
+            )
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
+        except SkipStep as exc:
+            print(f"Skipped: {exc}")
+            return 0
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+    check_cmd_map = {"check-wa": "WA", "check-tle": "TLE", "check-re": "RE"}
+    if args.command in check_cmd_map:
+        from python_app.dumper import SkipStep
+        from python_app.output_verifier import check_solutions_in_pc2_for_problem
+
+        bucket = check_cmd_map[args.command]
+        pc2_path = Path(args.pc2_dir).expanduser() if args.pc2_dir else None
+        try:
+            result = asyncio.run(
+                check_solutions_in_pc2_for_problem(
+                    Path(args.problem_dir),
+                    bucket,
+                    max_solutions=args.max_solutions,
+                    pc2_dir=pc2_path,
+                    on_log=lambda m: print(m, file=sys.stderr),
+                    on_warning=lambda w: print(w, file=sys.stderr),
+                )
             )
             print(json.dumps(result, indent=2, ensure_ascii=False))
             return 0

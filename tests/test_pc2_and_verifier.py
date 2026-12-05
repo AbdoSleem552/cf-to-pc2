@@ -23,8 +23,15 @@ from python_app.dumper import (
     load_problem_step_cache,
 )
 from python_app.output_verifier import (
+    check_solutions_in_pc2_for_problem,
+    classify_pc2_verdict,
     find_ac_solutions,
+    find_solutions_by_bucket,
+    make_check_re_pipeline_step,
+    make_check_tle_pipeline_step,
+    make_check_wa_pipeline_step,
     parse_epsilon,
+    parse_time_limit_seconds,
     run_ac_solutions_in_pc2_for_problem,
     verify_ac_outputs_for_problem,
 )
@@ -421,7 +428,183 @@ def test_gui_includes_pc2_and_verify_pipeline_steps_when_enabled(tmp_path: Path)
     try:
         app.enable_run_ac_pc2 = True
         app.enable_verify_outputs = True
+        app.enable_check_wa = True
+        app.enable_check_tle = True
+        app.enable_check_re = True
         keys = [s.key for s in app._extra_steps()]
-        assert keys == ["run_ac_pc2", "verify_outputs"]
+        assert keys == [
+            "run_ac_pc2",
+            "verify_outputs",
+            "check_wa",
+            "check_tle",
+            "check_re",
+        ]
     finally:
         app._on_close()
+
+
+def test_classify_pc2_verdict_and_time_limit_parsing(tmp_path: Path) -> None:
+    assert classify_pc2_verdict("Run 1 at 0 by team1 Yes custom Python") == "AC"
+    assert classify_pc2_verdict("Run 2 at 0 by team1 Wrong Answer custom Python") == "WA"
+    assert (
+        classify_pc2_verdict("Run 2 at 0 by team1 No - Time Limit Exceeded custom GNU C++")
+        == "TLE"
+    )
+    assert (
+        classify_pc2_verdict("Run 3 at 0 by team1 No - Run-time Error custom GNU C++")
+        == "RE"
+    )
+    assert (
+        classify_pc2_verdict("Run 4 at 0 by team1 Compilation Error custom GNU C++")
+        == "CE"
+    )
+
+    (tmp_path / "problem.json").write_text(
+        json.dumps({"time_limit": "1 second"}), encoding="utf-8"
+    )
+    assert parse_time_limit_seconds(tmp_path, add_margin=True) == 2
+    assert parse_time_limit_seconds(tmp_path, add_margin=False) == 1
+
+    (tmp_path / "problem.json").write_text(
+        json.dumps({"time_limit": "500 milliseconds"}), encoding="utf-8"
+    )
+    assert parse_time_limit_seconds(tmp_path, add_margin=True) == 2
+    assert parse_time_limit_seconds(tmp_path, add_margin=False) == 1
+
+
+@pytest.mark.asyncio
+async def test_check_wa_tle_re_solutions_verdicts_warnings_and_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import python_app.output_verifier as ov_mod
+    from pc2_bridge import PC2RunResult
+
+    prob_dir = tmp_path / "check_prob"
+    inputs_dir = prob_dir / "inputs"
+    inputs_dir.mkdir(parents=True)
+    (inputs_dir / "01.in").write_text("2 3\n", encoding="utf-8")
+    (prob_dir / "problem.json").write_text(
+        json.dumps({"time_limit": "1 second"}), encoding="utf-8"
+    )
+
+    for bucket, stems in (
+        ("WA", ("wa_good.cpp", "wa_runtime.cpp", "wa_escapes.cpp")),
+        ("TLE", ("tle_hits.cpp", "tle_fast.cpp")),
+        ("RE", ("re_crashes.cpp", "re_wrong.cpp", "re_ce.cpp")),
+    ):
+        b_dir = prob_dir / "solutions" / bucket
+        b_dir.mkdir(parents=True)
+        for name in stems:
+            (b_dir / name).write_text("int main(){}", encoding="utf-8")
+
+    assert len(find_solutions_by_bucket(prob_dir, "WA")) == 3
+
+    # WA must skip if .ans is missing, while TLE/RE still run without .ans.
+    with pytest.raises(SkipStep, match=r"Missing matching \.ans"):
+        await check_solutions_in_pc2_for_problem(prob_dir, "WA")
+
+    (inputs_dir / "01.ans").write_text("5\n", encoding="utf-8")
+
+    verdicts_by_name = {
+        "wa_good.cpp": "Run 1 at 0 by team1 Wrong Answer custom GNU C++",
+        "wa_runtime.cpp": "Run 2 at 0 by team1 No - Run-time Error custom GNU C++",
+        "wa_escapes.cpp": "Run 3 at 0 by team1 Yes custom GNU C++",
+        "tle_hits.cpp": "Run 4 at 0 by team1 No - Time Limit Exceeded custom GNU C++",
+        "tle_fast.cpp": "Run 5 at 0 by team1 Yes custom GNU C++",
+        "re_crashes.cpp": "Run 6 at 0 by team1 No - Run-time Error custom GNU C++",
+        "re_wrong.cpp": "Run 7 at 0 by team1 Wrong Answer custom GNU C++",
+        "re_ce.cpp": "Run 8 at 0 by team1 Compilation Error custom GNU C++",
+    }
+    recorded_timeouts: list[tuple[str, int, bool]] = []
+
+    def _fake_pc2_runner(
+        testcases_dir: Path,
+        submissions: list[SubmissionSpec],
+        *,
+        output_dir: Path | None = None,
+        timeout_sec: int = 5,
+        allow_missing_ans: bool = True,
+        **_kwargs: Any,
+    ) -> list[PC2RunResult]:
+        _ = testcases_dir
+        assert output_dir is not None
+        recorded_timeouts.append((output_dir.name, timeout_sec, allow_missing_ans))
+        out: list[PC2RunResult] = []
+        for idx, spec in enumerate(submissions, start=1):
+            sol_dir = output_dir / spec.path.stem
+            sol_dir.mkdir(parents=True, exist_ok=True)
+            v_line = verdicts_by_name[spec.path.name]
+            (sol_dir / "verdict.txt").write_text(v_line + "\n", encoding="utf-8")
+            out_file = sol_dir / "01.out"
+            out_file.write_text("0\n", encoding="utf-8")
+            out.append(
+                PC2RunResult(
+                    run_id=idx,
+                    solution_path=spec.path,
+                    language="GNU C++",
+                    verdict_line=v_line,
+                    output_dir=sol_dir,
+                    testcase_outputs={"01": out_file},
+                )
+            )
+        return out
+
+    monkeypatch.setattr(ov_mod, "run_solutions_in_pc2", _fake_pc2_runner)
+
+    wa_warns: list[str] = []
+    wa_res = await check_solutions_in_pc2_for_problem(
+        prob_dir, "WA", on_warning=wa_warns.append
+    )
+    # WA getting Run-time Error counts as rejected (no warning), only Yes warns.
+    assert wa_res["matched_count"] == 2
+    assert wa_res["unexpected_ac_count"] == 1
+    assert wa_res["warning_count"] == 1
+    assert "wa_escapes.cpp" in wa_warns[0]
+    assert not any("wa_runtime.cpp" in w for w in wa_warns)
+
+    # Run TLE & RE via PipelineStep factories to verify wrapper + exact TLE timeout
+    prob = DetectedProblem(
+        index="A", name="Checks", url="https://codeforces.com/contest/1/problem/A"
+    )
+    flow = ProblemFlowState(index="A", output_dir=prob_dir)
+    chat_events: list[tuple[str, str, str]] = []
+
+    class _DummyCtx:
+        def __init__(self) -> None:
+            self.problem = prob
+            self.problem_dir = prob_dir
+            self.flow = flow
+
+        def emit_chat(
+            self, role: str, text: str, *, step_label: str = "", force_emit: bool = False
+        ) -> None:
+            _ = force_emit
+            chat_events.append((role, step_label, text))
+
+    tle_summary = await make_check_tle_pipeline_step().handler(_DummyCtx())  # type: ignore[arg-type]
+    assert "1/2 TLE matched, 1 warning(s) (1 got AC!)" == tle_summary
+    # RE getting Wrong Answer counts as non-AC (no warning); Compilation Error still warns.
+    re_summary = await make_check_re_pipeline_step().handler(_DummyCtx())  # type: ignore[arg-type]
+    assert "2/3 RE matched, 1 warning(s)" == re_summary
+    assert any(role == "retry" and "tle_fast.cpp" in txt for role, _, txt in chat_events)
+    assert not any(role == "retry" and "re_wrong.cpp" in txt for role, _, txt in chat_events)
+    assert any(role == "retry" and "re_ce.cpp" in txt for role, _, txt in chat_events)
+
+    # WA uses add_margin=True (2s) and require_ans=True (allow_missing_ans=False);
+    # TLE uses exact TL add_margin=False (1s); RE uses add_margin=True (2s).
+    assert recorded_timeouts == [
+        ("WA", 2, False),
+        ("TLE", 1, True),
+        ("RE", 2, True),
+    ]
+
+    # Cache inference and validation must recognize all three check steps.
+    inferred = load_problem_step_cache(prob_dir, prob=prob)
+    assert inferred["steps"]["check_wa"]["status"] == "done"
+    assert "1 got AC!" in inferred["steps"]["check_wa"]["detail"]
+    assert inferred["steps"]["check_tle"]["status"] == "done"
+    assert inferred["steps"]["check_re"]["status"] == "done"
+    for skey in ("check_wa", "check_tle", "check_re"):
+        assert _is_cached_step_valid(skey, "done", prob_dir, prob, DumpOptions())
+
+    assert make_check_wa_pipeline_step().key == "check_wa"

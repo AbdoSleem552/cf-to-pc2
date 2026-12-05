@@ -1,4 +1,5 @@
 from .ai_agent import (
+    build_generator_update_message,
     detect_problem_type_with_ai,
     generate_standard_tests_with_ai,
     is_transient_busy_error,
@@ -7,6 +8,7 @@ from .ai_agent import (
     make_detect_type_pipeline_step,
     make_generate_tests_pipeline_step,
     run_prompt_with_agent,
+    update_generator_with_ai,
 )
 from .cf_parser import (
     DetectedAttachment,
@@ -30,6 +32,8 @@ from .dumper import (
     ChatEntry,
     ContestDumper,
     DumpOptions,
+    GraphTransition,
+    PipelineEdge,
     PipelineStep,
     ProblemContext,
     ProblemFlowState,
@@ -47,7 +51,16 @@ from .models import (
     ExtensionTimeoutError,
 )
 from .output_verifier import (
+    BUCKET_CHECK_SPECS,
+    BucketCheckSpec,
+    check_solutions_in_pc2_for_problem,
+    classify_pc2_verdict,
     find_ac_solutions,
+    find_solutions_by_bucket,
+    make_check_bucket_pipeline_step,
+    make_check_re_pipeline_step,
+    make_check_tle_pipeline_step,
+    make_check_wa_pipeline_step,
     make_run_ac_pc2_pipeline_step,
     make_verify_outputs_pipeline_step,
     parse_epsilon,
@@ -62,9 +75,11 @@ from .solutions_dumper import (
 )
 
 __all__ = [
+    "BUCKET_CHECK_SPECS",
     "CONFIG_PATH",
     "AppConfig",
     "BridgeError",
+    "BucketCheckSpec",
     "ChatEntry",
     "CodeforcesBridgeClient",
     "CodeforcesBridgeServer",
@@ -77,7 +92,9 @@ __all__ = [
     "ExtensionRequest",
     "ExtensionResponse",
     "ExtensionTimeoutError",
+    "GraphTransition",
     "ParsedTarget",
+    "PipelineEdge",
     "PipelineStep",
     "ProblemContext",
     "ProblemFlowState",
@@ -87,9 +104,13 @@ __all__ = [
     "SolutionFetcher",
     "StepRecord",
     "SubmissionCandidate",
+    "build_generator_update_message",
+    "check_solutions_in_pc2_for_problem",
+    "classify_pc2_verdict",
     "clear_contest_step_cache",
     "detect_problem_type_with_ai",
     "find_ac_solutions",
+    "find_solutions_by_bucket",
     "generate_standard_tests_with_ai",
     "is_transient_busy_error",
     "language_to_extension",
@@ -97,6 +118,10 @@ __all__ = [
     "load_config",
     "load_problem_step_cache",
     "load_prompt",
+    "make_check_bucket_pipeline_step",
+    "make_check_re_pipeline_step",
+    "make_check_tle_pipeline_step",
+    "make_check_wa_pipeline_step",
     "make_detect_type_pipeline_step",
     "make_dump_solutions_pipeline_step",
     "make_generate_tests_pipeline_step",
@@ -109,5 +134,6 @@ __all__ = [
     "run_prompt_with_agent",
     "save_config",
     "save_problem_step_cache",
+    "update_generator_with_ai",
     "verify_ac_outputs_for_problem",
 ]

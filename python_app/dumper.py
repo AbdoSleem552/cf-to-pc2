@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime as dt
 import html
+import itertools
 import json
 import re
 import time
@@ -97,9 +98,38 @@ class DumpOptions:
     download_attachments: bool = True
     download_images: bool = True
     use_cache: bool = True
+    max_repair_cycles: int = 2
 
 
 STEP_CACHE_FILENAME = "step_cache.json"
+
+
+@dataclass(frozen=True)
+class PipelineEdge:
+    """Directed edge between pipeline step nodes (normal flow or repair cycle)."""
+
+    source: str
+    target: str
+    kind: str = "next"  # next | cycle
+    label: str = ""
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "source": self.source,
+            "target": self.target,
+            "kind": self.kind,
+            "label": self.label,
+        }
+
+
+@dataclass
+class GraphTransition:
+    """Optional graph routing result returned by a PipelineStep handler."""
+
+    detail: str
+    jump_to: str | None = None
+    reason: str = ""
+    feedback: dict[str, Any] | None = None
 
 
 @dataclass
@@ -111,6 +141,7 @@ class StepRecord:
     status: str = "pending"  # pending | running | done | skipped | failed
     detail: str = ""
     duration_ms: int | None = None
+    visits: int = 0
 
     def copy(self) -> StepRecord:
         return StepRecord(
@@ -119,6 +150,7 @@ class StepRecord:
             status=self.status,
             detail=self.detail,
             duration_ms=self.duration_ms,
+            visits=self.visits,
         )
 
 
@@ -142,15 +174,19 @@ class ChatEntry:
 
 @dataclass
 class ProblemFlowState:
-    """Tracks the ordered single-flow execution status of a single problem."""
+    """Tracks the cyclic graph execution status of a single problem."""
 
     index: str
     overall_status: str = "pending"  # pending | queued | running | done | skipped | failed
     current_step_label: str = ""
     steps: list[StepRecord] = field(default_factory=list)
+    edges: list[dict[str, str]] = field(default_factory=list)
     output_dir: Path | None = None
     saved_files: list[str] = field(default_factory=list)
     chat_log: list[ChatEntry] = field(default_factory=list)
+    cycle_count: int = 0
+    active_edge: tuple[str, str] | None = None
+    cycle_history: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
 
     def append_chat(
@@ -188,9 +224,15 @@ class ProblemFlowState:
             "skipped": "–",
             "failed": "✕",
         }
-        return " → ".join(
-            f"{symbols.get(step.status, '○')} {step.label}" for step in self.steps
-        )
+        parts = [
+            f"{symbols.get(step.status, '○')} {step.label}"
+            f"{f' ×{step.visits}' if step.visits > 1 else ''}"
+            for step in self.steps
+        ]
+        summary = " → ".join(parts)
+        if self.cycle_count > 0:
+            summary += f"  [↺ {self.cycle_count} cycle{'s' if self.cycle_count > 1 else ''}]"
+        return summary
 
     def copy(self) -> ProblemFlowState:
         return ProblemFlowState(
@@ -198,16 +240,20 @@ class ProblemFlowState:
             overall_status=self.overall_status,
             current_step_label=self.current_step_label,
             steps=[s.copy() for s in self.steps],
+            edges=[dict(e) for e in self.edges],
             output_dir=self.output_dir,
             saved_files=list(self.saved_files),
             chat_log=[c.copy() for c in self.chat_log],
+            cycle_count=self.cycle_count,
+            active_edge=self.active_edge,
+            cycle_history=[dict(item) for item in self.cycle_history],
             error=self.error,
         )
 
 
 @dataclass
 class ProblemContext:
-    """Context passed through every step of a problem's sequential flow."""
+    """Context passed through every node of a problem's workflow graph."""
 
     contest: DetectedContest
     problem: DetectedProblem
@@ -218,6 +264,9 @@ class ProblemContext:
     options: DumpOptions
     flow: ProblemFlowState
     on_update: Callable[[], None] | None = None
+    cycle_count: int = 0
+    max_cycles: int = 2
+    pending_cycle_feedback: dict[str, Any] | None = None
     _last_stream_emit: float = field(default=0.0, repr=False)
 
     def emit_chat(
@@ -241,11 +290,12 @@ class ProblemContext:
 
 @dataclass
 class PipelineStep:
-    """Definition of one ordered step in the per-problem flow."""
+    """Definition of one node in the per-problem workflow graph."""
 
     key: str
     label: str
-    handler: Callable[[ProblemContext], Awaitable[str]]
+    handler: Callable[[ProblemContext], Awaitable[str | GraphTransition]]
+    cycle_targets: tuple[str, ...] = ()
 
 
 def _is_cf_host_url(url: str) -> bool:
@@ -544,6 +594,34 @@ def _infer_disk_cache(prob_dir: Path, prob: DetectedProblem) -> dict[str, Any]:
                 saved_files.append(f"inputs/{ans.name}")
         steps["verify_outputs"] = {"status": "done", "detail": detail, "duration_ms": 0}
 
+    for bucket, step_key in (("WA", "check_wa"), ("TLE", "check_tle"), ("RE", "check_re")):
+        chk_summary = prob_dir / "check_outputs" / bucket / "summary.json"
+        if not chk_summary.is_file():
+            continue
+        saved_files.append(f"check_outputs/{bucket}/summary.json")
+        detail = f"Cached on disk (check_outputs/{bucket}/)"
+        try:
+            chk_data = json.loads(chk_summary.read_text(encoding="utf-8"))
+            matched = int(chk_data.get("matched_count", 0))
+            total = int(chk_data.get("checked_count", 0))
+            warn_cnt = int(chk_data.get("warning_count", 0))
+            unexp_ac = int(chk_data.get("unexpected_ac_count", 0))
+            if warn_cnt:
+                extra = f" ({unexp_ac} got AC!)" if unexp_ac else ""
+                detail = f"{matched}/{total} {bucket} matched, {warn_cnt} warning(s){extra}"
+            else:
+                detail = f"{matched}/{total} {bucket} matched"
+            for sol in chk_data.get("solutions") or []:
+                for rel in (sol.get("outputs") or {}).values():
+                    if rel and rel not in saved_files:
+                        saved_files.append(rel)
+                vfile = sol.get("verdict_file")
+                if vfile and vfile not in saved_files:
+                    saved_files.append(vfile)
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            pass
+        steps[step_key] = {"status": "done", "detail": detail, "duration_ms": 0}
+
     if not steps:
         return {}
     return {"steps": steps, "saved_files": saved_files, "chat_log": []}
@@ -553,16 +631,34 @@ def load_problem_step_cache(
     prob_dir: Path, prob: DetectedProblem | None = None
 ) -> dict[str, Any]:
     cache_path = prob_dir / STEP_CACHE_FILENAME
+    data: dict[str, Any] = {}
     if cache_path.is_file():
         try:
-            data = json.loads(cache_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
+            loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
         except (OSError, json.JSONDecodeError):
-            pass
-    if prob is not None:
-        return _infer_disk_cache(prob_dir, prob)
-    return {}
+            data = {}
+
+    if prob is None:
+        return data
+
+    inferred = _infer_disk_cache(prob_dir, prob)
+    if not data:
+        return inferred
+    if not inferred:
+        return data
+
+    merged_steps = dict(inferred.get("steps") or {})
+    merged_steps.update(dict(data.get("steps") or {}))
+    merged_files = list(data.get("saved_files") or [])
+    for rel in inferred.get("saved_files") or []:
+        if rel not in merged_files:
+            merged_files.append(rel)
+    data = dict(data)
+    data["steps"] = merged_steps
+    data["saved_files"] = merged_files
+    return data
 
 
 def save_problem_step_cache(
@@ -582,8 +678,9 @@ def save_problem_step_cache(
                 "status": step.status,
                 "detail": step.detail,
                 "duration_ms": step.duration_ms,
+                "visits": step.visits,
             }
-        elif step.status == "failed" and step.key in merged_steps:
+        elif step.status in {"failed", "pending"} and step.key in merged_steps:
             merged_steps.pop(step.key, None)
 
     merged_files: list[str] = list(existing.get("saved_files") or [])
@@ -595,6 +692,8 @@ def save_problem_step_cache(
         "contest_id": contest_id,
         "problem_index": flow.index,
         "updated_at": dt.datetime.now().astimezone().isoformat(),
+        "cycle_count": flow.cycle_count,
+        "cycle_history": list(flow.cycle_history[-20:]),
         "steps": merged_steps,
         "saved_files": merged_files,
         "chat_log": [
@@ -682,6 +781,12 @@ def _is_cached_step_valid(
         if status == "skipped":
             return True
         return (prob_dir / "verification_report.json").is_file()
+    check_bucket_map = {"check_wa": "WA", "check_tle": "TLE", "check_re": "RE"}
+    if step_key in check_bucket_map:
+        if status == "skipped":
+            return True
+        bucket = check_bucket_map[step_key]
+        return (prob_dir / "check_outputs" / bucket / "summary.json").is_file()
     return True
 
 
@@ -701,6 +806,44 @@ class ContestDumper:
     ) -> list[PipelineStep]:
         return [*DEFAULT_STEPS, *self.extra_steps, *(extra_steps or [])]
 
+    @staticmethod
+    def get_pipeline_edges(steps: list[PipelineStep]) -> list[PipelineEdge]:
+        """Build directed forward edges and feedback cycle edges for a step list."""
+        edges: list[PipelineEdge] = []
+        present = {s.key for s in steps}
+        for src, dst in itertools.pairwise(steps):
+            edges.append(PipelineEdge(source=src.key, target=dst.key, kind="next"))
+
+        default_cycles = {
+            "check_wa": ("generate_tests", "WA passed"),
+            "check_tle": ("generate_tests", "TLE passed"),
+            "check_re": ("generate_tests", "RE passed"),
+        }
+        for step in steps:
+            if step.cycle_targets:
+                for target_key in step.cycle_targets:
+                    if target_key in present:
+                        edges.append(
+                            PipelineEdge(
+                                source=step.key,
+                                target=target_key,
+                                kind="cycle",
+                                label=default_cycles.get(step.key, (target_key, "retry"))[1],
+                            )
+                        )
+            elif step.key in default_cycles:
+                target_key, lbl = default_cycles[step.key]
+                if target_key in present:
+                    edges.append(
+                        PipelineEdge(
+                            source=step.key,
+                            target=target_key,
+                            kind="cycle",
+                            label=lbl,
+                        )
+                    )
+        return edges
+
     def build_initial_flows(
         self,
         contest: DetectedContest,
@@ -714,6 +857,7 @@ class ContestDumper:
         opts = options or DumpOptions(use_cache=use_cache)
         contest_dir = self.contest_output_dir(contest, output_dir)
         steps = self.get_pipeline_steps(extra_steps)
+        graph_edges = [e.to_dict() for e in self.get_pipeline_edges(steps)]
         flows: dict[str, ProblemFlowState] = {}
         for prob in contest.problems:
             is_selected = selected_indices is None or prob.index in selected_indices
@@ -747,6 +891,7 @@ class ContestDumper:
                             status=str(c_info["status"]),
                             detail=str(c_info.get("detail") or "Cached"),
                             duration_ms=c_info.get("duration_ms"),
+                            visits=int(c_info.get("visits") or 1),
                         )
                     )
                 else:
@@ -788,11 +933,18 @@ class ContestDumper:
                 overall_status=overall,
                 current_step_label=current_lbl,
                 steps=step_records,
+                edges=graph_edges,
                 output_dir=prob_dir,
                 saved_files=[
                     str(f) for f in (cache_data.get("saved_files") or [])
                 ],
                 chat_log=chat_entries,
+                cycle_count=int(cache_data.get("cycle_count") or 0),
+                cycle_history=[
+                    dict(item)
+                    for item in (cache_data.get("cycle_history") or [])
+                    if isinstance(item, dict)
+                ],
             )
         return flows
 
@@ -972,6 +1124,370 @@ class ContestDumper:
             source="+".join(source_parts) or "html",
         )
 
+    @staticmethod
+    def _reset_downstream_for_cycle(
+        prob_dir: Path,
+        steps: list[PipelineStep],
+        flow: ProblemFlowState,
+        target_idx: int,
+    ) -> None:
+        """Reset test-dependent nodes from `target_idx` onward and drop stale summaries."""
+        stale_files = [
+            prob_dir / "ac_outputs" / "summary.json",
+            prob_dir / "verification_report.json",
+            prob_dir / "check_outputs" / "WA" / "summary.json",
+            prob_dir / "check_outputs" / "TLE" / "summary.json",
+            prob_dir / "check_outputs" / "RE" / "summary.json",
+        ]
+        for stale in stale_files:
+            stale.unlink(missing_ok=True)
+
+        for idx in range(target_idx, len(steps)):
+            rec = flow.steps[idx]
+            # Keep already-dumped CF submissions cached across generator-refinement cycles.
+            if rec.key == "dump_solutions" and rec.status == "done":
+                continue
+            rec.status = "pending"
+            rec.detail = ""
+
+    @staticmethod
+    def _cached_check_cycle_feedback(
+        prob_dir: Path, step_key: str
+    ) -> GraphTransition | None:
+        """Return a GraphTransition if a cached WA/TLE/RE summary still has escaping solutions."""
+        bucket_map = {"check_wa": "WA", "check_tle": "TLE", "check_re": "RE"}
+        bucket = bucket_map.get(step_key)
+        if bucket is None:
+            return None
+        summary_file = prob_dir / "check_outputs" / bucket / "summary.json"
+        if not summary_file.is_file():
+            return None
+        try:
+            data = json.loads(summary_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        escaping = [
+            {
+                "bucket": bucket,
+                "solution": str(item.get("solution") or ""),
+                "rel_path": f"solutions/{bucket}/{item.get('solution') or ''}",
+                "verdict_line": str(item.get("verdict_line") or ""),
+                "actual_verdict": str(item.get("actual_verdict") or "AC"),
+            }
+            for item in (data.get("solutions") or [])
+            if item.get("status") == "unexpected_ac"
+        ]
+        if not escaping:
+            return None
+        names = ", ".join(e["solution"] for e in escaping)
+        matched = int(data.get("matched_count", 0))
+        total = int(data.get("checked_count", 0))
+        warn_cnt = int(data.get("warning_count", 0))
+        detail = f"{matched}/{total} {bucket} matched, {warn_cnt} warning(s) ({len(escaping)} got AC!)"
+        return GraphTransition(
+            detail=detail,
+            jump_to="generate_tests",
+            reason=f"{bucket} passed cached tests: {names}",
+            feedback={"bucket": bucket, "escaping": escaping},
+        )
+
+    async def run_problem_steps(
+        self,
+        contest: DetectedContest,
+        prob: DetectedProblem,
+        flow: ProblemFlowState,
+        steps: list[PipelineStep],
+        *,
+        contest_dir: Path,
+        options: DumpOptions | None = None,
+        use_cache: bool = True,
+        force_from_key: str | None = None,
+        stop_on_error: bool = False,
+        on_progress: Callable[[str], None] | None = None,
+        on_problem_update: Callable[[str, ProblemFlowState], None] | None = None,
+    ) -> ProblemFlowState:
+        """Execute a problem's workflow graph, following repair cycle edges up to `max_repair_cycles`."""
+        opts = options or DumpOptions(use_cache=use_cache)
+        assert flow.output_dir is not None
+        rec_by_key = {r.key: r for r in flow.steps}
+        cached_steps: dict[str, Any] = {}
+        if opts.use_cache:
+            cached_steps = dict(
+                load_problem_step_cache(flow.output_dir, prob).get("steps") or {}
+            )
+
+        reconciled: list[StepRecord] = []
+        for s in steps:
+            existing_rec = rec_by_key.get(s.key)
+            if existing_rec is not None and (
+                existing_rec.status != "pending" or s.key not in cached_steps
+            ):
+                reconciled.append(existing_rec)
+                continue
+            c_info = cached_steps.get(s.key) if opts.use_cache else None
+            if isinstance(c_info, dict) and _is_cached_step_valid(
+                s.key,
+                str(c_info.get("status") or ""),
+                flow.output_dir,
+                prob,
+                opts,
+            ):
+                reconciled.append(
+                    StepRecord(
+                        key=s.key,
+                        label=s.label,
+                        status=str(c_info["status"]),
+                        detail=str(c_info.get("detail") or "Cached"),
+                        duration_ms=c_info.get("duration_ms"),
+                        visits=int(c_info.get("visits") or 1),
+                    )
+                )
+            else:
+                reconciled.append(
+                    existing_rec or StepRecord(key=s.key, label=s.label)
+                )
+        flow.steps = reconciled
+        flow.edges = [e.to_dict() for e in self.get_pipeline_edges(steps)]
+        flow.overall_status = "running"
+        flow.error = None
+        flow.active_edge = None
+
+        target = ParsedTarget(
+            kind=contest.kind,
+            contest_id=contest.contest_id,
+            group_id=contest.group_id,
+            explicit_kind=True,
+        )
+
+        def emit_prob() -> None:
+            if on_problem_update:
+                on_problem_update(prob.index, flow.copy())
+
+        def emit_prog(msg: str) -> None:
+            if on_progress:
+                on_progress(msg)
+
+        ctx = ProblemContext(
+            contest=contest,
+            problem=prob,
+            target=target,
+            contest_dir=contest_dir,
+            problem_dir=flow.output_dir,
+            server=self.server,
+            options=opts,
+            flow=flow,
+            on_update=emit_prob,
+            cycle_count=0,
+            max_cycles=max(0, int(opts.max_repair_cycles)),
+        )
+
+        key_to_idx = {s.key: i for i, s in enumerate(steps)}
+        step_idx = 0
+        if force_from_key and force_from_key in key_to_idx:
+            step_idx = key_to_idx[force_from_key]
+
+        cycles_this_run = 0
+        aborted = False
+
+        def _apply_cycle_jump(
+            src_step: PipelineStep,
+            src_rec: StepRecord,
+            transition: GraphTransition,
+            target_idx: int,
+        ) -> int:
+            nonlocal cycles_this_run, force_from_key
+            target_key = transition.jump_to
+            assert target_key is not None
+            assert flow.output_dir is not None
+            cycles_this_run += 1
+            flow.cycle_count += 1
+            ctx.cycle_count = cycles_this_run
+            ctx.pending_cycle_feedback = transition.feedback
+            flow.active_edge = (src_step.key, target_key)
+            src_rec.status = "done"
+            flow.cycle_history.append(
+                {
+                    "cycle": flow.cycle_count,
+                    "from": src_step.key,
+                    "to": target_key,
+                    "reason": transition.reason or transition.detail,
+                }
+            )
+            ctx.emit_chat(
+                "retry",
+                f"Cycle #{flow.cycle_count}/{ctx.max_cycles}: "
+                f"{src_step.label} -> {steps[target_idx].label} "
+                f"({transition.reason or transition.detail})",
+                step_label=src_step.label,
+                force_emit=True,
+            )
+            self._reset_downstream_for_cycle(
+                flow.output_dir, steps, flow, target_idx
+            )
+            # After a cycle triggers, normal cache checks resume per reset.
+            force_from_key = None
+            save_problem_step_cache(contest.contest_id, flow.output_dir, flow)
+            emit_prob()
+            return target_idx
+
+        while step_idx < len(steps):
+            step = steps[step_idx]
+            record = flow.steps[step_idx]
+
+            bypass_cache = force_from_key is not None and step_idx >= key_to_idx.get(
+                force_from_key, len(steps)
+            )
+            already_dumped_in_cycle = (
+                cycles_this_run > 0
+                and step.key == "dump_solutions"
+                and record.status == "done"
+            )
+            if already_dumped_in_cycle or (
+                not bypass_cache
+                and opts.use_cache
+                and _is_cached_step_valid(
+                    step.key, record.status, flow.output_dir, prob, opts
+                )
+            ):
+                cached_transition = (
+                    self._cached_check_cycle_feedback(flow.output_dir, step.key)
+                    if (
+                        not already_dumped_in_cycle
+                        and cycles_this_run == 0
+                        and cycles_this_run < ctx.max_cycles
+                    )
+                    else None
+                )
+                if (
+                    cached_transition is not None
+                    and cached_transition.jump_to is not None
+                    and cached_transition.jump_to in key_to_idx
+                    and key_to_idx[cached_transition.jump_to] < step_idx
+                ):
+                    step_idx = _apply_cycle_jump(
+                        step,
+                        record,
+                        cached_transition,
+                        key_to_idx[cached_transition.jump_to],
+                    )
+                    continue
+
+                flow.current_step_label = f"Cached: {step.label}"
+                ctx.emit_chat(
+                    "step",
+                    f"Cached ({record.status}): {record.detail or step.label}",
+                    step_label=step.label,
+                    force_emit=True,
+                )
+                if step_idx + 1 < len(steps):
+                    flow.active_edge = (step.key, steps[step_idx + 1].key)
+                emit_prob()
+                step_idx += 1
+                continue
+
+            record.status = "running"
+            record.visits += 1
+            flow.current_step_label = step.label
+            flow.active_edge = None
+            emit_prog(f"[{prob.index}] {step.label}...")
+            visit_tag = f" (visit #{record.visits})" if record.visits > 1 else ""
+            ctx.emit_chat(
+                "step",
+                f"Started: {step.label}{visit_tag}",
+                step_label=step.label,
+                force_emit=True,
+            )
+            emit_prob()
+
+            t0 = time.perf_counter()
+            try:
+                outcome = await step.handler(ctx)
+                record.duration_ms = int((time.perf_counter() - t0) * 1000)
+
+                if isinstance(outcome, GraphTransition):
+                    record.detail = outcome.detail
+                    jump_target = outcome.jump_to
+                    if (
+                        jump_target
+                        and jump_target in key_to_idx
+                        and key_to_idx[jump_target] < step_idx
+                    ):
+                        target_idx = key_to_idx[jump_target]
+                        if cycles_this_run < ctx.max_cycles:
+                            step_idx = _apply_cycle_jump(
+                                step, record, outcome, target_idx
+                            )
+                            continue
+
+                        record.status = "done"
+                        ctx.emit_chat(
+                            "retry",
+                            f"Max repair cycles ({ctx.max_cycles}) reached after {step.label}; continuing pipeline.",
+                            step_label=step.label,
+                            force_emit=True,
+                        )
+                    else:
+                        record.status = "done"
+                else:
+                    record.status = "done"
+                    record.detail = outcome
+
+                ctx.emit_chat(
+                    "step",
+                    f"Done ({record.duration_ms} ms): {record.detail}",
+                    step_label=step.label,
+                    force_emit=True,
+                )
+                save_problem_step_cache(contest.contest_id, flow.output_dir, flow)
+            except SkipStep as skip_exc:
+                record.duration_ms = int((time.perf_counter() - t0) * 1000)
+                record.status = "skipped"
+                record.detail = str(skip_exc)
+                ctx.emit_chat(
+                    "step",
+                    f"Skipped: {skip_exc}",
+                    step_label=step.label,
+                    force_emit=True,
+                )
+                save_problem_step_cache(contest.contest_id, flow.output_dir, flow)
+            except Exception as exc:
+                record.duration_ms = int((time.perf_counter() - t0) * 1000)
+                record.status = "failed"
+                record.detail = str(exc)
+                flow.overall_status = "failed"
+                flow.error = str(exc)
+                flow.current_step_label = f"Failed at {step.label}"
+                ctx.emit_chat(
+                    "error",
+                    f"Failed: {exc}",
+                    step_label=step.label,
+                    force_emit=True,
+                )
+                aborted = True
+                for rest_idx in range(step_idx + 1, len(steps)):
+                    flow.steps[rest_idx].status = "skipped"
+                    flow.steps[rest_idx].detail = "Skipped due to previous step failure"
+                emit_prob()
+                if stop_on_error:
+                    raise
+                break
+
+            if step_idx + 1 < len(steps):
+                flow.active_edge = (step.key, steps[step_idx + 1].key)
+            emit_prob()
+            step_idx += 1
+
+        if not aborted:
+            flow.overall_status = "done"
+            flow.active_edge = None
+            flow.current_step_label = (
+                f"Completed ({flow.cycle_count} cycle(s))"
+                if flow.cycle_count
+                else "Completed"
+            )
+            emit_prob()
+        return flow
+
     async def dump_contest(
         self,
         contest: DetectedContest,
@@ -1057,111 +1573,24 @@ class ContestDumper:
                 done_units += 1
                 emit_progress(f"Finished attachment: {att.title}")
 
-        target = ParsedTarget(
-            kind=contest.kind,
-            contest_id=contest.contest_id,
-            group_id=contest.group_id,
-            explicit_kind=True,
-        )
-
-        # Strict sequential problem-by-problem execution in contest order.
+        # Strict sequential problem-by-problem execution through the workflow graph.
         for prob in contest.problems:
             if selected_indices is not None and prob.index not in selected_indices:
                 continue
 
             flow = flows[prob.index]
-            assert flow.output_dir is not None
-            flow.overall_status = "running"
-            flow.error = None
-
-            def _notify_this_problem(p_idx: str = prob.index) -> None:
-                emit_problem(p_idx)
-
-            ctx = ProblemContext(
-                contest=contest,
-                problem=prob,
-                target=target,
+            await self.run_problem_steps(
+                contest,
+                prob,
+                flow,
+                steps,
                 contest_dir=contest_dir,
-                problem_dir=flow.output_dir,
-                server=self.server,
                 options=opts,
-                flow=flow,
-                on_update=_notify_this_problem,
+                use_cache=opts.use_cache,
+                stop_on_error=stop_on_error,
+                on_progress=emit_progress,
+                on_problem_update=on_problem_update,
             )
-
-            aborted = False
-            for step, record in zip(steps, flow.steps, strict=True):
-                if aborted:
-                    record.status = "skipped"
-                    record.detail = "Skipped due to previous step failure"
-                    continue
-
-                if opts.use_cache and _is_cached_step_valid(
-                    step.key, record.status, flow.output_dir, prob, opts
-                ):
-                    flow.current_step_label = f"Cached: {step.label}"
-                    ctx.emit_chat(
-                        "step",
-                        f"Cached ({record.status}): {record.detail or step.label}",
-                        step_label=step.label,
-                        force_emit=True,
-                    )
-                    emit_problem(prob.index)
-                    continue
-
-                record.status = "running"
-                flow.current_step_label = step.label
-                emit_progress(f"[{prob.index}] {step.label}...")
-                ctx.emit_chat("step", f"Started: {step.label}", step_label=step.label)
-
-                t0 = time.perf_counter()
-                try:
-                    detail = await step.handler(ctx)
-                    record.duration_ms = int((time.perf_counter() - t0) * 1000)
-                    record.status = "done"
-                    record.detail = detail
-                    ctx.emit_chat(
-                        "step",
-                        f"Done ({record.duration_ms} ms): {detail}",
-                        step_label=step.label,
-                        force_emit=True,
-                    )
-                    save_problem_step_cache(contest.contest_id, flow.output_dir, flow)
-                except SkipStep as skip_exc:
-                    record.duration_ms = int((time.perf_counter() - t0) * 1000)
-                    record.status = "skipped"
-                    record.detail = str(skip_exc)
-                    ctx.emit_chat(
-                        "step",
-                        f"Skipped: {skip_exc}",
-                        step_label=step.label,
-                        force_emit=True,
-                    )
-                    save_problem_step_cache(contest.contest_id, flow.output_dir, flow)
-                except Exception as exc:
-                    record.duration_ms = int((time.perf_counter() - t0) * 1000)
-                    record.status = "failed"
-                    record.detail = str(exc)
-                    flow.overall_status = "failed"
-                    flow.error = str(exc)
-                    flow.current_step_label = f"Failed at {step.label}"
-                    ctx.emit_chat(
-                        "error",
-                        f"Failed: {exc}",
-                        step_label=step.label,
-                        force_emit=True,
-                    )
-                    aborted = True
-                    if stop_on_error:
-                        emit_problem(prob.index)
-                        raise
-
-                emit_problem(prob.index)
-
-            if not aborted:
-                flow.overall_status = "done"
-                flow.current_step_label = "Completed"
-                emit_problem(prob.index)
 
             done_units += 1
             emit_progress(

@@ -478,8 +478,110 @@ def build_test_generator_message(problem_dir: Path) -> str:
     return "\n\n".join(parts)
 
 
-async def generate_standard_tests_with_ai(
+def _collect_escaping_solutions_from_disk(problem_dir: Path) -> list[dict[str, Any]]:
+    """Read any `unexpected_ac` entries from `check_outputs/{WA,TLE,RE}/summary.json`."""
+    found: list[dict[str, Any]] = []
+    for bucket in ("WA", "TLE", "RE"):
+        summary_file = problem_dir / "check_outputs" / bucket / "summary.json"
+        if not summary_file.is_file():
+            continue
+        try:
+            data = json.loads(summary_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        for item in data.get("solutions") or []:
+            if item.get("status") == "unexpected_ac":
+                sol_name = str(item.get("solution") or "")
+                found.append(
+                    {
+                        "bucket": bucket,
+                        "solution": sol_name,
+                        "rel_path": f"solutions/{bucket}/{sol_name}",
+                        "verdict_line": str(item.get("verdict_line") or ""),
+                        "actual_verdict": str(item.get("actual_verdict") or "AC"),
+                    }
+                )
+    return found
+
+
+def build_generator_update_message(
     problem_dir: Path,
+    escaping_solutions: list[dict[str, Any]],
+) -> str:
+    """Build prompt input with problem statement, old `generator.py`, and passing wrong solutions."""
+    parts: list[str] = [
+        f"Update the Python 3 test generator for the problem in: {problem_dir}"
+    ]
+
+    problem_json_path = problem_dir / "problem.json"
+    if problem_json_path.is_file():
+        meta = json.loads(problem_json_path.read_text(encoding="utf-8"))
+        compact_meta = {
+            "index": meta.get("index"),
+            "name": meta.get("name"),
+            "url": meta.get("url"),
+            "time_limit": meta.get("time_limit"),
+            "memory_limit": meta.get("memory_limit"),
+            "input_output": meta.get("input_output"),
+        }
+        parts.append(
+            "## problem.json\n" + json.dumps(compact_meta, indent=2, ensure_ascii=False)
+        )
+
+    pt_path = problem_dir / "problem_type.json"
+    if pt_path.is_file():
+        parts.append("## problem_type.json\n" + pt_path.read_text(encoding="utf-8"))
+
+    stmt_md_path = problem_dir / "statement.md"
+    if stmt_md_path.is_file():
+        parts.append("## statement.md\n" + stmt_md_path.read_text(encoding="utf-8"))
+
+    gen_path = problem_dir / "generator.py"
+    if gen_path.is_file():
+        parts.append(
+            f"## Existing generator.py\n```python\n{gen_path.read_text(encoding='utf-8').rstrip()}\n```"
+        )
+    else:
+        parts.append("## Existing generator.py\n(Not created yet — generate full initial + hack tests.)")
+
+    inputs_dir = problem_dir / "inputs"
+    if inputs_dir.is_dir():
+        existing_ins = sorted(p.name for p in inputs_dir.glob("*.in") if p.is_file())
+        if existing_ins:
+            parts.append("## Current inputs/*.in\n" + ", ".join(existing_ins))
+
+    sol_blocks: list[str] = []
+    for entry in escaping_solutions[:4]:
+        bucket = str(entry.get("bucket") or "WA")
+        sol_name = str(entry.get("solution") or "")
+        rel_path = str(entry.get("rel_path") or f"solutions/{bucket}/{sol_name}")
+        sol_file = problem_dir / rel_path
+        src = ""
+        if sol_file.is_file():
+            src = sol_file.read_text(encoding="utf-8", errors="replace")
+            if len(src) > 10000:
+                src = src[:10000] + "\n# ... [truncated]"
+        ext = sol_file.suffix.lstrip(".") or "txt"
+        verdict_line = str(entry.get("verdict_line") or "Yes")
+        sol_blocks.append(
+            f"### Escaping {bucket} solution: `{sol_name}` (PC^2 verdict: `{verdict_line}`)\n"
+            f"```{ext}\n{src.rstrip()}\n```"
+        )
+    if sol_blocks:
+        parts.append("## Escaping Solutions That Unexpectedly Passed\n\n" + "\n\n".join(sol_blocks))
+
+    parts.append(
+        "Update `generator.py` to keep existing valid test cases AND add targeted hack tests that break "
+        "every escaping solution above (WA -> wrong output, TLE -> exceeds time limit, RE -> runtime crash). "
+        "Output ONLY ONE ```python``` fenced code block."
+    )
+    return "\n\n".join(parts)
+
+
+async def _generate_and_run_script(
+    problem_dir: Path,
+    prompt_name: str,
+    base_msg: str,
     *,
     api_key: str | None = None,
     model: str | None = None,
@@ -489,20 +591,6 @@ async def generate_standard_tests_with_ai(
     timeout_s: float = 60.0,
     max_code_attempts: int = 3,
 ) -> dict[str, Any]:
-    """Generate `generator.py` via AI and execute it to populate `<problem_dir>/inputs/*.in`."""
-    pt_path = problem_dir / "problem_type.json"
-    if pt_path.is_file():
-        try:
-            pt_data = json.loads(pt_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            pt_data = {}
-        ptype = str(pt_data.get("problem_type") or "standard").lower()
-        if pt_data.get("is_interactive") or (
-            ptype and ptype not in STANDARD_COMPATIBLE_TYPES
-        ):
-            raise SkipStep(f"Not a standard-input problem (type={ptype})")
-
-    base_msg = build_test_generator_message(problem_dir)
     extra_kwargs: dict[str, Any] = {}
     if on_chat_event is not None:
         extra_kwargs["on_chat_event"] = on_chat_event
@@ -514,7 +602,7 @@ async def generate_standard_tests_with_ai(
 
     for attempt in range(1, max(1, max_code_attempts) + 1):
         raw_output = await run_prompt_with_agent(
-            "generate_tests_standard",
+            prompt_name,
             current_msg,
             workspace_dir=problem_dir,
             api_key=api_key,
@@ -530,8 +618,14 @@ async def generate_standard_tests_with_ai(
             generator_path.write_text(code, encoding="utf-8")
 
             inputs_dir.mkdir(parents=True, exist_ok=True)
-            for stale in inputs_dir.glob("*.in"):
-                stale.unlink(missing_ok=True)
+            for pattern in ("*.in", "*.ans"):
+                for stale in inputs_dir.glob(pattern):
+                    stale.unlink(missing_ok=True)
+            outputs_dir = problem_dir / "outputs"
+            if outputs_dir.is_dir():
+                for stale in outputs_dir.glob("*.ans"):
+                    stale.unlink(missing_ok=True)
+            (problem_dir / "verification_report.json").unlink(missing_ok=True)
 
             if on_chat_event is not None:
                 on_chat_event(
@@ -600,7 +694,7 @@ async def generate_standard_tests_with_ai(
                 "## Repair Required\n"
                 f"Your previous response failed with error:\n{exc}\n\n"
                 "Output ONLY ONE complete, valid, self-contained Python 3 script inside "
-                "a ```python ... ``` fenced block (under ~200 lines, closed with ```). "
+                "a ```python ... ``` fenced block (under ~240 lines, closed with ```). "
                 "Do NOT write any prose outside the code block.\n"
                 f"Previous partial output tail:\n{prev_tail}"
             )
@@ -609,13 +703,90 @@ async def generate_standard_tests_with_ai(
     raise last_error
 
 
+async def generate_standard_tests_with_ai(
+    problem_dir: Path,
+    *,
+    api_key: str | None = None,
+    model: str | None = None,
+    prompts_dir: Path | None = None,
+    on_token: Callable[[str], None] | None = None,
+    on_chat_event: ChatEventCallback | None = None,
+    timeout_s: float = 60.0,
+    max_code_attempts: int = 3,
+) -> dict[str, Any]:
+    """Generate `generator.py` via AI and execute it to populate `<problem_dir>/inputs/*.in`."""
+    pt_path = problem_dir / "problem_type.json"
+    if pt_path.is_file():
+        try:
+            pt_data = json.loads(pt_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            pt_data = {}
+        ptype = str(pt_data.get("problem_type") or "standard").lower()
+        if pt_data.get("is_interactive") or (
+            ptype and ptype not in STANDARD_COMPATIBLE_TYPES
+        ):
+            raise SkipStep(f"Not a standard-input problem (type={ptype})")
+
+    base_msg = build_test_generator_message(problem_dir)
+    return await _generate_and_run_script(
+        problem_dir,
+        "generate_tests_standard",
+        base_msg,
+        api_key=api_key,
+        model=model,
+        prompts_dir=prompts_dir,
+        on_token=on_token,
+        on_chat_event=on_chat_event,
+        timeout_s=timeout_s,
+        max_code_attempts=max_code_attempts,
+    )
+
+
+async def update_generator_with_ai(
+    problem_dir: Path,
+    escaping_solutions: list[dict[str, Any]] | None = None,
+    *,
+    api_key: str | None = None,
+    model: str | None = None,
+    prompts_dir: Path | None = None,
+    on_token: Callable[[str], None] | None = None,
+    on_chat_event: ChatEventCallback | None = None,
+    timeout_s: float = 60.0,
+    max_code_attempts: int = 3,
+) -> dict[str, Any]:
+    """Update existing `generator.py` using AI to break passing WA/TLE/RE solutions."""
+    targets = (
+        list(escaping_solutions)
+        if escaping_solutions is not None
+        else _collect_escaping_solutions_from_disk(problem_dir)
+    )
+    if not targets:
+        raise SkipStep("No escaping WA/TLE/RE solutions found to refine against")
+
+    base_msg = build_generator_update_message(problem_dir, targets)
+    res = await _generate_and_run_script(
+        problem_dir,
+        "update_generator",
+        base_msg,
+        api_key=api_key,
+        model=model,
+        prompts_dir=prompts_dir,
+        on_token=on_token,
+        on_chat_event=on_chat_event,
+        timeout_s=timeout_s,
+        max_code_attempts=max_code_attempts,
+    )
+    res["updated_for"] = [str(t.get("solution") or "") for t in targets]
+    return res
+
+
 def make_generate_tests_pipeline_step(
     *,
     api_key: str | None = None,
     model: str | None = None,
     prompts_dir: Path | None = None,
 ) -> PipelineStep:
-    """Create a PipelineStep that builds `generator.py` and creates `inputs/*.in`."""
+    """Create a PipelineStep that builds or cycle-refines `generator.py` and `inputs/*.in`."""
 
     async def _step_generate_tests(ctx: ProblemContext) -> str:
         if not (ctx.problem_dir / "statement.md").is_file() and not (
@@ -628,14 +799,39 @@ def make_generate_tests_pipeline_step(
                 role, text, step_label="Generate Tests (AI)", append_to_last=append
             )
 
-        res = await generate_standard_tests_with_ai(
-            ctx.problem_dir,
-            api_key=api_key,
-            model=model,
-            prompts_dir=prompts_dir,
-            on_chat_event=_forward_chat,
-        )
-        ctx.flow.saved_files.append("generator.py")
+        feedback = ctx.pending_cycle_feedback
+        ctx.pending_cycle_feedback = None
+        if feedback and feedback.get("escaping"):
+            escaping = list(feedback["escaping"])
+            bucket = str(feedback.get("bucket") or "WA")
+            names = ", ".join(str(e.get("solution") or "") for e in escaping)
+            ctx.emit_chat(
+                "retry",
+                f"Refining generator.py via prompts/update_generator.md to catch {bucket}: {names}",
+                step_label="Generate Tests (AI)",
+                force_emit=True,
+            )
+            res = await update_generator_with_ai(
+                ctx.problem_dir,
+                escaping,
+                api_key=api_key,
+                model=model,
+                prompts_dir=prompts_dir,
+                on_chat_event=_forward_chat,
+            )
+            detail = f"Refined {res['count']} test(s) to catch {bucket} ({names})"
+        else:
+            res = await generate_standard_tests_with_ai(
+                ctx.problem_dir,
+                api_key=api_key,
+                model=model,
+                prompts_dir=prompts_dir,
+                on_chat_event=_forward_chat,
+            )
+            detail = f"Generated {res['count']} test(s) in inputs/"
+
+        if "generator.py" not in ctx.flow.saved_files:
+            ctx.flow.saved_files.append("generator.py")
         for fname in res["files"]:
             rel = f"inputs/{fname}"
             if rel not in ctx.flow.saved_files:
@@ -643,10 +839,10 @@ def make_generate_tests_pipeline_step(
 
         ctx.emit_chat(
             "step",
-            f"Generated {res['count']} test(s) in inputs/",
+            detail,
             step_label="Generate Tests (AI)",
             force_emit=True,
         )
-        return f"Generated {res['count']} test(s) in inputs/"
+        return detail
 
     return PipelineStep("generate_tests", "Generate Tests (AI)", _step_generate_tests)

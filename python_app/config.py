@@ -28,6 +28,7 @@ class AppConfig:
     solution_languages: str = ""
     pc2_dir: str = ""
     max_ac_for_verify: int = 4
+    max_repair_cycles: int = 2
     bridge_host: str = "127.0.0.1"
     bridge_port: int = 8765
     output_dir: str = "dumps"
@@ -60,6 +61,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         solution_languages=str(raw.get("solution_languages") or "").strip(),
         pc2_dir=str(raw.get("pc2_dir") or "").strip(),
         max_ac_for_verify=min(4, max(1, int(raw.get("max_ac_for_verify", 4)))),
+        max_repair_cycles=min(5, max(0, int(raw.get("max_repair_cycles", 2)))),
         bridge_host=str(raw.get("bridge_host") or "127.0.0.1").strip(),
         bridge_port=int(raw.get("bridge_port") or 8765),
         output_dir=str(raw.get("output_dir") or "dumps").strip(),

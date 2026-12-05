@@ -172,6 +172,14 @@ python -m python_app run-ac dumps/106733/A --max-ac 4
 
 # Verify AC outputs (averages float outputs & logs EPS warnings if diff > EPS; writes outputs/*.ans and inputs/*.ans)
 python -m python_app verify-outputs dumps/106733/A
+
+# Check dumped WA / TLE / RE solutions in PC^2 and emit warnings if any unexpectedly pass (AC) or mismatch
+python -m python_app check-wa dumps/106733/A
+python -m python_app check-tle dumps/106733/A
+python -m python_app check-re dumps/106733/A
+
+# Manually run the AI generator-repair step on any WA/TLE/RE solutions that passed tests
+python -m python_app update-generator dumps/106733/A
 ```
 
 Or run directly via the separated `pc2_bridge` package:
