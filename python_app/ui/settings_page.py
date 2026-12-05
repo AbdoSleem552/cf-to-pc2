@@ -480,7 +480,7 @@ class SettingsPage(tk.Frame):
 
     def _build_ai_card(self) -> None:
         card = self._make_section(
-            "AI & Model", "Configure your Gemini key, active model, and repair loop behavior."
+            "AI & Model", "Configure your Gemini key and repair loop behavior."
         )
 
         # Gemini API Key
@@ -507,40 +507,6 @@ class SettingsPage(tk.Frame):
             font=("Segoe UI", 8),
         )
         self.reveal_btn.pack(side="left", padx=(6, 0))
-
-        # Active Model
-        self.model_var = tk.StringVar()
-        c_model = self._add_row(
-            card,
-            "Gemini Model",
-            "Select a configured model or manage Google Live & external models in Models.",
-        )
-        self.model_combo = ttk.Combobox(
-            c_model,
-            textvariable=self.model_var,
-            values=(
-                "gemini-4-hydrogen",
-                "gemini-4-carbon",
-                "gemini-4-live",
-                "gemini-3.8-live",
-                "gemini-3.5-flash-lite",
-            ),
-            width=26,
-            style="Dark.TCombobox",
-            font=("Consolas", 9),
-        )
-        self.model_combo.pack(side="left")
-        self.model_combo.bind("<<ComboboxSelected>>", lambda _e: self._commit_text_settings())
-        self.model_combo.bind("<FocusOut>", lambda _e: self._commit_text_settings())
-        self.model_combo.bind("<Return>", lambda _e: self._commit_text_settings())
-        make_button(
-            c_model,
-            "Models →",
-            lambda: self.app.show_page("models"),
-            padx=8,
-            pady=3,
-            font=("Segoe UI", 8),
-        ).pack(side="left", padx=(6, 0))
 
         # Max Repair Cycles
         self.max_cycles_var = tk.IntVar(value=2)
@@ -708,9 +674,6 @@ class SettingsPage(tk.Frame):
         try:
             cfg = load_config(getattr(self.app, "config_path", CONFIG_PATH))
             self.api_key_var.set(cfg.gemini_api_key)
-            combo_values = tuple(dict.fromkeys([m.model_id for m in cfg.models] + [self.app.active_model]))
-            self.model_combo.configure(values=combo_values)
-            self.model_var.set(self.app.active_model)
             self.max_cycles_var.set(int(self.app.max_repair_cycles))
             self.output_dir_var.set(self.app.output_var.get().strip())
             self.pc2_dir_var.set(self.app.pc2_dir_override)
@@ -824,12 +787,6 @@ class SettingsPage(tk.Frame):
             self._commit_text_settings()
 
     def _commit_text_settings(self) -> None:
-        model = self.model_var.get().strip() or self.app.active_model
-        if hasattr(self.app, "set_active_model_profile"):
-            self.app.set_active_model_profile(model, save=False)
-        else:
-            self.app.active_model = model
-            self.app.workspace_panel.set_model_name(model)
         self.app.max_repair_cycles = min(5, max(0, int(self.max_cycles_var.get())))
         self.app.dump_options.max_repair_cycles = self.app.max_repair_cycles
         self.app.max_ac_for_verify = min(4, max(1, int(self.max_ac_var.get())))
