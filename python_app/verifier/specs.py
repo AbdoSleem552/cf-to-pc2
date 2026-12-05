@@ -216,19 +216,24 @@ def classify_pc2_verdict(verdict_line: str) -> str:
         for tok in ("new", "being_judged", "queued", "pending", "judging")
     ):
         return "PENDING"
-    if "compilation error" in verdict_part:
+    if "compilation error" in verdict_part or "compilation-error" in verdict_part:
         return "CE"
-    if "time limit exceeded" in verdict_part:
+    if "time limit exceeded" in verdict_part or "time-limit-exceeded" in verdict_part:
         return "TLE"
-    if "run-time error" in verdict_part or "runtime error" in verdict_part:
+    if (
+        "run-time error" in verdict_part
+        or "runtime error" in verdict_part
+        or "run-time-error" in verdict_part
+    ):
         return "RE"
     if (
         "wrong answer" in verdict_part
+        or "wrong-answer" in verdict_part
         or "excessive output" in verdict_part
         or "output format error" in verdict_part
     ):
         return "WA"
-    if re.search(r"\byes\b", verdict_part):
+    if re.search(r"\b(?:yes|accepted)\b", verdict_part):
         return "AC"
     return "OTHER"
 

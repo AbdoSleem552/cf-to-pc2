@@ -5,14 +5,23 @@ import json
 import tkinter as tk
 import zlib
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from pc2_bridge import (
+    PC2RunResult,
     SubmissionSpec,
+    build_cdp,
+    extension_to_pc2_language,
     run_communication_in_pc2,
     run_custom_checker_in_pc2,
+)
+from pc2_bridge.validator import (
+    _compile_submission_for_local_exec,
+    _run_communication_testcase,
+    _run_custom_checker_testcase,
 )
 from python_app.ai_agent import (
     extract_local_pdf_text,
@@ -78,9 +87,112 @@ def test_prompts_exist_and_pdf_zlib_extraction(tmp_path: Path) -> None:
     assert "summing to n" in extracted
 
 
+def _install_local_scripted_pc2_double(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test double for `run_solutions_in_pc2`: builds real CDP+JAR and judges locally."""
+
+    def _fake_run(
+        testcases_dir: Path,
+        submissions: list[SubmissionSpec],
+        *,
+        output_dir: Path | None = None,
+        timeout_sec: int = 5,
+        validator_path: Path | None = None,
+        validation_mode: str = "custom",
+        execution_mode: str = "custom_checker",
+        cdp_output_dir: Path | None = None,
+        log_ext: str = ".out",
+        **_kwargs: Any,
+    ) -> list[PC2RunResult]:
+        assert validator_path is not None
+        out_root = output_dir or (testcases_dir.parent / "pc2_out")
+        out_root.mkdir(parents=True, exist_ok=True)
+        if cdp_output_dir is not None:
+            build_cdp(
+                cdp_output_dir,
+                testcases_dir,
+                timeout_sec=timeout_sec,
+                read_from_stdin=True,
+                allow_missing_ans=True,
+                interactive_validator=validator_path,
+                validation_mode=validation_mode,
+                execution_mode=execution_mode,
+            )
+        in_files = sorted(testcases_dir.glob("*.in"))
+        clics_map = {
+            "AC": "Yes",
+            "WA": "wrong-answer",
+            "TLE": "time-limit-exceeded",
+            "RE": "run-time-error",
+            "CE": "compilation-error",
+            "JE": "judge-error",
+        }
+        runner_fn = (
+            _run_communication_testcase
+            if execution_mode == "communication"
+            else _run_custom_checker_testcase
+        )
+        results: list[PC2RunResult] = []
+        for idx, spec in enumerate(submissions, start=1):
+            sol_dir = out_root / spec.path.stem
+            sol_dir.mkdir(parents=True, exist_ok=True)
+            lang = spec.language or extension_to_pc2_language(spec.path)
+            build_dir = sol_dir / "_build"
+            build_dir.mkdir(parents=True, exist_ok=True)
+            cmd, compile_err = _compile_submission_for_local_exec(spec.path, lang, build_dir)
+            outputs: dict[str, Path] = {}
+            msgs: list[str] = []
+            overall = "AC"
+            if cmd is None:
+                overall = "CE"
+                msgs.append(compile_err)
+            else:
+                for in_f in in_files:
+                    ans_f = in_f.with_suffix(".ans")
+                    fb_dir = sol_dir / f"_fb_{in_f.stem}"
+                    fb_dir.mkdir(parents=True, exist_ok=True)
+                    st, msg, out_txt = runner_fn(
+                        cmd,
+                        validator_path,
+                        in_f,
+                        ans_f if ans_f.is_file() else in_f,
+                        fb_dir,
+                        cwd=sol_dir,
+                        timeout_sec=timeout_sec,
+                    )
+                    log_path = sol_dir / f"{in_f.stem}{log_ext}"
+                    log_path.write_text(out_txt, encoding="utf-8")
+                    outputs[in_f.stem] = log_path
+                    if msg:
+                        msgs.append(f"[case {in_f.stem}] {msg}")
+                    if st != "AC":
+                        overall = st
+                        break
+            v_str = clics_map[overall]
+            verdict_line = f"Run {idx} at 0 by team1 {v_str} custom {lang}"
+            judge_msg = "\n".join(msgs)
+            (sol_dir / "verdict.txt").write_text(verdict_line + "\n", encoding="utf-8")
+            if judge_msg:
+                (sol_dir / "judgemessage.txt").write_text(judge_msg + "\n", encoding="utf-8")
+            results.append(
+                PC2RunResult(
+                    run_id=idx,
+                    solution_path=spec.path,
+                    language=lang,
+                    verdict_line=verdict_line,
+                    output_dir=sol_dir,
+                    testcase_outputs=outputs,
+                    judge_message=judge_msg,
+                )
+            )
+        return results
+
+    monkeypatch.setattr("pc2_bridge.runner.run_solutions_in_pc2", _fake_run)
+
+
 def test_custom_checker_accepts_multiple_valid_ac_outputs_and_rejects_wrong(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _install_local_scripted_pc2_double(monkeypatch)
     inputs_dir = tmp_path / "inputs"
     inputs_dir.mkdir(parents=True)
     (inputs_dir / "01.in").write_text("10\n", encoding="utf-8")
@@ -124,13 +236,17 @@ def test_custom_checker_accepts_multiple_valid_ac_outputs_and_rejects_wrong(
     )
     assert "Yes" in results[0].verdict_line
     assert "Yes" in results[1].verdict_line
-    assert "Wrong Answer" in results[2].verdict_line
+    assert "wrong-answer" in results[2].verdict_line
     problem_yaml = (cdp_dir / "custom" / "problem.yaml").read_text(encoding="utf-8")
     assert "validation: custom" in problem_yaml
     assert "custom interactive" not in problem_yaml
+    assert (cdp_dir / "custom" / "output_validators" / "validator" / "pc2_judge_bridge.jar").is_file()
 
 
-def test_communication_two_pass_harness_pc2(tmp_path: Path) -> None:
+def test_communication_two_pass_harness_pc2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_local_scripted_pc2_double(monkeypatch)
     inputs_dir = tmp_path / "inputs"
     inputs_dir.mkdir(parents=True)
     (inputs_dir / "01.in").write_text("7\n", encoding="utf-8")
@@ -163,21 +279,25 @@ def test_communication_two_pass_harness_pc2(tmp_path: Path) -> None:
     wa = tmp_path / "wa_comm.py"
     wa.write_text("input(); print('999')\n", encoding="utf-8")
 
+    cdp_dir = tmp_path / "comm_cdp" / "config"
     res = run_communication_in_pc2(
         inputs_dir,
         [SubmissionSpec(ac), SubmissionSpec(wa)],
         harness,
         output_dir=tmp_path / "comm_out",
+        cdp_dir=cdp_dir,
         timeout_sec=3,
     )
     assert "Yes" in res[0].verdict_line
-    assert "Wrong Answer" in res[1].verdict_line
+    assert "wrong-answer" in res[1].verdict_line
+    assert (cdp_dir / "custom" / "output_validators" / "validator" / "pc2_judge_bridge.jar").is_file()
 
 
 @pytest.mark.asyncio
 async def test_pdf_extract_routes_to_custom_checker_with_cycle_and_cache(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _install_local_scripted_pc2_double(monkeypatch)
     prob = DetectedProblem(
         index="A",
         name="PDF Multi Answer",

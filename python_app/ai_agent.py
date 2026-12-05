@@ -11,6 +11,7 @@ from typing import Any
 from .ai import (
     PROMPTS_DIR,
     ChatEventCallback,
+    ModelRequest,
     build_communication_runner_message,
     build_custom_checker_message,
     build_generator_update_message,
@@ -26,13 +27,22 @@ from .ai import (
     extract_local_pdf_text,
     extract_python_code,
     extract_two_python_scripts,
+    get_backend,
     is_daily_quota_exhausted_error,
     is_transient_busy_error,
+    list_backends,
+    list_google_models,
     list_prompts,
     load_prompt,
+    register_backend,
     run_python_generator_file,
+    test_model_profile,
 )
-from .config import load_config, resolve_gemini_api_key, resolve_gemini_model
+from .config import (
+    load_config,
+    resolve_active_model_profile,
+    resolve_model_api_key,
+)
 from .dumper import PipelineStep, ProblemContext, SkipStep
 
 STANDARD_COMPATIBLE_TYPES = {"standard", "float_tolerance"}
@@ -43,6 +53,7 @@ __all__ = [
     "PROMPTS_DIR",
     "STANDARD_COMPATIBLE_TYPES",
     "ChatEventCallback",
+    "ModelRequest",
     "build_communication_runner_message",
     "build_custom_checker_message",
     "build_generator_update_message",
@@ -65,8 +76,11 @@ __all__ = [
     "generate_interactive_suite_with_ai",
     "generate_output_only_suite_with_ai",
     "generate_standard_tests_with_ai",
+    "get_backend",
     "is_daily_quota_exhausted_error",
     "is_transient_busy_error",
+    "list_backends",
+    "list_google_models",
     "list_prompts",
     "load_prompt",
     "make_checker_setup_pipeline_step",
@@ -76,7 +90,9 @@ __all__ = [
     "make_interactive_setup_pipeline_step",
     "make_output_only_setup_pipeline_step",
     "make_pdf_extract_pipeline_step",
+    "register_backend",
     "run_prompt_with_agent",
+    "test_model_profile",
     "update_generator_with_ai",
 ]
 
@@ -88,6 +104,7 @@ async def run_prompt_with_agent(
     workspace_dir: Path | None = None,
     api_key: str | None = None,
     model: str | None = None,
+    backend: str | None = None,
     allow_write: bool = False,
     prompts_dir: Path | None = None,
     max_api_retries: int | None = None,
@@ -97,28 +114,16 @@ async def run_prompt_with_agent(
     on_tool_call: Callable[[str, Any], None] | None = None,
     on_chat_event: ChatEventCallback | None = None,
 ) -> str:
-    """Run any prompt from `prompts/` via the Antigravity SDK with busy-model retries & daily-quota fail-fast."""
-    try:
-        from google.antigravity import Agent, CapabilitiesConfig, LocalAgentConfig
-        from google.antigravity.types import (
-            ModelAPIRetryConfig,
-            ModelOutputRetryConfig,
-            RetryConfig,
-            Text,
-            Thought,
-            ToolCall,
-            ToolResult,
-        )
-    except ImportError as exc:
-        raise RuntimeError(
-            "google-antigravity SDK is not installed in this Python environment. "
-            "Install it with: pip install google-antigravity"
-        ) from exc
-
+    """Run any prompt from `prompts/` via the configured `ModelBackend` with busy-model retries."""
     cfg = load_config()
     system_instructions = load_prompt(prompt_name, prompts_dir=prompts_dir)
-    key = resolve_gemini_api_key(api_key)
-    selected_model = resolve_gemini_model(model)
+    profile = resolve_active_model_profile(
+        explicit_model=model,
+        explicit_backend=backend,
+    )
+    selected_model = profile.model_id
+    adapter = get_backend(profile.backend)
+    key = resolve_model_api_key(profile, explicit_key=api_key)
 
     sdk_retries = (
         max_api_retries if max_api_retries is not None else cfg.ai_max_api_retries
@@ -136,23 +141,6 @@ async def run_prompt_with_agent(
         else cfg.ai_busy_retry_initial_delay_s,
     )
 
-    config = LocalAgentConfig(
-        api_key=key,
-        model=selected_model,
-        retry_config=RetryConfig(
-            api_retry=ModelAPIRetryConfig(
-                max_retries=sdk_retries,
-                initial_sleep_duration_ms=2000,
-                exponential_multiplier=2.0,
-                jitter_range=0.25,
-            ),
-            model_output_retry=ModelOutputRetryConfig(max_retries=5),
-        ),
-        system_instructions=system_instructions,
-        capabilities=CapabilitiesConfig() if allow_write else None,
-        workspaces=[str(workspace_dir)] if workspace_dir is not None else None,
-    )
-
     if on_chat_event:
         preview = (
             user_message
@@ -161,44 +149,30 @@ async def run_prompt_with_agent(
         )
         on_chat_event(
             "prompt",
-            f"[System: prompts/{prompt_name}.md | Model: {selected_model}]\n{preview}",
+            (
+                f"[System: prompts/{prompt_name}.md | Backend: {adapter.name} | "
+                f"Model: {selected_model}]\n{preview}"
+            ),
             False,
         )
 
-    for attempt in range(1, outer_attempts + 1):
-        chunks: list[str] = []
-        try:
-            async with Agent(config) as agent:
-                response = await agent.chat(user_message)
-                async for chunk in response.chunks:
-                    if isinstance(chunk, Text):
-                        chunks.append(chunk.text)
-                        if on_token:
-                            on_token(chunk.text)
-                        if on_chat_event:
-                            on_chat_event("model", chunk.text, True)
-                    elif isinstance(chunk, Thought):
-                        if on_chat_event:
-                            on_chat_event("thought", chunk.text, True)
-                    elif isinstance(chunk, ToolCall):
-                        if on_tool_call:
-                            on_tool_call(str(chunk.name), chunk.args)
-                        if on_chat_event:
-                            args_str = json.dumps(chunk.args, ensure_ascii=False)
-                            on_chat_event(
-                                "tool", f"Call {chunk.name}({args_str})", False
-                            )
-                    elif isinstance(chunk, ToolResult) and on_chat_event:
-                        detail = (
-                            f"Error: {chunk.error}"
-                            if chunk.error
-                            else str(chunk.result)
-                        )
-                        if len(detail) > 400:
-                            detail = detail[:400] + "..."
-                        on_chat_event("tool", f"Result {chunk.name}: {detail}", False)
+    req = ModelRequest(
+        prompt_name=prompt_name,
+        system_instructions=system_instructions,
+        user_message=user_message,
+        profile=profile,
+        api_key=key,
+        workspace_dir=workspace_dir,
+        allow_write=allow_write,
+        max_api_retries=sdk_retries,
+        on_token=on_token,
+        on_tool_call=on_tool_call,
+        on_chat_event=on_chat_event,
+    )
 
-            return "".join(chunks)
+    for attempt in range(1, outer_attempts + 1):
+        try:
+            return await adapter.generate(req)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -948,6 +922,7 @@ def _make_dual_script_setup_step(
             allow_missing_ans=True,
             interactive_validator=judge_path,
             validation_mode=validation_mode,
+            execution_mode=branch,
         )
 
         for rel in (

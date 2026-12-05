@@ -25,15 +25,19 @@ class AgentChatPanel(tk.Frame):
         parent: tk.Misc,
         *,
         model_name: str = "gemini",
+        backend_name: str = "",
         on_send: Callable[[str, set[str]], None] | None = None,
         on_clear: Callable[[], None] | None = None,
         on_toggle_focus: Callable[[], None] | None = None,
+        on_open_models: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent, bg=PALETTE["bg"])
         self._on_send = on_send
         self._on_clear = on_clear
         self._on_toggle_focus = on_toggle_focus
+        self._on_open_models = on_open_models
         self._model_name = model_name
+        self._backend_name = backend_name
         self._flow: ProblemFlowState | None = None
         self._last_sig: tuple[int, int, bool, int] = (-1, -1, False, -1)
         self._expand_all_traces = False
@@ -74,14 +78,24 @@ class AgentChatPanel(tk.Frame):
 
         self.model_pill = tk.Label(
             left,
-            text=self._model_name,
+            text=self._format_model_pill(),
             bg=PALETTE["surface"],
             fg=PALETTE["muted"],
             padx=8,
             pady=2,
             font=("Consolas", 8),
         )
-        self.model_pill.pack(side="left")
+        self.model_pill.pack(side="left", padx=(0, 6))
+
+        if self._on_open_models is not None:
+            make_button(
+                left,
+                "Switch Model",
+                self._on_open_models,
+                padx=8,
+                pady=2,
+                font=("Segoe UI", 8),
+            ).pack(side="left")
 
         right = tk.Frame(hdr, bg=PALETTE["bg"])
         right.pack(side="right")
@@ -419,9 +433,15 @@ class AgentChatPanel(tk.Frame):
         if self._on_clear is not None:
             self._on_clear()
 
-    def set_model_name(self, model_name: str) -> None:
+    def _format_model_pill(self) -> str:
+        if self._backend_name:
+            return f"{self._model_name} · {self._backend_name}"
+        return self._model_name
+
+    def set_model_name(self, model_name: str, *, backend_name: str = "") -> None:
         self._model_name = model_name
-        self.model_pill.configure(text=model_name)
+        self._backend_name = backend_name
+        self.model_pill.configure(text=self._format_model_pill())
 
     def render_flow(self, flow: ProblemFlowState, *, force: bool = False) -> None:
         """Render or incrementally refresh the chat transcript with collapsible traces."""

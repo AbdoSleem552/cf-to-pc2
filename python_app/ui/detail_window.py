@@ -263,12 +263,14 @@ class ProblemWorkspacePanel(tk.Frame):
         parent: tk.Misc,
         *,
         model_name: str = "gemini",
+        backend_name: str = "",
         on_run_step: Callable[[str, str], None] | None = None,
         on_run_graph: Callable[[str], None] | None = None,
         on_send_chat: Callable[[str, str, set[str]], None] | None = None,
         on_clear_chat: Callable[[str], None] | None = None,
         on_popout: Callable[[str], None] | None = None,
         on_toggle_node: Callable[[str, bool], None] | None = None,
+        on_open_models: Callable[[], None] | None = None,
         node_states: dict[str, bool] | None = None,
     ) -> None:
         super().__init__(parent, bg=PALETTE["bg"])
@@ -280,6 +282,8 @@ class ProblemWorkspacePanel(tk.Frame):
         self._on_clear_chat = on_clear_chat
         self._on_popout = on_popout
         self._on_toggle_node = on_toggle_node
+        self._on_open_models = on_open_models
+        self._backend_name = backend_name
         self._node_states: dict[str, bool] = {
             key: True if node_states is None else bool(node_states.get(key, True))
             for key, _ in self.NODE_TOGGLE_SPECS
@@ -543,9 +547,11 @@ class ProblemWorkspacePanel(tk.Frame):
         self.chat_panel = AgentChatPanel(
             self.content_stage,
             model_name=model_name,
+            backend_name=self._backend_name,
             on_send=self._handle_send_chat,
             on_clear=self._handle_clear_chat,
             on_toggle_focus=None,
+            on_open_models=self._on_open_models,
         )
         self.chat_text = self.chat_panel.chat_text
 
@@ -653,8 +659,9 @@ class ProblemWorkspacePanel(tk.Frame):
         if self.flow is not None and self.flow.output_dir is not None:
             open_local_path(self.flow.output_dir, self)
 
-    def set_model_name(self, model_name: str) -> None:
-        self.chat_panel.set_model_name(model_name)
+    def set_model_name(self, model_name: str, *, backend_name: str = "") -> None:
+        self._backend_name = backend_name
+        self.chat_panel.set_model_name(model_name, backend_name=backend_name)
 
     def clear_selection(self) -> None:
         self.problem = None

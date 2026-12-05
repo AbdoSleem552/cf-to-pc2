@@ -36,6 +36,7 @@ from .config import (
     PIPELINE_NODE_CONFIG_FIELDS,
     REPO_ROOT,
     load_config,
+    resolve_active_model_profile,
     save_config,
 )
 from .dumper import (
@@ -87,6 +88,7 @@ from .ui import (
     AgentChatPanel,
     BridgeRuntime,
     ClaudeChatPanel,
+    ModelsPage,
     PipelineGraphCanvas,
     ProblemDetailWindow,
     ProblemWorkspacePanel,
@@ -106,6 +108,7 @@ __all__ = [
     "BridgeRuntime",
     "ClaudeChatPanel",
     "CodeforcesDumperApp",
+    "ModelsPage",
     "PipelineGraphCanvas",
     "ProblemDetailWindow",
     "ProblemWorkspacePanel",
@@ -145,7 +148,10 @@ class CodeforcesDumperApp:
         self.default_output = default_output_dir or cfg_out
         self._initial_output_str = str(self.default_output)
         self._output_dir_modified = False
-        self.active_model: str = cfg.gemini_model
+        initial_profile = resolve_active_model_profile(config_path=self.config_path)
+        self.active_model_profile: str = initial_profile.id
+        self.active_model: str = initial_profile.model_id
+        self.active_backend: str = initial_profile.backend
         self.current_contest: DetectedContest | None = None
         self.selected_indices: set[str] = set()
         self.active_problem_index: str | None = None
@@ -158,7 +164,9 @@ class CodeforcesDumperApp:
         self._is_fullscreen = False
         self._sidebar_visible = True
         self._attachments_visible = False
-        self.current_page: Literal["contest", "workflow", "docs", "chat", "settings"] = "contest"
+        self.current_page: Literal[
+            "contest", "workflow", "docs", "chat", "models", "settings"
+        ] = "contest"
         self.nav_buttons: dict[str, tk.Button] = {}
         self.sidebar_prob_buttons: dict[str, tk.Button] = {}
         self._last_connected_state: bool | None = None
@@ -255,6 +263,15 @@ class CodeforcesDumperApp:
 
         make_button(
             right_actions,
+            "◈ Models",
+            lambda: self.show_page("models"),
+            padx=9,
+            pady=3,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="left", padx=(0, 6))
+
+        make_button(
+            right_actions,
             "⚙ Settings",
             self._open_options_dialog,
             padx=9,
@@ -300,14 +317,20 @@ class CodeforcesDumperApp:
             anchor="w",
         ).pack(fill="x", pady=(0, 6))
 
-        def _make_nav_cmd(page_id: Literal["contest", "workflow", "docs", "chat", "settings"]) -> Callable[[], None]:
+        def _make_nav_cmd(
+            page_id: Literal["contest", "workflow", "docs", "chat", "models", "settings"],
+        ) -> Callable[[], None]:
             return lambda: self.show_page(page_id)
 
-        nav_items: tuple[tuple[Literal["contest", "workflow", "docs", "chat", "settings"], str], ...] = (
+        nav_items: tuple[
+            tuple[Literal["contest", "workflow", "docs", "chat", "models", "settings"], str],
+            ...,
+        ] = (
             ("contest", "Contest & Problems"),
             ("workflow", "Workflow Graph"),
             ("docs", "Statement & Files"),
             ("chat", "Agent Chat"),
+            ("models", "Models"),
             ("settings", "Settings"),
         )
         for p_id, p_title in nav_items:
@@ -408,14 +431,17 @@ class CodeforcesDumperApp:
         self.workspace_panel = ProblemWorkspacePanel(
             self.page_stage,
             model_name=self.active_model,
+            backend_name=self.active_backend,
             on_run_step=self._run_step_for_problem,
             on_run_graph=self._run_graph_for_problem,
             on_send_chat=self._send_chat_message,
             on_clear_chat=self._clear_problem_chat,
             on_popout=None,
             on_toggle_node=self._on_node_toggled,
+            on_open_models=lambda: self.show_page("models"),
             node_states=self.get_node_states(),
         )
+        self.models_page = ModelsPage(self.page_stage, self)
         self.settings_page = SettingsPage(self.page_stage, self)
 
         self.main_paned.add(self.sidebar_frame, minsize=190, width=224)
@@ -654,11 +680,17 @@ class CodeforcesDumperApp:
         return page
 
     def show_page(
-        self, page_key: Literal["contest", "workflow", "docs", "chat", "settings"]
+        self,
+        page_key: Literal["contest", "workflow", "docs", "chat", "models", "settings"],
     ) -> None:
         """Switch the single active page inside the main window cleanly."""
         self.current_page = page_key
-        for frame in (self.contest_page, self.workspace_panel, self.settings_page):
+        for frame in (
+            self.contest_page,
+            self.workspace_panel,
+            self.models_page,
+            self.settings_page,
+        ):
             frame.pack_forget()
 
         titles = {
@@ -666,6 +698,7 @@ class CodeforcesDumperApp:
             "workflow": "Workflow Graph",
             "docs": "Statement & Files",
             "chat": "Agent Chat",
+            "models": "Models",
             "settings": "Settings",
         }
         self.page_crumb_lbl.configure(text=titles[page_key])
@@ -677,6 +710,9 @@ class CodeforcesDumperApp:
             self.workspace_panel.pack(fill="both", expand=True)
             if page_key == "chat":
                 self.workspace_panel.show_live_chat_tab()
+        elif page_key == "models":
+            self.models_page.sync_from_app()
+            self.models_page.pack(fill="both", expand=True)
         else:
             self.settings_page.sync_from_app()
             self.settings_page.pack(fill="both", expand=True)
@@ -751,7 +787,7 @@ class CodeforcesDumperApp:
         if self.problems_tree.exists(index):
             self.problems_tree.selection_set(index)
         self._refresh_sidebar_problems()
-        if self.current_page in {"contest", "settings"}:
+        if self.current_page in {"contest", "models", "settings"}:
             self.show_page("workflow")
 
     def _refresh_inline_attachments(self) -> None:
@@ -777,10 +813,32 @@ class CodeforcesDumperApp:
         except ValueError:
             return str(raw_out)
 
+    def set_active_model_profile(
+        self, profile_id_or_model: str, *, save: bool = True
+    ) -> None:
+        """Select a configured model profile across Agent Chat, Settings, and Models page."""
+        profile = resolve_active_model_profile(
+            explicit_model=profile_id_or_model, config_path=self.config_path
+        )
+        self.active_model_profile = profile.id
+        self.active_model = profile.model_id
+        self.active_backend = profile.backend
+        self.workspace_panel.set_model_name(
+            profile.model_id, backend_name=profile.backend
+        )
+        for pop in self._popout_windows.values():
+            pop.panel.set_model_name(profile.model_id, backend_name=profile.backend)
+        if save:
+            self.save_app_config()
+        self.models_page.sync_from_app()
+        if self.current_page == "settings":
+            self.settings_page.sync_from_app()
+
     def save_app_config(self) -> Path:
         """Persist node toggles and pipeline settings to `self.config_path`."""
         cfg = load_config(self.config_path)
         cfg.gemini_model = self.active_model
+        cfg.active_model_profile = self.active_model_profile
         cfg.max_repair_cycles = self.max_repair_cycles
         cfg.max_ac_for_verify = self.max_ac_for_verify
         cfg.pc2_dir = self.pc2_dir_override
@@ -1001,13 +1059,17 @@ class CodeforcesDumperApp:
 
         self.runtime.submit(coro, self.root, _ok, _err)
 
+    def _selected_model_ref(self) -> str:
+        return self.active_model_profile or self.active_model
+
     def _extra_steps(self) -> list[PipelineStep]:
         steps: list[PipelineStep] = []
         pc2_path = self._pc2_override_path()
+        model_ref = self._selected_model_ref()
         if self.enable_ai_detect_type:
-            steps.append(make_detect_type_pipeline_step())
+            steps.append(make_detect_type_pipeline_step(model=model_ref))
         if self.enable_pdf_extract:
-            steps.append(make_pdf_extract_pipeline_step())
+            steps.append(make_pdf_extract_pipeline_step(model=model_ref))
 
         any_scripted_branch = any(
             (
@@ -1031,7 +1093,7 @@ class CodeforcesDumperApp:
         if any_scripted_branch:
             _append_dump_solutions()
         if self.enable_ai_generate_tests:
-            steps.append(make_generate_tests_pipeline_step())
+            steps.append(make_generate_tests_pipeline_step(model=model_ref))
         if not any_scripted_branch:
             _append_dump_solutions()
         if self.enable_run_ac_pc2:
@@ -1053,7 +1115,7 @@ class CodeforcesDumperApp:
         if self.enable_custom_checker_pipeline:
             steps.extend(
                 [
-                    make_checker_setup_pipeline_step(),
+                    make_checker_setup_pipeline_step(model=model_ref),
                     make_checker_test_ac_pipeline_step(
                         max_ac=self.max_ac_for_verify, pc2_dir=pc2_path
                     ),
@@ -1063,7 +1125,7 @@ class CodeforcesDumperApp:
         if self.enable_interactive_pipeline:
             steps.extend(
                 [
-                    make_interactive_setup_pipeline_step(),
+                    make_interactive_setup_pipeline_step(model=model_ref),
                     make_interactive_test_ac_pipeline_step(
                         max_ac=self.max_ac_for_verify, pc2_dir=pc2_path
                     ),
@@ -1073,7 +1135,7 @@ class CodeforcesDumperApp:
         if self.enable_communication_pipeline:
             steps.extend(
                 [
-                    make_comm_setup_pipeline_step(),
+                    make_comm_setup_pipeline_step(model=model_ref),
                     make_comm_test_ac_pipeline_step(
                         max_ac=self.max_ac_for_verify, pc2_dir=pc2_path
                     ),
@@ -1083,7 +1145,7 @@ class CodeforcesDumperApp:
         if self.enable_output_only_pipeline:
             steps.extend(
                 [
-                    make_output_only_setup_pipeline_step(),
+                    make_output_only_setup_pipeline_step(model=model_ref),
                     make_output_only_test_ac_pipeline_step(
                         max_ac=self.max_ac_for_verify, pc2_dir=pc2_path
                     ),
@@ -1331,6 +1393,7 @@ class CodeforcesDumperApp:
             prompt_text,
             context_keys=context_keys,
             history=prior_history,
+            model=self.active_model_profile or self.active_model,
             on_chat_event=_on_chat,
         )
 
@@ -1424,7 +1487,7 @@ class CodeforcesDumperApp:
                 step_key="detect_type",
                 step_label="Detect Type (AI)",
                 coro_factory=lambda prob_dir, on_chat: detect_problem_type_with_ai(
-                    prob_dir, on_chat_event=on_chat
+                    prob_dir, model=self._selected_model_ref(), on_chat_event=on_chat
                 ),
                 finish_handler=_finish_detect,
             )
@@ -1438,8 +1501,12 @@ class CodeforcesDumperApp:
                 prob_dir: Path, on_chat: Callable[[str, str, bool], None]
             ) -> Coroutine[Any, Any, dict[str, Any]]:
                 if is_update:
-                    return update_generator_with_ai(prob_dir, on_chat_event=on_chat)
-                return generate_standard_tests_with_ai(prob_dir, on_chat_event=on_chat)
+                    return update_generator_with_ai(
+                        prob_dir, model=self._selected_model_ref(), on_chat_event=on_chat
+                    )
+                return generate_standard_tests_with_ai(
+                    prob_dir, model=self._selected_model_ref(), on_chat_event=on_chat
+                )
 
             def _finish_gen(result: dict[str, Any], flow: ProblemFlowState) -> str:
                 if "generator.py" not in flow.saved_files:
@@ -1560,7 +1627,7 @@ class CodeforcesDumperApp:
                 step_key="pdf_extract",
                 step_label="Extract PDF (AI)",
                 coro_factory=lambda prob_dir, on_chat: extract_pdf_statement_with_ai(
-                    prob_dir, on_chat_event=on_chat
+                    prob_dir, model=self._selected_model_ref(), on_chat_event=on_chat
                 ),
                 finish_handler=_finish_pdf,
             )
@@ -1610,7 +1677,7 @@ class CodeforcesDumperApp:
                     from pc2_bridge import build_cdp
 
                     res: dict[str, Any] = await setup_coro_fn(
-                        prob_dir, on_chat_event=on_chat
+                        prob_dir, model=self._selected_model_ref(), on_chat_event=on_chat
                     )
                     build_cdp(
                         prob_dir / subdir / "cdp" / "config",
@@ -1619,6 +1686,7 @@ class CodeforcesDumperApp:
                         allow_missing_ans=True,
                         interactive_validator=Path(str(res["validator_path"])),
                         validation_mode=v_mode,
+                        execution_mode=subdir,
                     )
                     return res
 

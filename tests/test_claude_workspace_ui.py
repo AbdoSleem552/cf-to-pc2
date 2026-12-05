@@ -343,8 +343,11 @@ def test_single_window_pages_and_modern_settings_switches(tmp_path: Path) -> Non
 
         # open_settings_dialog routes to embedded SettingsPage (no popup window)
         open_settings_dialog(app)
+        app.root.update()
         assert app.current_page == "settings"
         assert not [w for w in app.root.winfo_children() if isinstance(w, tk.Toplevel)]
+        assert app.settings_page._canvas.coords(app.settings_page._window_id) == [0.0, 0.0]
+        assert app.settings_page._inner.winfo_x() == 0
 
         # Toggle switch in SettingsPage immediately saves to config & syncs graph pills
         sw = app.settings_page.node_switches["enable_check_re"]

@@ -10,7 +10,18 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from pc2_bridge import SubmissionSpec, run_custom_validator, run_interactive_in_pc2
+from pc2_bridge import (
+    PC2RunResult,
+    SubmissionSpec,
+    build_cdp,
+    extension_to_pc2_language,
+    run_custom_validator,
+    run_interactive_in_pc2,
+)
+from pc2_bridge.validator import (
+    _compile_submission_for_local_exec,
+    _run_interactive_testcase,
+)
 from python_app.ai_agent import (
     extract_interactive_scripts,
     generate_interactive_suite_with_ai,
@@ -205,6 +216,8 @@ async def test_run_prompt_fails_fast_on_daily_quota_without_sleeping(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "dummy-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-4-hydrogen")
+    monkeypatch.setattr("python_app.config.CONFIG_PATH", tmp_path / "missing_cfg.json")
     prompts_dir = tmp_path / "prompts"
     prompts_dir.mkdir()
     (prompts_dir / "detect_problem_type.md").write_text("Detect type.", encoding="utf-8")
@@ -312,7 +325,107 @@ async def test_generate_interactive_suite_with_ai_writes_scripts_and_inputs(
     assert res["count"] == 1
 
 
-def test_pc2_interactive_runner_and_validator_exit_codes(tmp_path: Path) -> None:
+def _install_local_pc2_interactive_double(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test double for `run_solutions_in_pc2`: builds real CDP+JAR and evaluates locally."""
+
+    def _fake_run(
+        testcases_dir: Path,
+        submissions: list[SubmissionSpec],
+        *,
+        output_dir: Path | None = None,
+        timeout_sec: int = 5,
+        validator_path: Path | None = None,
+        validation_mode: str = "custom interactive",
+        execution_mode: str = "interactive",
+        cdp_output_dir: Path | None = None,
+        log_ext: str = ".interaction.log",
+        **_kwargs: Any,
+    ) -> list[PC2RunResult]:
+        assert validator_path is not None
+        out_root = output_dir or (testcases_dir.parent / "pc2_out")
+        out_root.mkdir(parents=True, exist_ok=True)
+        if cdp_output_dir is not None:
+            build_cdp(
+                cdp_output_dir,
+                testcases_dir,
+                timeout_sec=timeout_sec,
+                read_from_stdin=True,
+                allow_missing_ans=True,
+                interactive_validator=validator_path,
+                validation_mode=validation_mode,
+                execution_mode=execution_mode,
+            )
+        in_files = sorted(testcases_dir.glob("*.in"))
+        results: list[PC2RunResult] = []
+        clics_map = {
+            "AC": "Yes",
+            "WA": "wrong-answer",
+            "TLE": "time-limit-exceeded",
+            "RE": "run-time-error",
+            "CE": "compilation-error",
+            "JE": "judge-error",
+        }
+        for idx, spec in enumerate(submissions, start=1):
+            sol_dir = out_root / spec.path.stem
+            sol_dir.mkdir(parents=True, exist_ok=True)
+            lang = spec.language or extension_to_pc2_language(spec.path)
+            build_dir = sol_dir / "_build"
+            build_dir.mkdir(parents=True, exist_ok=True)
+            cmd, compile_err = _compile_submission_for_local_exec(spec.path, lang, build_dir)
+            outputs: dict[str, Path] = {}
+            msgs: list[str] = []
+            overall = "AC"
+            if cmd is None:
+                overall = "CE"
+                msgs.append(compile_err)
+            else:
+                for in_f in in_files:
+                    ans_f = in_f.with_suffix(".ans")
+                    fb_dir = sol_dir / f"_fb_{in_f.stem}"
+                    fb_dir.mkdir(parents=True, exist_ok=True)
+                    st, msg, log_txt = _run_interactive_testcase(
+                        cmd,
+                        validator_path,
+                        in_f,
+                        ans_f if ans_f.is_file() else in_f,
+                        fb_dir,
+                        cwd=sol_dir,
+                        timeout_sec=timeout_sec,
+                    )
+                    log_path = sol_dir / f"{in_f.stem}{log_ext}"
+                    log_path.write_text(log_txt + ("\n" if log_txt else ""), encoding="utf-8")
+                    outputs[in_f.stem] = log_path
+                    if msg:
+                        msgs.append(f"[case {in_f.stem}] {msg}")
+                    if st != "AC":
+                        overall = st
+                        break
+            v_str = clics_map[overall]
+            verdict_line = f"Run {idx} at 0 by team1 {v_str} custom {lang}"
+            judge_msg = "\n".join(msgs)
+            (sol_dir / "verdict.txt").write_text(verdict_line + "\n", encoding="utf-8")
+            if judge_msg:
+                (sol_dir / "judgemessage.txt").write_text(judge_msg + "\n", encoding="utf-8")
+            results.append(
+                PC2RunResult(
+                    run_id=idx,
+                    solution_path=spec.path,
+                    language=lang,
+                    verdict_line=verdict_line,
+                    output_dir=sol_dir,
+                    testcase_outputs=outputs,
+                    judge_message=judge_msg,
+                )
+            )
+        return results
+
+    monkeypatch.setattr("pc2_bridge.runner.run_solutions_in_pc2", _fake_run)
+
+
+def test_pc2_interactive_runner_and_validator_exit_codes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_local_pc2_interactive_double(monkeypatch)
     prob_dir = _sample_interactive_problem_dir(tmp_path)
     val_py, _ = _write_guess_interactive_files(prob_dir)
     inputs_dir = prob_dir / "inputs"
@@ -337,16 +450,19 @@ def test_pc2_interactive_runner_and_validator_exit_codes(tmp_path: Path) -> None
     verdicts = {r.solution_path.name: r.verdict_line for r in results}
     assert "Yes" in verdicts["ac.py"]
     assert "Correct in" in results[0].judge_message
-    assert "Wrong Answer" in verdicts["wa.py"]
+    assert "wrong-answer" in verdicts["wa.py"]
     assert "Wrong guess" in results[1].judge_message
-    assert "Time Limit Exceeded" in verdicts["tle.py"]
-    assert "Run-time Error" in verdicts["re.py"]
+    assert "time-limit-exceeded" in verdicts["tle.py"]
+    assert "run-time-error" in verdicts["re.py"]
 
-    # Check authentic PC^2 interactive CDP package files generated alongside run.
+    # Check authentic PC^2 CDP package files + embedded CLICS Java bridge generated alongside run.
     problem_yaml = (cdp_dir / "custom" / "problem.yaml").read_text(encoding="utf-8")
-    assert "validation: custom interactive" in problem_yaml
+    assert "validation: custom" in problem_yaml
+    assert "# bridge-mode: interactive (custom interactive)" in problem_yaml
+    assert "validatorProg: 'validator/pc2_judge_bridge.jar'" in problem_yaml
     assert "use-clics-custom-validator-interface: true" in problem_yaml
     assert (cdp_dir / "custom" / "output_validators" / "validator" / "validator.py").is_file()
+    assert (cdp_dir / "custom" / "output_validators" / "validator" / "pc2_judge_bridge.jar").is_file()
 
     # Check standalone run_custom_validator helper directly against exit 42/43 validator.
     dummy_val = tmp_path / "std_val.py"
@@ -370,7 +486,10 @@ def test_pc2_interactive_runner_and_validator_exit_codes(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
-async def test_interactive_ac_and_wrong_checks_on_disk(tmp_path: Path) -> None:
+async def test_interactive_ac_and_wrong_checks_on_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_local_pc2_interactive_double(monkeypatch)
     prob_dir = _sample_interactive_problem_dir(tmp_path)
     _write_guess_interactive_files(prob_dir)
 
@@ -404,8 +523,9 @@ def _make_contest_prob(index: str) -> tuple[DetectedContest, DetectedProblem, Pa
 
 @pytest.mark.asyncio
 async def test_branched_graph_routes_standard_and_interactive_to_end_with_cycles(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _install_local_pc2_interactive_double(monkeypatch)
     dumper = ContestDumper(CodeforcesBridgeServer())
 
     # 1) Interactive path + repair cycles (AC fails -> interactive_setup, then WA passes -> interactive_setup)

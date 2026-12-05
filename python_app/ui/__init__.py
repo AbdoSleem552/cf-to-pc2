@@ -2,6 +2,7 @@ from .agent_chat import AgentChatPanel
 from .claude_chat import ClaudeChatPanel
 from .detail_window import ProblemDetailWindow, ProblemWorkspacePanel
 from .graph_widget import GRAPH_PALETTE, PipelineGraphCanvas
+from .models_page import ModelsPage
 from .runtime import BridgeRuntime
 from .settings_dialog import open_settings_dialog
 from .settings_page import SettingsPage, ToggleSwitch
@@ -23,6 +24,7 @@ __all__ = [
     "AgentChatPanel",
     "BridgeRuntime",
     "ClaudeChatPanel",
+    "ModelsPage",
     "PipelineGraphCanvas",
     "ProblemDetailWindow",
     "ProblemWorkspacePanel",

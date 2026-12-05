@@ -184,11 +184,13 @@ def test_is_transient_busy_error() -> None:
 
 @pytest.mark.asyncio
 async def test_run_prompt_retries_on_busy_model_and_emits_live_chat(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from google.antigravity.types import Text, Thought
 
     monkeypatch.setenv("GEMINI_API_KEY", "dummy-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-4-hydrogen")
+    monkeypatch.setattr("python_app.config.CONFIG_PATH", tmp_path / "missing_cfg.json")
     attempts = 0
 
     class _FakeResponse:

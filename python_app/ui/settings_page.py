@@ -276,8 +276,10 @@ class SettingsPage(tk.Frame):
         self._canvas.pack(side="left", fill="both", expand=True)
         vbar.pack(side="right", fill="y")
 
-        self._inner = tk.Frame(self._canvas, bg=PALETTE["bg"], padx=24, pady=18)
-        self._window_id = self._canvas.create_window((0, 0), window=self._inner, anchor="n")
+        self._inner = tk.Frame(self._canvas, bg=PALETTE["bg"], padx=28, pady=18)
+        self._window_id = self._canvas.create_window(
+            (0, 0), window=self._inner, anchor="nw"
+        )
 
         self._inner.bind("<Configure>", self._on_inner_configure)
         self._canvas.bind("<Configure>", self._on_canvas_configure)
@@ -297,9 +299,9 @@ class SettingsPage(tk.Frame):
         self._canvas.configure(scrollregion=self._canvas.bbox("all"))
 
     def _on_canvas_configure(self, event: tk.Event[tk.Misc]) -> None:
-        target_w = min(780, max(480, int(event.width) - 36))
+        target_w = max(480, int(event.width))
         self._canvas.itemconfigure(self._window_id, width=target_w)
-        self._canvas.coords(self._window_id, int(event.width) // 2, 0)
+        self._canvas.xview_moveto(0.0)
 
     def _bind_wheel(self, _e: tk.Event[tk.Misc] | None) -> None:
         self._canvas.bind_all("<MouseWheel>", self._on_mousewheel)
@@ -511,25 +513,34 @@ class SettingsPage(tk.Frame):
         c_model = self._add_row(
             card,
             "Gemini Model",
-            "Select a preset or type a model identifier used across all AI steps.",
+            "Select a configured model or manage Google Live & external models in Models.",
         )
-        model_box = ttk.Combobox(
+        self.model_combo = ttk.Combobox(
             c_model,
             textvariable=self.model_var,
             values=(
                 "gemini-4-hydrogen",
-                "gemini-3.8-flash",
-                "gemini-2.5-pro",
-                "gemini-2.5-flash",
+                "gemini-4-carbon",
+                "gemini-4-live",
+                "gemini-3.8-live",
+                "gemini-3.5-flash-lite",
             ),
-            width=22,
+            width=26,
             style="Dark.TCombobox",
             font=("Consolas", 9),
         )
-        model_box.pack(side="left")
-        model_box.bind("<<ComboboxSelected>>", lambda _e: self._commit_text_settings())
-        model_box.bind("<FocusOut>", lambda _e: self._commit_text_settings())
-        model_box.bind("<Return>", lambda _e: self._commit_text_settings())
+        self.model_combo.pack(side="left")
+        self.model_combo.bind("<<ComboboxSelected>>", lambda _e: self._commit_text_settings())
+        self.model_combo.bind("<FocusOut>", lambda _e: self._commit_text_settings())
+        self.model_combo.bind("<Return>", lambda _e: self._commit_text_settings())
+        make_button(
+            c_model,
+            "Models →",
+            lambda: self.app.show_page("models"),
+            padx=8,
+            pady=3,
+            font=("Segoe UI", 8),
+        ).pack(side="left", padx=(6, 0))
 
         # Max Repair Cycles
         self.max_cycles_var = tk.IntVar(value=2)
@@ -697,6 +708,8 @@ class SettingsPage(tk.Frame):
         try:
             cfg = load_config(getattr(self.app, "config_path", CONFIG_PATH))
             self.api_key_var.set(cfg.gemini_api_key)
+            combo_values = tuple(dict.fromkeys([m.model_id for m in cfg.models] + [self.app.active_model]))
+            self.model_combo.configure(values=combo_values)
             self.model_var.set(self.app.active_model)
             self.max_cycles_var.set(int(self.app.max_repair_cycles))
             self.output_dir_var.set(self.app.output_var.get().strip())
@@ -812,8 +825,11 @@ class SettingsPage(tk.Frame):
 
     def _commit_text_settings(self) -> None:
         model = self.model_var.get().strip() or self.app.active_model
-        self.app.active_model = model
-        self.app.workspace_panel.set_model_name(model)
+        if hasattr(self.app, "set_active_model_profile"):
+            self.app.set_active_model_profile(model, save=False)
+        else:
+            self.app.active_model = model
+            self.app.workspace_panel.set_model_name(model)
         self.app.max_repair_cycles = min(5, max(0, int(self.max_cycles_var.get())))
         self.app.dump_options.max_repair_cycles = self.app.max_repair_cycles
         self.app.max_ac_for_verify = min(4, max(1, int(self.max_ac_var.get())))

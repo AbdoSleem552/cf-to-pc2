@@ -1,0 +1,622 @@
+from __future__ import annotations
+
+import gc
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Self
+
+import pytest
+from aiohttp import web
+
+from python_app.ai.backends import (
+    ModelBackend,
+    ModelRequest,
+    is_live_interaction_done,
+    list_google_models,
+    register_backend,
+)
+from python_app.ai.backends import (
+    test_model_profile as probe_model_profile,
+)
+from python_app.ai_agent import run_prompt_with_agent
+from python_app.config import (
+    AppConfig,
+    ModelProfile,
+    load_config,
+    remove_model_profile,
+    resolve_active_model_profile,
+    save_config,
+    upsert_model_profile,
+)
+from python_app.gui import CodeforcesDumperApp
+
+
+def test_model_profile_config_roundtrip_and_resolution(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.json"
+    cfg = load_config(cfg_path)
+    ids = {m.id for m in cfg.models}
+    assert "gemini-4-hydrogen" in ids
+    assert "gemini-4-live" in ids
+    assert "gemini-3.8-live" in ids
+
+    custom = ModelProfile(
+        id="local-qwen",
+        name="Local Qwen 2.5",
+        backend="openai_compatible",
+        model_id="qwen2.5-coder:32b",
+        base_url="http://127.0.0.1:11434/v1",
+        api_key="local-key",
+    )
+    upsert_model_profile(cfg, custom, set_active=True)
+    save_config(cfg, cfg_path)
+
+    reloaded = load_config(cfg_path)
+    assert reloaded.active_model_profile == "local-qwen"
+    assert reloaded.gemini_model == "qwen2.5-coder:32b"
+
+    resolved = resolve_active_model_profile(config_path=cfg_path)
+    assert resolved.backend == "openai_compatible"
+    assert resolved.base_url == "http://127.0.0.1:11434/v1"
+
+    # Uncatalogued live model auto-infers genai_live + v1beta (+ MINIMAL only for gemini-4-live)
+    inferred_live = resolve_active_model_profile(
+        explicit_model="gemini-4-custom-live", config_path=cfg_path
+    )
+    assert inferred_live.backend == "genai_live"
+    assert inferred_live.api_version == "v1beta"
+    assert inferred_live.thinking_level == ""
+
+    inferred_g4_live = resolve_active_model_profile(
+        explicit_model="gemini-4-live-preview", config_path=cfg_path
+    )
+    assert inferred_g4_live.backend == "genai_live"
+    assert inferred_g4_live.thinking_level == "MINIMAL"
+
+    remove_model_profile(reloaded, "local-qwen")
+    save_config(reloaded, cfg_path)
+    after_remove = load_config(cfg_path)
+    assert "local-qwen" not in {m.id for m in after_remove.models}
+    assert after_remove.active_model_profile != "local-qwen"
+
+
+@pytest.mark.asyncio
+async def test_gemini_live_backend_streaming_and_completion(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg_path = tmp_path / "config.json"
+    cfg = AppConfig(gemini_api_key="live-test-key", gemini_model="gemini-4-live")
+    save_config(cfg, cfg_path)
+    monkeypatch.setattr("python_app.config.CONFIG_PATH", cfg_path)
+    monkeypatch.setattr("python_app.ai.backends.resolve_gemini_api_key", lambda k=None, config_path=None: "live-test-key")
+
+    captured: dict[str, Any] = {}
+
+    class _FakeInteractionStatus:
+        INTERACTION_STATUS_UNSPECIFIED = "UNSPECIFIED"
+        IN_PROGRESS = "IN_PROGRESS"
+        IDLE = "IDLE"
+
+    class _FakeThinkingLevel:
+        def __init__(self, value: str) -> None:
+            self.value = value
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, _FakeThinkingLevel) and self.value == other.value
+
+    class _FakeSession:
+        async def send_client_content(
+            self, *, turns: Any = None, turn_complete: bool = True
+        ) -> None:
+            captured["turns"] = turns
+            captured["turn_complete"] = turn_complete
+
+        async def receive(self) -> Any:
+            # First chunk: thought part + in-progress background reasoning (must NOT stop yet!)
+            yield SimpleNamespace(
+                server_content=SimpleNamespace(
+                    model_turn=SimpleNamespace(
+                        parts=[SimpleNamespace(thought=True, text="Thinking... ")]
+                    ),
+                    output_transcription=SimpleNamespace(text='{"problem_type": '),
+                    interaction_status=_FakeInteractionStatus.IN_PROGRESS,
+                    turn_complete=True,
+                )
+            )
+            # Final chunk: remaining transcript + IDLE interaction_status
+            yield SimpleNamespace(
+                server_content=SimpleNamespace(
+                    model_turn=None,
+                    output_transcription=SimpleNamespace(text='"standard"}'),
+                    interaction_status=_FakeInteractionStatus.IDLE,
+                    turn_complete=True,
+                )
+            )
+            yield SimpleNamespace(
+                server_content=SimpleNamespace(
+                    model_turn=None,
+                    output_transcription=SimpleNamespace(text="SHOULD_NOT_READ"),
+                    interaction_status=_FakeInteractionStatus.IDLE,
+                    turn_complete=True,
+                )
+            )
+
+    class _FakeLiveCtx:
+        async def __aenter__(self) -> _FakeSession:
+            return _FakeSession()
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+    class _FakeClient:
+        def __init__(self, *, api_key: str, http_options: dict[str, Any] | None = None) -> None:
+            captured["api_key"] = api_key
+            captured["http_options"] = http_options
+            self.aio = SimpleNamespace(
+                live=SimpleNamespace(connect=self._connect)
+            )
+
+        def _connect(self, *, model: str, config: Any = None) -> _FakeLiveCtx:
+            captured["model"] = model
+            captured["config"] = config
+            return _FakeLiveCtx()
+
+    fake_types = SimpleNamespace(
+        InteractionStatus=_FakeInteractionStatus,
+        ThinkingLevel=_FakeThinkingLevel,
+        ThinkingConfig=lambda **kw: ("ThinkingConfig", kw),
+        AudioTranscriptionConfig=lambda **kw: ("AudioTranscriptionConfig", kw),
+        Part=lambda **kw: ("Part", kw),
+        Content=lambda **kw: ("Content", kw),
+        LiveConnectConfig=lambda **kw: SimpleNamespace(**kw),
+    )
+    fake_genai_mod = SimpleNamespace(Client=_FakeClient, types=fake_types)
+    fake_google_pkg = SimpleNamespace(genai=fake_genai_mod)
+    monkeypatch.setitem(sys.modules, "google", fake_google_pkg)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai_mod)
+    monkeypatch.setitem(sys.modules, "google.genai.types", fake_types)
+
+    events: list[tuple[str, str, bool]] = []
+    tokens: list[str] = []
+    reply = await run_prompt_with_agent(
+        "detect_problem_type",
+        "Classify this task",
+        model="gemini-4-live",
+        on_token=tokens.append,
+        on_chat_event=lambda r, t, a: events.append((r, t, a)),
+    )
+
+    assert reply == '{"problem_type": "standard"}'
+    assert tokens == ['{"problem_type": ', '"standard"}']
+    assert captured["api_key"] == "live-test-key"
+    assert captured["http_options"] == {"api_version": "v1beta"}
+    assert captured["model"] == "gemini-4-live"
+    assert captured["config"].response_modalities == ["AUDIO"]
+    assert captured["config"].thinking_config == (
+        "ThinkingConfig",
+        {"thinking_level": _FakeThinkingLevel("MINIMAL")},
+    )
+    assert any(role == "thought" and "Thinking..." in text for role, text, _ in events)
+    assert "SHOULD_NOT_READ" not in reply
+
+    # Verify fallback to turn_complete when interaction_status is UNSPECIFIED
+    assert is_live_interaction_done(
+        SimpleNamespace(interaction_status="INTERACTION_STATUS_UNSPECIFIED", turn_complete=True)
+    )
+    assert not is_live_interaction_done(
+        SimpleNamespace(interaction_status="IN_PROGRESS", turn_complete=True)
+    )
+
+
+@pytest.mark.asyncio
+async def test_gemini_live_strips_preamble_and_continues_truncated_json(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg_path = tmp_path / "config.json"
+    cfg = AppConfig(gemini_api_key="live-test-key", gemini_model="gemini-4-live")
+    upsert_model_profile(
+        cfg,
+        ModelProfile(
+            id="gemini-4-live",
+            name="Gemini 4 Live",
+            backend="genai_live",
+            model_id="gemini-4-live",
+            api_version="v1beta",
+            thinking_level="MEDIUM",
+        ),
+        set_active=True,
+    )
+    save_config(cfg, cfg_path)
+    monkeypatch.setattr("python_app.config.CONFIG_PATH", cfg_path)
+    monkeypatch.setattr(
+        "python_app.ai.backends.resolve_gemini_api_key",
+        lambda k=None, config_path=None: "live-test-key",
+    )
+
+    class _FakeInteractionStatus:
+        INTERACTION_STATUS_UNSPECIFIED = "UNSPECIFIED"
+        IN_PROGRESS = "IN_PROGRESS"
+        IDLE = "IDLE"
+
+    sent_turns: list[Any] = []
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.turn_idx = 0
+
+        async def send_client_content(
+            self, *, turns: Any = None, turn_complete: bool = True
+        ) -> None:
+            sent_turns.append(turns)
+            _ = turn_complete
+
+        async def receive(self) -> Any:
+            self.turn_idx += 1
+            if self.turn_idx == 1:
+                yield SimpleNamespace(
+                    server_content=SimpleNamespace(
+                        model_turn=None,
+                        output_transcription=SimpleNamespace(
+                            text="Let me analyze the problem details for you."
+                        ),
+                        interaction_status=_FakeInteractionStatus.IN_PROGRESS,
+                        turn_complete=True,
+                    )
+                )
+                yield SimpleNamespace(
+                    server_content=SimpleNamespace(
+                        model_turn=None,
+                        output_transcription=SimpleNamespace(
+                            text='{"problem_index": "C", "problem_name": "Two'
+                        ),
+                        interaction_status=_FakeInteractionStatus.IDLE,
+                        turn_complete=True,
+                    )
+                )
+            else:
+                yield SimpleNamespace(
+                    server_content=SimpleNamespace(
+                        model_turn=None,
+                        output_transcription=SimpleNamespace(
+                            text=' Zeros", "problem_type": "standard"}'
+                        ),
+                        interaction_status=_FakeInteractionStatus.IDLE,
+                        turn_complete=True,
+                    )
+                )
+
+    class _FakeLiveCtx:
+        async def __aenter__(self) -> _FakeSession:
+            return _FakeSession()
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+    class _FakeClient:
+        def __init__(self, *, api_key: str, http_options: dict[str, Any] | None = None) -> None:
+            _ = api_key, http_options
+            self.aio = SimpleNamespace(
+                live=SimpleNamespace(connect=lambda **kw: _FakeLiveCtx())
+            )
+
+    fake_types = SimpleNamespace(
+        InteractionStatus=_FakeInteractionStatus,
+        ThinkingLevel=lambda v: v,
+        ThinkingConfig=lambda **kw: ("ThinkingConfig", kw),
+        AudioTranscriptionConfig=lambda **kw: kw,
+        Part=lambda **kw: ("Part", kw),
+        Content=lambda **kw: ("Content", kw),
+        LiveConnectConfig=lambda **kw: SimpleNamespace(**kw),
+    )
+    fake_genai_mod = SimpleNamespace(Client=_FakeClient, types=fake_types)
+    monkeypatch.setitem(sys.modules, "google", SimpleNamespace(genai=fake_genai_mod))
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai_mod)
+    monkeypatch.setitem(sys.modules, "google.genai.types", fake_types)
+
+    events: list[tuple[str, str, bool]] = []
+    reply = await run_prompt_with_agent(
+        "detect_problem_type",
+        "Classify C",
+        model="gemini-4-live",
+        on_chat_event=lambda r, t, a: events.append((r, t, a)),
+    )
+
+    assert reply.startswith("{")
+    assert json.loads(reply) == {
+        "problem_index": "C",
+        "problem_name": "Two Zeros",
+        "problem_type": "standard",
+    }
+    assert len(sent_turns) == 2
+    assert any(
+        r == "thought" and "Let me analyze the problem details" in t for r, t, _ in events
+    )
+    model_text = "".join(t for r, t, _ in events if r == "model")
+    assert "Let me analyze" not in model_text
+
+
+@pytest.mark.asyncio
+async def test_gemini_standard_backend_streaming(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg_path = tmp_path / "config.json"
+    save_config(AppConfig(gemini_api_key="std-test-key"), cfg_path)
+    monkeypatch.setattr("python_app.config.CONFIG_PATH", cfg_path)
+    monkeypatch.setattr(
+        "python_app.ai.backends.resolve_gemini_api_key",
+        lambda k=None, config_path=None: "std-test-key",
+    )
+
+    class _FakeInteractionsClient:
+        def __init__(self, *, api_key: str, http_options: dict[str, Any] | None = None) -> None:
+            assert api_key == "std-test-key"
+
+        @property
+        def aio(self) -> Any:
+            async def _create_interaction(
+                *,
+                model: str,
+                input: str,
+                stream: bool = False,
+                store: bool = False,
+                system_instruction: str = "",
+                generation_config: dict[str, Any] | None = None,
+            ) -> Any:
+                assert model == "gemini-4-carbon"
+                assert stream is True
+                assert store is False
+                assert "code" in system_instruction.lower() or len(system_instruction) > 0
+                _ = input, generation_config
+
+                class _FakeAsyncStream:
+                    async def __aenter__(self) -> Self:
+                        return self
+
+                    async def __aexit__(self, *args: object) -> None:
+                        return None
+
+                    async def __aiter__(self) -> Any:
+                        yield SimpleNamespace(
+                            event_type="step.delta",
+                            delta=SimpleNamespace(
+                                type="thought_summary",
+                                content=SimpleNamespace(text="Reasoning... "),
+                            ),
+                        )
+                        yield SimpleNamespace(
+                            event_type="step.delta",
+                            delta=SimpleNamespace(type="text", text="Hello "),
+                        )
+                        # Intermediate hop requires continuation -> must keep reading
+                        yield SimpleNamespace(
+                            event_type="interaction.completed",
+                            interaction=SimpleNamespace(status="requires_continuation"),
+                        )
+                        yield SimpleNamespace(
+                            event_type="step.delta",
+                            delta=SimpleNamespace(type="text", text="world!"),
+                        )
+                        yield SimpleNamespace(
+                            event_type="interaction.completed",
+                            interaction=SimpleNamespace(status="completed"),
+                        )
+                        yield SimpleNamespace(
+                            event_type="step.delta",
+                            delta=SimpleNamespace(type="text", text="TRAILING"),
+                        )
+
+                return _FakeAsyncStream()
+
+            return SimpleNamespace(
+                interactions=SimpleNamespace(create=_create_interaction)
+            )
+
+    fake_genai_mod = SimpleNamespace(Client=_FakeInteractionsClient)
+    monkeypatch.setitem(sys.modules, "google", SimpleNamespace(genai=fake_genai_mod))
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai_mod)
+
+    events: list[tuple[str, str, bool]] = []
+    out = await run_prompt_with_agent(
+        "problem_chat",
+        "Say hello",
+        model="gemini-4-carbon",
+        backend="genai_standard",
+        on_chat_event=lambda r, t, a: events.append((r, t, a)),
+    )
+    assert out == "Hello world!"
+    assert "TRAILING" not in out
+    assert any(r == "thought" and "Reasoning..." in t for r, t, _ in events)
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_and_custom_backend_extensibility(tmp_path: Path) -> None:
+    received: dict[str, Any] = {}
+
+    async def _handle_chat(request: web.Request) -> web.Response:
+        received["auth"] = request.headers.get("Authorization")
+        received["body"] = await request.json()
+        return web.json_response(
+            {
+                "choices": [
+                    {"message": {"role": "assistant", "content": "Hello from local model!"}}
+                ]
+            }
+        )
+
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", _handle_chat)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    assert site._server is not None
+    port = site._server.sockets[0].getsockname()[1]
+
+    try:
+        cfg_path = tmp_path / "config.json"
+        cfg = AppConfig()
+        profile = ModelProfile(
+            id="my-local-llm",
+            name="My Local LLM",
+            backend="openai_compatible",
+            model_id="llama-3.3-70b",
+            base_url=f"http://127.0.0.1:{port}/v1",
+            api_key="dev-token-123",
+        )
+        upsert_model_profile(cfg, profile, set_active=True)
+        save_config(cfg, cfg_path)
+
+        res = await probe_model_profile(profile, config_path=cfg_path)
+        assert res["ok"] is True
+        assert res["reply"] == "Hello from local model!"
+        assert received["auth"] == "Bearer dev-token-123"
+        assert received["body"]["model"] == "llama-3.3-70b"
+        assert received["body"]["messages"][-1]["role"] == "user"
+    finally:
+        await runner.cleanup()
+
+    # Future extensibility: register any custom protocol adapter without modifying ai_agent.py
+    class _EchoBackend(ModelBackend):
+        name = "test_future_echo"
+        label = "Future Echo"
+        description = "Test custom future backend."
+
+        async def generate(self, req: ModelRequest) -> str:
+            return f"ECHO[{req.profile.model_id}]:{req.prompt_name}"
+
+    register_backend(_EchoBackend())
+    echo_prof = ModelProfile(
+        id="future-model",
+        name="Future Model",
+        backend="test_future_echo",
+        model_id="future-v9",
+    )
+    out = await probe_model_profile(echo_prof)
+    assert out["reply"] == "ECHO[future-v9]:connectivity_test"
+
+
+@pytest.mark.asyncio
+async def test_list_google_models_classifies_live_and_standard(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg_path = tmp_path / "config.json"
+    save_config(AppConfig(gemini_api_key="list-key"), cfg_path)
+
+    class _AsyncModelPager:
+        def __init__(self, items: list[Any]) -> None:
+            self._items = iter(items)
+
+        def __aiter__(self) -> _AsyncModelPager:
+            return self
+
+        async def __anext__(self) -> Any:
+            try:
+                return next(self._items)
+            except StopIteration as exc:
+                raise StopAsyncIteration from exc
+
+    fake_models = [
+        SimpleNamespace(
+            name="models/gemini-4-carbon",
+            display_name="Gemini 4 Carbon",
+            description="Frontier reasoning",
+            supported_actions=["generateContent"],
+        ),
+        SimpleNamespace(
+            name="models/gemini-3.8-live",
+            display_name="Gemini 3.8 Live",
+            description="Realtime Live",
+            supported_actions=["bidiGenerateContent"],
+        ),
+    ]
+
+    class _FakeListClient:
+        def __init__(self, *, api_key: str, http_options: dict[str, Any] | None = None) -> None:
+            assert api_key == "list-key"
+            assert http_options == {"api_version": "v1beta"}
+
+        @property
+        def aio(self) -> Any:
+            async def _list() -> _AsyncModelPager:
+                return _AsyncModelPager(fake_models)
+
+            return SimpleNamespace(models=SimpleNamespace(list=_list))
+
+    fake_genai_mod = SimpleNamespace(Client=_FakeListClient)
+    monkeypatch.setitem(sys.modules, "google", SimpleNamespace(genai=fake_genai_mod))
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai_mod)
+
+    catalog = await list_google_models(config_path=cfg_path)
+    by_id = {m["id"]: m for m in catalog}
+    assert by_id["gemini-3.8-live"]["recommended_backend"] == "genai_live"
+    assert by_id["gemini-4-carbon"]["recommended_backend"] == "genai_standard"
+
+
+def test_models_page_ui_add_select_remove_and_persistence(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.json"
+    app: CodeforcesDumperApp | None = CodeforcesDumperApp(
+        host="127.0.0.1",
+        port=0,
+        default_output_dir=tmp_path,
+        config_path=cfg_path,
+    )
+    try:
+        app.root.withdraw()
+        assert "models" in app.nav_buttons
+        app.show_page("models")
+        app.root.update()
+        assert app.current_page == "models"
+        assert app.models_page._canvas.coords(app.models_page._window_id) == [0.0, 0.0]
+        assert app.models_page._inner.winfo_x() == 0
+
+        # Add a custom OpenAI-compatible future model and activate it
+        mp = app.models_page
+        mp.form_backend_var.set("openai_compatible")
+        mp.form_model_id_var.set("deepseek-r1")
+        mp.form_name_var.set("DeepSeek R1 Custom")
+        mp.form_id_var.set("deepseek-custom")
+        mp.form_base_url_var.set("http://127.0.0.1:8000/v1")
+        saved = mp.save_form_model(activate=True)
+        assert saved is not None
+
+        assert app.active_model == "deepseek-r1"
+        assert app.active_backend == "openai_compatible"
+        assert "deepseek-r1" in app.workspace_panel.chat_panel.model_pill.cget("text")
+        assert "openai_compatible" in app.workspace_panel.chat_panel.model_pill.cget("text")
+        assert "deepseek-custom" in mp.model_rows
+
+        # Switch active model to built-in Google Live model
+        mp.select_model("gemini-4-live")
+        assert app.active_model == "gemini-4-live"
+        assert app.active_backend == "genai_live"
+
+        # Confirm saved JSON
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert raw["active_model_profile"] == "gemini-4-live"
+        assert any(m["id"] == "deepseek-custom" for m in raw["models"])
+
+        # Remove added model
+        mp.delete_model("deepseek-custom")
+        assert "deepseek-custom" not in mp.model_rows
+    finally:
+        if app is not None:
+            app._on_close()
+            app = None
+        gc.collect()
+
+    reopened: CodeforcesDumperApp | None = CodeforcesDumperApp(
+        host="127.0.0.1",
+        port=0,
+        default_output_dir=tmp_path,
+        config_path=cfg_path,
+    )
+    try:
+        reopened.root.withdraw()
+        assert reopened.active_model == "gemini-4-live"
+        assert reopened.active_backend == "genai_live"
+    finally:
+        if reopened is not None:
+            reopened._on_close()
+            reopened = None
+        gc.collect()

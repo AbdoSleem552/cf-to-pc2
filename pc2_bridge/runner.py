@@ -22,7 +22,12 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from .cdp import build_cdp, clear_execute_dir, save_run_outputs
+from .cdp import (
+    build_cdp,
+    clear_execute_dir,
+    collect_judge_message,
+    save_run_outputs,
+)
 from .models import (
     DEFAULT_CONFIG_PATH,
     PROJECT_ROOT,
@@ -219,6 +224,10 @@ def run_solutions_in_pc2(
     timeout_sec: int = 5,
     allow_missing_ans: bool = True,
     validator_path: Path | None = None,
+    validation_mode: str = "custom",
+    execution_mode: str = "standard",
+    cdp_output_dir: Path | None = None,
+    log_ext: str = ".out",
     keep_temp: bool = False,
     on_log: Callable[[str], None] | None = None,
 ) -> list[PC2RunResult]:
@@ -245,13 +254,30 @@ def run_solutions_in_pc2(
                 shutil.copy2(pc2_root / "pc2v9.ini", ini_path)
 
                 cdp_config = work_dir / "cdp" / "config"
+                resolved_val = validator_path.resolve() if validator_path else None
                 in_files = build_cdp(
                     cdp_config,
                     testcases_dir.resolve(),
                     timeout_sec=max(1, int(timeout_sec)),
                     allow_missing_ans=allow_missing_ans,
+                    interactive_validator=resolved_val,
+                    validation_mode=validation_mode,
+                    execution_mode=execution_mode,
                 )
-                log(f"Loaded {len(in_files)} input case(s) into PC^2 CDP")
+                if cdp_output_dir is not None:
+                    build_cdp(
+                        cdp_output_dir,
+                        testcases_dir.resolve(),
+                        timeout_sec=max(1, int(timeout_sec)),
+                        allow_missing_ans=allow_missing_ans,
+                        interactive_validator=resolved_val,
+                        validation_mode=validation_mode,
+                        execution_mode=execution_mode,
+                    )
+                log(
+                    f"Loaded {len(in_files)} input case(s) into PC^2 CDP"
+                    + (f" ({execution_mode} judge in PC^2)" if resolved_val else "")
+                )
 
                 server_log = log_stack.enter_context(
                     (work_dir / "server.log").open("w", encoding="utf-8")
@@ -333,20 +359,7 @@ def run_solutions_in_pc2(
                         pc2_bin, work_dir, [rid], max_wait_sec=wait_per_run
                     )
                     verdict_line = verdicts.get(rid, "MISSING")
-                    judge_msg = ""
-                    if (
-                        validator_path is not None
-                        and "run-time error" not in verdict_line.lower()
-                        and "time limit" not in verdict_line.lower()
-                        and "compilation error" not in verdict_line.lower()
-                    ):
-                        val_verdict, val_details = run_custom_validator(
-                            validator_path, work_dir, testcases_dir.resolve()
-                        )
-                        judge_msg = "; ".join(val_details)
-                        verdict_line = (
-                            f"Run {rid} at 0 by team1 {val_verdict} custom {lang}"
-                        )
+                    judge_msg = collect_judge_message(work_dir) if resolved_val is not None else ""
 
                     run_out_dir: Path | None = None
                     mapped_outputs: dict[str, Path] = {}
@@ -359,6 +372,7 @@ def run_solutions_in_pc2(
                             spec.path,
                             verdict_line,
                             in_files=in_files,
+                            log_ext=log_ext,
                         )
                         if judge_msg and run_out_dir is not None:
                             (run_out_dir / "judgemessage.txt").write_text(

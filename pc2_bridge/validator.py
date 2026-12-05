@@ -14,12 +14,10 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import IO
 
-from .cdp import build_cdp
 from .models import (
     DEFAULT_CONFIG_PATH,
     PC2RunResult,
     SubmissionSpec,
-    extension_to_pc2_language,
     run_cmd,
 )
 
@@ -420,7 +418,7 @@ def _run_scripted_in_pc2(
     submissions: list[SubmissionSpec],
     judge_script_path: Path,
     *,
-    testcase_runner: Callable[..., tuple[str, str, str]],
+    execution_mode: str,
     validation_mode: str,
     log_ext: str,
     mode_label: str,
@@ -431,140 +429,29 @@ def _run_scripted_in_pc2(
     timeout_sec: int = 5,
     on_log: Callable[[str], None] | None = None,
 ) -> list[PC2RunResult]:
-    """Shared PC^2 CDP + local execution harness for interactive, custom_checker, communication, and output_only."""
+    """Execute interactive, custom_checker, communication, and output_only judging inside PC^2 server."""
     if not submissions:
         raise ValueError("At least one submission is required.")
     if not judge_script_path.is_file():
         raise FileNotFoundError(f"{mode_label} script not found: {judge_script_path}")
 
-    def log(msg: str) -> None:
-        if on_log:
-            on_log(msg)
+    from .runner import run_solutions_in_pc2
 
-    _ = (pc2_dir, config_path)
-    tc_dir = testcases_dir.resolve()
-    in_files = sorted(tc_dir.glob("*.in"))
-    if not in_files:
-        raise FileNotFoundError(f"No .in files found in {tc_dir}")
-
-    if cdp_dir is not None:
-        build_cdp(
-            cdp_dir,
-            tc_dir,
-            timeout_sec=max(1, int(timeout_sec)),
-            allow_missing_ans=True,
-            interactive_validator=judge_script_path,
-            validation_mode=validation_mode,
-        )
-        log(f"Built PC^2 {mode_label} CDP at {cdp_dir}")
-
-    if output_dir is not None:
-        output_dir.mkdir(parents=True, exist_ok=True)
-
-    results: list[PC2RunResult] = []
-    with tempfile.TemporaryDirectory(prefix="pc2_judge_run_") as tmp_root_str:
-        tmp_root = Path(tmp_root_str)
-        for rid, spec in enumerate(submissions, start=1):
-            lang = spec.language or extension_to_pc2_language(spec.path)
-            build_dir = tmp_root / f"run_{rid}_{spec.path.stem}"
-            build_dir.mkdir(parents=True, exist_ok=True)
-
-            sol_cmd, compile_err = _compile_submission_for_local_exec(
-                spec.path.resolve(), lang, build_dir
-            )
-            run_out_dir = output_dir / spec.path.stem if output_dir is not None else None
-            if run_out_dir is not None:
-                run_out_dir.mkdir(parents=True, exist_ok=True)
-
-            if sol_cmd is None:
-                verdict_line = f"Run {rid} at 0 by team1 Compilation Error custom {lang}"
-                if run_out_dir is not None:
-                    (run_out_dir / "cstderr.pc2").write_text(
-                        compile_err, encoding="utf-8"
-                    )
-                    (run_out_dir / "verdict.txt").write_text(
-                        verdict_line + "\n", encoding="utf-8"
-                    )
-                log(f"Run #{rid} ({spec.path.name}): {verdict_line}")
-                results.append(
-                    PC2RunResult(
-                        run_id=rid,
-                        solution_path=spec.path,
-                        language=lang,
-                        verdict_line=verdict_line,
-                        output_dir=run_out_dir,
-                        compile_error=compile_err,
-                    )
-                )
-                continue
-
-            verdict_code = "AC"
-            all_judge_msgs: list[str] = []
-            mapped_outputs: dict[str, Path] = {}
-            for tc_idx, in_file in enumerate(in_files):
-                ans_file = in_file.with_suffix(".ans")
-                if not ans_file.is_file():
-                    ans_file = build_dir / f"{in_file.stem}.ans"
-                    ans_file.write_text("", encoding="utf-8")
-                fb_dir = build_dir / f"fb_{tc_idx}"
-                fb_dir.mkdir(parents=True, exist_ok=True)
-
-                tc_code, tc_msg, tc_artifact = testcase_runner(
-                    sol_cmd,
-                    judge_script_path.resolve(),
-                    in_file,
-                    ans_file,
-                    fb_dir,
-                    cwd=build_dir,
-                    timeout_sec=max(1, int(timeout_sec)),
-                )
-                if run_out_dir is not None:
-                    art_path = run_out_dir / f"{in_file.stem}{log_ext}"
-                    art_path.write_text(
-                        tc_artifact if tc_artifact.endswith("\n") else tc_artifact + "\n",
-                        encoding="utf-8",
-                    )
-                    mapped_outputs[in_file.stem] = art_path
-                if tc_msg:
-                    all_judge_msgs.append(f"{in_file.name}: {tc_msg}")
-                if tc_code != "AC":
-                    verdict_code = tc_code
-                    break
-
-            verdict_text_map = {
-                "AC": "Yes",
-                "WA": "Wrong Answer",
-                "TLE": "No - Time Limit Exceeded",
-                "RE": "No - Run-time Error",
-                "JE": "No - Judge Error (Validator)",
-            }
-            verdict_label = verdict_text_map.get(verdict_code, "Wrong Answer")
-            verdict_line = f"Run {rid} at 0 by team1 {verdict_label} custom {lang}"
-            combined_msg = "\n".join(all_judge_msgs[-4:])
-
-            if run_out_dir is not None:
-                (run_out_dir / "verdict.txt").write_text(
-                    verdict_line + "\n", encoding="utf-8"
-                )
-                if combined_msg:
-                    (run_out_dir / "judgemessage.txt").write_text(
-                        combined_msg + "\n", encoding="utf-8"
-                    )
-
-            log(f"Run #{rid} ({spec.path.name}): {verdict_line}")
-            results.append(
-                PC2RunResult(
-                    run_id=rid,
-                    solution_path=spec.path,
-                    language=lang,
-                    verdict_line=verdict_line,
-                    output_dir=run_out_dir,
-                    testcase_outputs=mapped_outputs,
-                    judge_message=combined_msg,
-                )
-            )
-
-    return results
+    return run_solutions_in_pc2(
+        testcases_dir,
+        submissions,
+        output_dir=output_dir,
+        pc2_dir=pc2_dir,
+        config_path=config_path,
+        timeout_sec=max(1, int(timeout_sec)),
+        allow_missing_ans=True,
+        validator_path=judge_script_path.resolve(),
+        validation_mode=validation_mode,
+        execution_mode=execution_mode,
+        cdp_output_dir=cdp_dir,
+        log_ext=log_ext,
+        on_log=on_log,
+    )
 
 
 def run_interactive_in_pc2(
@@ -579,12 +466,12 @@ def run_interactive_in_pc2(
     timeout_sec: int = 5,
     on_log: Callable[[str], None] | None = None,
 ) -> list[PC2RunResult]:
-    """Generate PC^2 interactive CDP and execute submissions against CLICS `validator_path` (`42=AC, 43=WA`)."""
+    """Run submissions inside PC^2 server against CLICS interactive `validator_path` (`42=AC, 43=WA`)."""
     return _run_scripted_in_pc2(
         testcases_dir,
         submissions,
         validator_path,
-        testcase_runner=_run_interactive_testcase,
+        execution_mode="interactive",
         validation_mode="custom interactive",
         log_ext=".interaction.log",
         mode_label="interactive validator",
@@ -609,12 +496,12 @@ def run_custom_checker_in_pc2(
     timeout_sec: int = 5,
     on_log: Callable[[str], None] | None = None,
 ) -> list[PC2RunResult]:
-    """Generate PC^2 custom-validator CDP and judge captured outputs with CLICS `checker_path` (`42=AC, 43=WA`)."""
+    """Run submissions inside PC^2 server and judge with CLICS `checker_path` (`42=AC, 43=WA`)."""
     return _run_scripted_in_pc2(
         testcases_dir,
         submissions,
         checker_path,
-        testcase_runner=_run_custom_checker_testcase,
+        execution_mode="custom_checker",
         validation_mode="custom",
         log_ext=".out",
         mode_label="custom checker",
@@ -639,12 +526,12 @@ def run_communication_in_pc2(
     timeout_sec: int = 5,
     on_log: Callable[[str], None] | None = None,
 ) -> list[PC2RunResult]:
-    """Generate PC^2 communication CDP and execute two-pass submissions via CLICS `harness_path` (`42=AC, 43=WA`)."""
+    """Run two-pass communication submissions inside PC^2 server via CLICS `harness_path` (`42=AC, 43=WA`)."""
     return _run_scripted_in_pc2(
         testcases_dir,
         submissions,
         harness_path,
-        testcase_runner=_run_communication_testcase,
+        execution_mode="communication",
         validation_mode="custom",
         log_ext=".comm.log",
         mode_label="communication harness",

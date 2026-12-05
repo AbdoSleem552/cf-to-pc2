@@ -17,9 +17,9 @@ cf-to-pc2/
 ├── python_app/             # Modular Python desktop GUI, WebSocket/HTTP bridge & workflow engine
 │   ├── cf/                 # Codeforces models, URL parser, HTML statement & status parsers
 │   ├── pipeline/           # DAG flow models, disk/inferred step cache, cyclic branched runner
-│   ├── ai/                 # Antigravity prompt loader, quota classifier, code extractors & builders
+│   ├── ai/                 # Separated model adapters (`backends`), prompt loader, quota classifier, code extractors & builders
 │   ├── verifier/           # Output comparator (float EPS/standard), WA/TLE/RE specs & interactive checks
-│   ├── ui/                 # Single-window multi-page dark UI (`theme`, `runtime`, `graph_widget`, `agent_chat`, `detail_window`, `settings_page`)
+│   ├── ui/                 # Single-window multi-page dark UI (`theme`, `runtime`, `graph_widget`, `agent_chat`, `detail_window`, `models_page`, `settings_page`)
 │   ├── cf_parser.py        # Public facade re-exporting `python_app.cf`
 │   ├── dumper.py           # ContestDumper & public pipeline facade
 │   ├── solutions_dumper.py # Dumps AC/WA/TLE/RE submissions (skips unavailable/'N/A' sources)
@@ -86,10 +86,11 @@ python -m python_app -i
 ```
 
 In the GUI you can:
-1. Launch in a **single maximized full-screen window** (`F11` toggles fullscreen, `Esc` exits fullscreen) with clean **Pages** navigation (`Contest & Problems`, `Workflow Graph`, `Statement & Files`, `Agent Chat`, and `Settings`) — zero popup windows.
+1. Launch in a **single maximized full-screen window** (`F11` toggles fullscreen, `Esc` exits fullscreen) with clean **Pages** navigation (`Contest & Problems`, `Workflow Graph`, `Statement & Files`, `Agent Chat`, `Models`, and `Settings`) — zero popup windows.
 2. Enter a Contest ID (`1950`), Gym ID (`104857`), or any full URL (`/contest/...`, `/gym/...`, `/group/.../contest/...`), or click **Active Tab** to detect problems and inline attachments.
 3. Inspect each problem on focused pages: **Workflow Graph** (with auto-saved ON/OFF node pills and live **Steps & Cycles**), **Statement & Files** (**Statement**, **Samples**, **Scripts**, **Files & Info**), and full-screen **Agent Chat**.
-4. Configure AI keys, models, paths, and all workflow nodes (all ON by default) in the embedded **Settings** page with instant auto-save to `config.json`.
+4. Add and test **Google Live (`gemini-4-live`, `gemini-3.8-live` over `v1beta` WebSocket)**, **Antigravity Agent**, **Google Gemini Interactions API (`gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-3.5-flash-lite`)**, or any **OpenAI-compatible HTTP endpoint** in the **Models** page — each using its own separated `ModelBackend` adapter.
+5. Configure AI keys, models, paths, and all workflow nodes (all ON by default) in the embedded **Settings** page with instant auto-save to `config.json`.
 
 ### 3. Load the Chrome / Edge extension
 

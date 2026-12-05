@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -627,3 +629,167 @@ async def test_check_wa_tle_re_solutions_verdicts_warnings_and_cache(
         assert _is_cached_step_valid(skey, "done", prob_dir, prob, DumpOptions())
 
     assert make_check_wa_pipeline_step().key == "check_wa"
+
+
+def test_classify_pc2_verdict_clics_and_classic() -> None:
+    assert classify_pc2_verdict("Run 1 at 0 by team1 Yes custom Python") == "AC"
+    assert classify_pc2_verdict("accepted") == "AC"
+    assert classify_pc2_verdict("Run 2 at 0 by team1 wrong-answer custom Python") == "WA"
+    assert classify_pc2_verdict("Run 2 at 0 by team1 Wrong Answer custom GNU C++") == "WA"
+    assert classify_pc2_verdict("Run 3 at 0 by team1 time-limit-exceeded custom Python") == "TLE"
+    assert classify_pc2_verdict("Run 4 at 0 by team1 run-time-error custom Python") == "RE"
+    assert classify_pc2_verdict("Run 5 at 0 by team1 compilation-error custom GNU C++") == "CE"
+    assert classify_pc2_verdict("Run 6 at 0 by team1 judge-error custom Python") == "OTHER"
+
+
+def test_cdp_jar_bridge_modes_and_execute_cleanup(tmp_path: Path) -> None:
+    from pc2_bridge.cdp import clear_execute_dir, collect_judge_message
+
+    in_dir = tmp_path / "inputs"
+    in_dir.mkdir(parents=True)
+    in1 = in_dir / "1.in"
+    in1.write_text("5\n", encoding="utf-8")
+    ans1 = in_dir / "1.ans"
+    ans1.write_text("2 3\n", encoding="utf-8")
+
+    # 1. custom_checker CDP keeps normal execCmd and builds JAR bridge
+    checker = tmp_path / "checker.py"
+    checker.write_text(
+        "import sys\nfrom pathlib import Path\n"
+        "n = int(Path(sys.argv[1]).read_text().strip())\n"
+        "parts = list(map(int, sys.stdin.read().split()))\n"
+        "fb = Path(sys.argv[3]) / 'judgemessage.txt'\n"
+        "if len(parts) == 2 and sum(parts) == n:\n"
+        "    fb.write_text('Pair OK\\n', encoding='utf-8')\n"
+        "    sys.exit(42)\n"
+        "fb.write_text('Bad pair\\n', encoding='utf-8')\n"
+        "sys.exit(43)\n",
+        encoding="utf-8",
+    )
+    cc_cdp = tmp_path / "cc_cdp" / "config"
+    build_cdp(
+        cc_cdp,
+        in_dir,
+        interactive_validator=checker,
+        validation_mode="custom",
+        execution_mode="custom_checker",
+        timeout_sec=3,
+    )
+    cc_contest = (cc_cdp / "contest.yaml").read_text(encoding="utf-8")
+    cc_prob = (cc_cdp / "custom" / "problem.yaml").read_text(encoding="utf-8")
+    cc_jar = cc_cdp / "custom" / "output_validators" / "validator" / "pc2_judge_bridge.jar"
+    assert cc_jar.is_file()
+    assert "# bridge-mode: custom_checker (custom)" in cc_prob
+    assert "validatorProg: 'validator/pc2_judge_bridge.jar'" in cc_prob
+    assert "{:mainfile}" in cc_contest
+
+    # 2. interactive CDP defers execution to Pc2JudgeBridge + avoids 'custom interactive'
+    val_py = tmp_path / "validator.py"
+    val_py.write_text(
+        "import sys\nfrom pathlib import Path\n"
+        "sec = int(Path(sys.argv[1]).read_text().strip())\n"
+        "print('ask', flush=True)\n"
+        "guess = int(sys.stdin.readline().strip())\n"
+        "Path(sys.argv[3], 'judgemessage.txt').write_text('matched\\n' if guess == sec else 'miss\\n', encoding='utf-8')\n"
+        "sys.exit(42 if guess == sec else 43)\n",
+        encoding="utf-8",
+    )
+    iv_cdp = tmp_path / "iv_cdp" / "config"
+    build_cdp(
+        iv_cdp,
+        in_dir,
+        interactive_validator=val_py,
+        validation_mode="custom interactive",
+        execution_mode="interactive",
+        timeout_sec=3,
+    )
+    iv_contest = (iv_cdp / "contest.yaml").read_text(encoding="utf-8")
+    iv_prob = (iv_cdp / "custom" / "problem.yaml").read_text(encoding="utf-8")
+    iv_jar = iv_cdp / "custom" / "output_validators" / "validator" / "pc2_judge_bridge.jar"
+    assert iv_jar.is_file()
+    assert "validation: custom\n" in iv_prob
+    assert "# bridge-mode: interactive (custom interactive)" in iv_prob
+    assert "-V" in iv_contest
+
+    # 3. Direct JVM execution of Pc2JudgeBridge.jar in custom_checker, interactive, communication
+    if shutil.which("java") and shutil.which("javac"):
+        fb_ac = tmp_path / "fb_cc_ac"
+        p_ac = subprocess.run(
+            ["java", "-jar", str(cc_jar), str(in1), str(ans1), str(fb_ac)],
+            input="2 3\n",
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert p_ac.returncode == 42
+        assert (fb_ac / "judgement.txt").read_text(encoding="utf-8").strip() == "accepted"
+
+        fb_wa = tmp_path / "fb_cc_wa"
+        p_wa = subprocess.run(
+            ["java", "-jar", str(cc_jar), str(in1), str(ans1), str(fb_wa)],
+            input="1 1\n",
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert p_wa.returncode == 43
+        assert (fb_wa / "judgement.txt").read_text(encoding="utf-8").strip() == "wrong-answer"
+
+        # Interactive JAR execution with submission in cwd
+        exec_iv = tmp_path / "exec_iv"
+        exec_iv.mkdir()
+        (exec_iv / "sol.py").write_text("_ = input(); print('5', flush=True)\n", encoding="utf-8")
+        fb_iv = tmp_path / "fb_iv"
+        p_iv = subprocess.run(
+            ["java", "-jar", str(iv_jar), str(in1), str(ans1), str(fb_iv)],
+            cwd=str(exec_iv),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_iv.returncode == 42
+        assert (fb_iv / "judgement.txt").read_text(encoding="utf-8").strip() == "accepted"
+
+        # Communication JAR execution
+        harness = tmp_path / "harness.py"
+        harness.write_text(
+            "import json, os, subprocess, sys\nfrom pathlib import Path\n"
+            "cmd = json.loads(os.environ['PC2_SUBMISSION_CMD'])\n"
+            "cwd = os.environ['PC2_SUBMISSION_CWD']\n"
+            "p = subprocess.run(cmd, cwd=cwd, input=Path(sys.argv[1]).read_text(), text=True, capture_output=True)\n"
+            "sys.exit(42 if p.stdout.strip() == '10' else 43)\n",
+            encoding="utf-8",
+        )
+        cm_cdp = tmp_path / "cm_cdp" / "config"
+        build_cdp(
+            cm_cdp,
+            in_dir,
+            interactive_validator=harness,
+            validation_mode="custom",
+            execution_mode="communication",
+            timeout_sec=3,
+        )
+        cm_jar = cm_cdp / "custom" / "output_validators" / "validator" / "pc2_judge_bridge.jar"
+        exec_cm = tmp_path / "exec_cm"
+        exec_cm.mkdir()
+        (exec_cm / "sol.py").write_text("print(int(input()) * 2)\n", encoding="utf-8")
+        fb_cm = tmp_path / "fb_cm"
+        p_cm = subprocess.run(
+            ["java", "-jar", str(cm_jar), str(in1), str(ans1), str(fb_cm)],
+            cwd=str(exec_cm),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_cm.returncode == 42
+        assert (fb_cm / "judgement.txt").read_text(encoding="utf-8").strip() == "accepted"
+
+    # 4. Feedback collection and cleanup of XRSAM.* directories
+    work_dir = tmp_path / "pc2_work"
+    xrsam = work_dir / "executesite1judge1" / "XRSAM.1"
+    xrsam.mkdir(parents=True)
+    (xrsam / "judgemessage.txt").write_text("Line 1 feedback\n", encoding="utf-8")
+    assert collect_judge_message(work_dir) == "[case 1] Line 1 feedback"
+    clear_execute_dir(work_dir)
+    assert not xrsam.exists()
+    assert collect_judge_message(work_dir) == ""

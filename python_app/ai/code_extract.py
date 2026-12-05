@@ -13,17 +13,17 @@ from .client import ChatEventCallback
 
 
 def extract_json_object(raw_text: str) -> dict[str, Any]:
-    """Extract a JSON object from raw model output (supports fenced code blocks)."""
+    """Extract a JSON object from raw model output (supports fenced code blocks and pre/post prose)."""
     text = raw_text.strip()
     fenced = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.DOTALL)
     if fenced:
-        text = fenced.group(1)
+        parsed = json.loads(fenced.group(1))
     else:
         start = text.find("{")
-        end = text.rfind("}")
-        if start != -1 and end > start:
-            text = text[start : end + 1]
-    parsed = json.loads(text)
+        if start != -1:
+            parsed, _ = json.JSONDecoder().raw_decode(text[start:])
+        else:
+            parsed = json.loads(text)
     if not isinstance(parsed, dict):
         raise TypeError("Expected JSON object in AI response.")
     return parsed
