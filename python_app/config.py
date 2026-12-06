@@ -211,7 +211,7 @@ class AppConfig:
 
     gemini_api_key: str = ""
     gemini_model: str = "gemini-web"
-    active_model_profile: str = "gemini-web"
+    active_model_profile: str = ""
     models: list[ModelProfile] = field(default_factory=default_model_profiles)
     ai_max_api_retries: int = 20
     ai_busy_retry_attempts: int = 8

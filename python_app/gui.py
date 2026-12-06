@@ -137,9 +137,11 @@ class CodeforcesDumperApp:
             with contextlib.suppress(Exception):
                 import ctypes
 
-                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-                    "cf_to_pc2.studio.app"
-                )
+                windll = getattr(ctypes, "windll", None)
+                if windll is not None:
+                    windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                        "cf_to_pc2.studio.app"
+                    )
         self.root = tk.Tk()
         enable_windows_polish(self.root)
         self.root.title("CF → PC^2 Studio")
