@@ -207,6 +207,7 @@ async function openOrFindGeminiTab(openIfMissing = true) {
     url: "https://gemini.google.com/app",
     active: true,
   });
+  chrome.tabs.update(created.id, { autoDiscardable: false }).catch(() => {});
   await waitForTabComplete(created.id, 25000);
   await waitForGeminiReady(created.id, 20000);
   broadcastStatusToPopup();
@@ -227,7 +228,14 @@ async function findGeminiTab() {
 
   for (const tab of tabs) {
     try {
-      await ensureGeminiContentScript(tab.id);
+      if (tab.discarded) {
+        await chrome.tabs.reload(tab.id);
+        await waitForTabComplete(tab.id, 25000);
+        await waitForGeminiReady(tab.id, 20000);
+      } else {
+        await ensureGeminiContentScript(tab.id);
+      }
+      chrome.tabs.update(tab.id, { autoDiscardable: false }).catch(() => {});
       return tab;
     } catch {
       // Try next tab
@@ -919,6 +927,12 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   }
 });
 
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name === "gemini-keepalive") {
+    ensureInitialized();
+  }
+});
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (!message || typeof message !== "object") {
     return false;
@@ -929,7 +943,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
     if (message.type === "GEMINI_STREAM_CHUNK") {
       const meta = activeGeminiStreams.get(message.streamId);
-      if (meta && meta.source === "ws") {
+      const isWsStream = meta ? meta.source === "ws" : !String(message.streamId || "").startsWith("popup-");
+      if (isWsStream) {
         sendWsJson({
           type: "gemini_chunk",
           id: message.streamId,
@@ -953,15 +968,16 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message.type === "GEMINI_STREAM_DONE") {
       const meta = activeGeminiStreams.get(message.streamId);
       activeGeminiStreams.delete(message.streamId);
+      const isWsStream = meta ? meta.source === "ws" : !String(message.streamId || "").startsWith("popup-");
+      if (isWsStream) {
+        sendWsJson({
+          type: "gemini_done",
+          id: message.streamId,
+          delta: message.delta || "",
+          text: message.text || "",
+        });
+      }
       if (meta) {
-        if (meta.source === "ws") {
-          sendWsJson({
-            type: "gemini_done",
-            id: message.streamId,
-            delta: message.delta || "",
-            text: message.text || "",
-          });
-        }
         await appendLog({
           ts: meta.startedAt,
           method: "GEMINI",
@@ -989,14 +1005,15 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message.type === "GEMINI_STREAM_ERROR") {
       const meta = activeGeminiStreams.get(message.streamId);
       activeGeminiStreams.delete(message.streamId);
+      const isWsStream = meta ? meta.source === "ws" : !String(message.streamId || "").startsWith("popup-");
+      if (isWsStream) {
+        sendWsJson({
+          type: "gemini_error",
+          id: message.streamId,
+          error: message.error || "Gemini stream error",
+        });
+      }
       if (meta) {
-        if (meta.source === "ws") {
-          sendWsJson({
-            type: "gemini_error",
-            id: message.streamId,
-            error: message.error || "Gemini stream error",
-          });
-        }
         await appendLog({
           ts: meta.startedAt,
           method: "GEMINI",

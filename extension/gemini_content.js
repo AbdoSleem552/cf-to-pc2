@@ -26,9 +26,9 @@
   const STOP_BUTTON_SELECTORS = [
     'button[aria-label*="Stop generating" i]',
     'button[aria-label*="Stop response" i]',
-    'button[aria-label*="Stop" i]',
-    'button[mattooltip*="Stop" i]',
-    ".stop-button",
+    'button[mattooltip*="Stop generating" i]',
+    'button[mattooltip*="Stop response" i]',
+    "button.stop-button",
   ];
 
   const IGNORED_NODE_SELECTOR = [
@@ -52,17 +52,40 @@
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
-  function isVisible(el) {
-    if (!el) return false;
-    const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
+  /**
+   * Works even when the browser tab is inactive/backgrounded (where getBoundingClientRect
+   * may report 0x0 or layout is deferred). Checks DOM connectedness and CSS hiding.
+   */
+  function isElementUsable(el) {
+    if (!el || !el.isConnected) return false;
+    let cur = el;
+    while (cur && cur.nodeType === Node.ELEMENT_NODE) {
+      if (cur.hasAttribute("hidden")) return false;
+      if (cur.getAttribute("aria-hidden") === "true") return false;
+      const style = window.getComputedStyle(cur);
+      if (
+        style.display === "none" ||
+        style.visibility === "hidden" ||
+        style.opacity === "0"
+      ) {
+        return false;
+      }
+      cur = cur.parentElement;
+    }
+    if (!document.hidden) {
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) {
+        return false;
+      }
+    }
+    return true;
   }
 
   function findPromptInput() {
     for (const sel of INPUT_SELECTORS) {
       const candidates = document.querySelectorAll(sel);
       for (const el of candidates) {
-        if (isVisible(el)) {
+        if (isElementUsable(el)) {
           return el;
         }
       }
@@ -74,7 +97,11 @@
     for (const sel of SEND_BUTTON_SELECTORS) {
       const candidates = document.querySelectorAll(sel);
       for (const el of candidates) {
-        if (isVisible(el) && el.getAttribute("aria-disabled") !== "true") {
+        if (
+          isElementUsable(el) &&
+          !el.disabled &&
+          el.getAttribute("aria-disabled") !== "true"
+        ) {
           return el;
         }
       }
@@ -90,7 +117,7 @@
           btn &&
           !btn.disabled &&
           btn.getAttribute("aria-disabled") !== "true" &&
-          isVisible(btn)
+          isElementUsable(btn)
         ) {
           return btn;
         }
@@ -100,10 +127,18 @@
   }
 
   function isGenerating(targetNode) {
+    if (hasResponseFooter(targetNode)) {
+      return false;
+    }
+
     for (const sel of STOP_BUTTON_SELECTORS) {
       const candidates = document.querySelectorAll(sel);
       for (const el of candidates) {
-        if (isVisible(el)) {
+        if (
+          isElementUsable(el) &&
+          !el.disabled &&
+          el.getAttribute("aria-disabled") !== "true"
+        ) {
           return true;
         }
       }
@@ -111,28 +146,19 @@
 
     const icons = document.querySelectorAll("button mat-icon");
     for (const icon of icons) {
-      const name = (
-        icon.getAttribute("fonticon") ||
-        icon.textContent ||
-        ""
-      )
+      const name = (icon.getAttribute("fonticon") || icon.textContent || "")
         .trim()
         .toLowerCase();
       if (name === "stop" || name === "stop_circle") {
         const btn = icon.closest("button");
-        if (btn && isVisible(btn)) {
+        if (
+          btn &&
+          isElementUsable(btn) &&
+          !btn.disabled &&
+          btn.getAttribute("aria-disabled") !== "true"
+        ) {
           return true;
         }
-      }
-    }
-
-    if (targetNode) {
-      if (
-        targetNode.querySelector(
-          '[aria-busy="true"], mat-progress-bar, mat-spinner, .streaming, .generating'
-        )
-      ) {
-        return true;
       }
     }
 
@@ -152,13 +178,13 @@
     ];
     for (const sel of footerSelectors) {
       const el = targetNode.querySelector(sel);
-      if (el && isVisible(el)) {
+      if (el && isElementUsable(el)) {
         return true;
       }
     }
     const copyBtns = targetNode.querySelectorAll('button[aria-label*="Copy" i]');
     for (const btn of copyBtns) {
-      if (!btn.closest("code-block, pre") && isVisible(btn)) {
+      if (!btn.closest("code-block, pre") && isElementUsable(btn)) {
         return true;
       }
     }
@@ -286,7 +312,7 @@
       node.querySelector(".query-text") ||
       node.querySelector(".user-query-text") ||
       node.querySelector("p");
-    return ((specific || node).innerText || "").trim();
+    return ((specific || node).textContent || "").trim();
   }
 
   function extractTextFromModelNode(node) {
@@ -296,8 +322,10 @@
       if (el.closest("model-thoughts, .model-thoughts, .thinking-container")) {
         return false;
       }
-      // Avoid double-counting parent message-content when its .markdown child is also matched
-      if (el.tagName.toLowerCase() === "message-content" && el.querySelector(".markdown")) {
+      if (
+        el.tagName.toLowerCase() === "message-content" &&
+        el.querySelector(".markdown")
+      ) {
         return false;
       }
       return true;
@@ -306,9 +334,7 @@
     const targets =
       containers.length > 0
         ? containers
-        : Array.from(
-            node.querySelectorAll(".markdown, .response-content")
-          ).filter(
+        : Array.from(node.querySelectorAll(".markdown, .response-content")).filter(
             (el) => !el.closest("model-thoughts, .model-thoughts, .thinking-container")
           );
 
@@ -323,7 +349,7 @@
       }
     }
 
-    return serializeContentNode(node) || (node.innerText || "").trim();
+    return serializeContentNode(node) || (node.textContent || "").trim();
   }
 
   function readConversationMessages() {
@@ -352,8 +378,52 @@
     return messages;
   }
 
+  function getEditableText(inputEl) {
+    if (!inputEl) return "";
+    if (inputEl.tagName.toLowerCase() === "textarea") {
+      return (inputEl.value || "").trim();
+    }
+    return (inputEl.textContent || "").trim();
+  }
+
+  function setQuillParagraphs(inputEl, prompt) {
+    inputEl.textContent = "";
+    const lines = String(prompt).split(/\r?\n/);
+    for (const line of lines) {
+      const p = document.createElement("p");
+      if (line.length === 0) {
+        p.appendChild(document.createElement("br"));
+      } else {
+        p.textContent = line;
+      }
+      inputEl.appendChild(p);
+    }
+    inputEl.dispatchEvent(
+      new InputEvent("beforeinput", {
+        bubbles: true,
+        cancelable: true,
+        inputType: "insertText",
+        data: prompt,
+      })
+    );
+    inputEl.dispatchEvent(
+      new InputEvent("input", {
+        bubbles: true,
+        cancelable: true,
+        inputType: "insertText",
+        data: prompt,
+      })
+    );
+    inputEl.dispatchEvent(new Event("change", { bubbles: true }));
+    inputEl.dispatchEvent(new KeyboardEvent("keyup", { key: "a", bubbles: true }));
+  }
+
   async function setPromptText(inputEl, prompt) {
-    inputEl.focus();
+    try {
+      inputEl.focus({ preventScroll: true });
+    } catch {
+      inputEl.focus();
+    }
 
     if (inputEl.tagName.toLowerCase() === "textarea") {
       const nativeSetter = Object.getOwnPropertyDescriptor(
@@ -370,15 +440,10 @@
       return;
     }
 
-    // ContentEditable (Quill / rich-textarea): clear first
-    try {
-      document.execCommand("selectAll", false, null);
-      document.execCommand("delete", false, null);
-    } catch {
-      inputEl.textContent = "";
-    }
+    // Clear existing editor contents reliably even when tab is backgrounded
+    inputEl.textContent = "";
 
-    // Prefer synthetic paste so large multi-line prompts are not truncated by execCommand
+    // 1. Try synthetic paste first (works well when Quill handles ClipboardEvent)
     try {
       const dt = new DataTransfer();
       dt.setData("text/plain", prompt);
@@ -388,17 +453,18 @@
         clipboardData: dt,
       });
       inputEl.dispatchEvent(pasteEvent);
-      await sleep(50);
-      if ((inputEl.innerText || "").trim().length >= Math.min(prompt.trim().length, 1)) {
+      await sleep(60);
+      if (getEditableText(inputEl).length > 0) {
         return;
       }
     } catch {
-      // Fall through to execCommand / DOM insertion
+      // Fall through to execCommand / direct Quill <p> insertion
     }
 
+    // 2. Try execCommand insertText (works when tab has focus)
     try {
       const inserted = document.execCommand("insertText", false, prompt);
-      if (inserted && (inputEl.innerText || "").trim().length > 0) {
+      if (inserted && getEditableText(inputEl).length > 0) {
         inputEl.dispatchEvent(new Event("input", { bubbles: true }));
         return;
       }
@@ -406,16 +472,9 @@
       // Fall through
     }
 
-    inputEl.textContent = prompt;
-    inputEl.dispatchEvent(
-      new InputEvent("input", {
-        bubbles: true,
-        cancelable: true,
-        inputType: "insertText",
-        data: prompt,
-      })
-    );
-    inputEl.dispatchEvent(new Event("change", { bubbles: true }));
+    // 3. Direct Quill <p> DOM population (works even in unfocused/background tabs)
+    setQuillParagraphs(inputEl, prompt);
+    await sleep(60);
   }
 
   async function tryStartNewChat() {
@@ -434,7 +493,7 @@
     ];
     for (const sel of selectors) {
       const el = document.querySelector(sel);
-      if (el && isVisible(el)) {
+      if (el && isElementUsable(el)) {
         el.click();
         const deadline = Date.now() + 5000;
         while (Date.now() < deadline) {
@@ -464,7 +523,7 @@
     while (Date.now() < deadline) {
       const btn = findSendButton();
       if (btn) return btn;
-      await sleep(80);
+      await sleep(100);
     }
     return null;
   }
@@ -484,9 +543,16 @@
       );
     }
 
-    const initialModelCount = getModelResponseElements().length;
+    const initialNodes = getModelResponseElements();
+    const initialModelCount = initialNodes.length;
+    const initialLastNode =
+      initialModelCount > 0 ? initialNodes[initialModelCount - 1] : null;
+
     await setPromptText(inputEl, prompt);
-    await sleep(120);
+    if (getEditableText(inputEl).length === 0) {
+      throw new Error("Failed to insert prompt text into Gemini input box.");
+    }
+    await sleep(150);
 
     const sendBtn = await waitForSendButton(5000);
     if (sendBtn) {
@@ -515,13 +581,14 @@
       if (nodes.length > initialModelCount) {
         return nodes[nodes.length - 1];
       }
+      if (nodes.length > 0 && nodes[nodes.length - 1] !== initialLastNode) {
+        return nodes[nodes.length - 1];
+      }
       return null;
     };
 
     const emitWordChunks = (fullText) => {
       if (!fullText.startsWith(emittedText)) {
-        // DOM re-rendered/reformatted previous text; avoid emitting duplicate chunks.
-        // Final authoritative text will still be reconciled at GEMINI_STREAM_DONE.
         return;
       }
       const pending = fullText.slice(emittedText.length);
@@ -555,65 +622,116 @@
       }
     };
 
-    while (Date.now() - startedAt < timeoutMs) {
-      await sleep(80);
-
-      if (!targetNode) {
-        targetNode = findNewModelNode();
-        if (!targetNode) {
-          continue;
-        }
-        lastChangeAt = Date.now();
+    // Wake immediately on DOM mutations or when user switches back to this tab
+    let wakeResolve = null;
+    const triggerWake = () => {
+      if (wakeResolve) {
+        const fn = wakeResolve;
+        wakeResolve = null;
+        fn();
       }
+    };
+    const waitNextTick = (ms) =>
+      new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          if (wakeResolve === onWake) {
+            wakeResolve = null;
+          }
+          resolve();
+        }, ms);
+        const onWake = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        wakeResolve = onWake;
+      });
 
-      const generating = isGenerating(targetNode);
-      if (generating) {
-        sawGenerating = true;
-      }
-
-      const currentText = extractTextFromModelNode(targetNode);
-      if (currentText !== lastText) {
-        lastText = currentText;
-        lastChangeAt = Date.now();
-        emitWordChunks(currentText);
-      }
-
-      const quietMs = Date.now() - lastChangeAt;
-      const footerReady = hasResponseFooter(targetNode);
-      const readyToFinish =
-        !generating &&
-        currentText.length > 0 &&
-        ((footerReady && quietMs >= 700) ||
-          (sawGenerating && quietMs >= 2000) ||
-          quietMs >= 3000);
-
-      if (readyToFinish) {
-        // Double-check after a short settle delay so trailing tokens are never clipped
-        await sleep(150);
-        const finalCheckText = extractTextFromModelNode(targetNode);
-        if (finalCheckText !== currentText || isGenerating(targetNode)) {
-          lastText = finalCheckText;
-          lastChangeAt = Date.now();
-          emitWordChunks(finalCheckText);
-          continue;
-        }
-
-        const remaining = finalCheckText.startsWith(emittedText)
-          ? finalCheckText.slice(emittedText.length)
-          : "";
-        chrome.runtime
-          .sendMessage({
-            type: "GEMINI_STREAM_DONE",
-            streamId,
-            delta: remaining,
-            text: finalCheckText,
-          })
-          .catch(() => {});
-        return;
-      }
+    // Keep MV3 service worker awake for the duration of the stream
+    let keepalivePort = null;
+    try {
+      keepalivePort = chrome.runtime.connect({ name: "gemini-keepalive" });
+    } catch {
+      keepalivePort = null;
     }
 
-    throw new Error(`Timed out after ${timeoutMs} ms waiting for Gemini response.`);
+    const observer = new MutationObserver(() => triggerWake());
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+    document.addEventListener("visibilitychange", triggerWake);
+
+    try {
+      while (Date.now() - startedAt < timeoutMs) {
+        await waitNextTick(120);
+
+        if (!targetNode) {
+          targetNode = findNewModelNode();
+          if (!targetNode) {
+            continue;
+          }
+          lastChangeAt = Date.now();
+        }
+
+        const footerReady = hasResponseFooter(targetNode);
+        const generating = footerReady ? false : isGenerating(targetNode);
+        if (generating) {
+          sawGenerating = true;
+        }
+
+        const currentText = extractTextFromModelNode(targetNode);
+        if (currentText !== lastText) {
+          lastText = currentText;
+          lastChangeAt = Date.now();
+          emitWordChunks(currentText);
+        }
+
+        const quietMs = Date.now() - lastChangeAt;
+        const readyToFinish =
+          currentText.length > 0 &&
+          ((footerReady && quietMs >= 500) ||
+            (!generating && sawGenerating && quietMs >= 1500) ||
+            (!generating && quietMs >= 2500) ||
+            quietMs >= 8000);
+
+        if (readyToFinish) {
+          await sleep(150);
+          const finalCheckText = extractTextFromModelNode(targetNode);
+          if (finalCheckText !== currentText) {
+            lastText = finalCheckText;
+            lastChangeAt = Date.now();
+            emitWordChunks(finalCheckText);
+            continue;
+          }
+
+          const remaining = finalCheckText.startsWith(emittedText)
+            ? finalCheckText.slice(emittedText.length)
+            : "";
+          chrome.runtime
+            .sendMessage({
+              type: "GEMINI_STREAM_DONE",
+              streamId,
+              delta: remaining,
+              text: finalCheckText,
+            })
+            .catch(() => {});
+          return;
+        }
+      }
+
+      throw new Error(`Timed out after ${timeoutMs} ms waiting for Gemini response.`);
+    } finally {
+      observer.disconnect();
+      document.removeEventListener("visibilitychange", triggerWake);
+      if (keepalivePort) {
+        try {
+          keepalivePort.disconnect();
+        } catch {
+          // Ignore disconnect errors
+        }
+      }
+    }
   }
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
