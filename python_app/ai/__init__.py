@@ -41,6 +41,7 @@ from .prompts import (
     build_problem_chat_message,
     build_test_generator_message,
     collect_escaping_solutions_from_disk,
+    collect_wrong_feedback_from_disk,
 )
 
 __all__ = [
@@ -64,6 +65,7 @@ __all__ = [
     "build_problem_chat_message",
     "build_test_generator_message",
     "collect_escaping_solutions_from_disk",
+    "collect_wrong_feedback_from_disk",
     "extract_interactive_scripts",
     "extract_json_object",
     "extract_local_pdf_text",

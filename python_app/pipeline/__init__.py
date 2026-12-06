@@ -12,10 +12,12 @@ from .default_steps import (
     merge_statement,
 )
 from .graph import (
+    STEP_BRANCH_MAP,
     build_initial_problem_flows,
     build_pipeline_edges,
     cached_check_cycle_feedback,
     execute_problem_steps,
+    is_step_valid_for_branch,
     reset_downstream_for_cycle,
 )
 from .models import (
@@ -37,6 +39,7 @@ from .models import (
 __all__ = [
     "DEFAULT_STEPS",
     "HTML_WRAPPER_TEMPLATE",
+    "STEP_BRANCH_MAP",
     "STEP_CACHE_FILENAME",
     "ChatEntry",
     "DumpOptions",
@@ -57,6 +60,7 @@ __all__ = [
     "is_cf_host_url",
     "is_interactive_problem_dir",
     "is_pdf_only_problem_dir",
+    "is_step_valid_for_branch",
     "load_problem_step_cache",
     "merge_statement",
     "reset_downstream_for_cycle",

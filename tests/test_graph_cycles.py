@@ -617,3 +617,157 @@ async def test_run_graph_triggers_cycle_from_cached_check_wa_warning(
     )
     assert done_flow.cycle_count == 1
     assert executed == ["generate_tests", "check_wa"]
+
+
+@pytest.mark.asyncio
+async def test_update_generator_accepts_user_hints_and_wrong_feedback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import python_app.ai_agent as ai_mod
+
+    prob_dir = tmp_path / "prob"
+    prob_dir.mkdir(parents=True)
+    (prob_dir / "statement.md").write_text("# A. Test\nPrint n.\n", encoding="utf-8")
+    (prob_dir / "problem.json").write_text(
+        json.dumps({"index": "A", "name": "Test"}), encoding="utf-8"
+    )
+    (prob_dir / "verification_report.json").write_text(
+        json.dumps({"warnings": ["01_min_edge.in: AC mismatch on edge n=1"]}),
+        encoding="utf-8",
+    )
+
+    captured_msgs: list[str] = []
+
+    async def _fake_run_prompt(
+        prompt_name: str,
+        user_message: str,
+        **_kwargs: Any,
+    ) -> str:
+        assert prompt_name == "update_generator"
+        captured_msgs.append(user_message)
+        return (
+            "```python\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            "out = Path(sys.argv[1])\n"
+            "out.mkdir(parents=True, exist_ok=True)\n"
+            "(out / '1.in').write_text('1\\n', encoding='utf-8')\n"
+            "```"
+        )
+
+    monkeypatch.setattr(ai_mod, "run_prompt_with_agent", _fake_run_prompt)
+
+    res = await update_generator_with_ai(
+        prob_dir,
+        escaping_solutions=[],
+        user_hints="Test n=10^18 and duplicate edges; previous code failed on n=1.",
+    )
+    assert res["count"] == 1
+    assert len(captured_msgs) == 1
+    assert "AC mismatch on edge n=1" in captured_msgs[0]
+    assert "Test n=10^18 and duplicate edges" in captured_msgs[0]
+
+
+@pytest.mark.asyncio
+async def test_start_from_step_branch_validation_and_stop_cancellation(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import threading
+
+    from python_app.pipeline import is_step_valid_for_branch
+    from python_app.ui.runtime import BridgeRuntime, TaskCancelledError
+
+    prob_dir = tmp_path / "100" / "A"
+    prob_dir.mkdir(parents=True)
+    (prob_dir / "problem_type.json").write_text(
+        json.dumps({"problem_type": "standard"}), encoding="utf-8"
+    )
+    (prob_dir / "statement.md").write_text("# A\nSum.\n", encoding="utf-8")
+
+    ok_std, _ = is_step_valid_for_branch("generate_tests", "standard")
+    ok_int, reason_int = is_step_valid_for_branch("interactive_setup", "standard")
+    assert ok_std is True
+    assert ok_int is False
+    assert "interactive" in reason_int
+
+    dumper = ContestDumper(CodeforcesBridgeServer())
+    contest = DetectedContest(
+        contest_id=100,
+        kind="contest",
+        title="Round 100",
+        url="https://codeforces.com/contest/100",
+        base_path="/contest/100",
+    )
+    prob = DetectedProblem(
+        index="A",
+        name="Sum",
+        url="https://codeforces.com/contest/100/problem/A",
+        statement_text="# A\nSum.\n",
+    )
+    ran: list[str] = []
+
+    async def _mk(key: str):
+        ran.append(key)
+        return f"ran {key}"
+
+    steps = [
+        PipelineStep("detect_type", "Detect Type", lambda _c: _mk("detect_type")),
+        PipelineStep("generate_tests", "Gen Tests", lambda _c: _mk("generate_tests"), branch="standard"),
+        PipelineStep("interactive_setup", "Interactive", lambda _c: _mk("interactive_setup"), branch="interactive"),
+        PipelineStep("finish", "End", lambda _c: _mk("finish")),
+    ]
+    from python_app.dumper import ProblemFlowState
+
+    # Refuses starting at interactive_setup on a standard problem
+    with pytest.raises(ValueError, match="interactive"):
+        await dumper.run_problem_steps(
+            contest,
+            prob,
+            ProblemFlowState(index="A", output_dir=prob_dir),
+            steps,
+            contest_dir=tmp_path / "100",
+            force_from_key="interactive_setup",
+        )
+
+    # Starts from generate_tests and skips detect_type, continuing to finish
+    ran.clear()
+    await dumper.run_problem_steps(
+        contest,
+        prob,
+        ProblemFlowState(index="A", output_dir=prob_dir),
+        steps,
+        contest_dir=tmp_path / "100",
+        force_from_key="generate_tests",
+    )
+    assert ran == ["generate_tests", "finish"]
+
+    # BridgeRuntime.cancel_active() cancels running task cleanly
+    rt = BridgeRuntime("127.0.0.1", 0)
+    rt.start()
+    done_ev = threading.Event()
+    errs: list[Exception] = []
+
+    class _DummyTk:
+        def after(self, _ms: int, fn: Any) -> None:
+            fn()
+
+    async def _slow() -> str:
+        await asyncio.sleep(30.0)
+        return "done"
+
+    try:
+        rt.submit(
+            _slow(),
+            _DummyTk(),  # type: ignore[arg-type]
+            lambda _r: done_ev.set(),
+            lambda e: (errs.append(e), done_ev.set()),
+        )
+        assert rt.cancel_active() is True
+        assert done_ev.wait(timeout=3.0)
+        assert len(errs) == 1
+        assert isinstance(errs[0], TaskCancelledError)
+    finally:
+        rt.stop()
+
+

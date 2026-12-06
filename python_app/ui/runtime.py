@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import logging
 import threading
 import tkinter as tk
@@ -15,6 +16,10 @@ from ..server import CodeforcesBridgeServer
 logger = logging.getLogger("cf_bridge.gui")
 
 
+class TaskCancelledError(RuntimeError):
+    """Raised when the user clicks Stop to cancel a running background task."""
+
+
 class BridgeRuntime:
     """Runs `CodeforcesBridgeServer` inside a background asyncio thread for Tkinter."""
 
@@ -26,6 +31,7 @@ class BridgeRuntime:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._ready = threading.Event()
         self._startup_error: Exception | None = None
+        self._active_future: concurrent.futures.Future[Any] | None = None
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def start(self) -> None:
@@ -65,8 +71,11 @@ class BridgeRuntime:
             on_error(RuntimeError("Background asyncio loop is not running."))
             return
         fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        self._active_future = fut
 
         def _done(done_fut: Any) -> None:
+            if self._active_future is done_fut:
+                self._active_future = None
             try:
                 res = done_fut.result()
 
@@ -74,6 +83,11 @@ class BridgeRuntime:
                     on_success(res)
 
                 tk_root.after(0, _deliver_ok)
+            except (concurrent.futures.CancelledError, asyncio.CancelledError):
+                def _deliver_cancel() -> None:
+                    on_error(TaskCancelledError("Stopped by user."))
+
+                tk_root.after(0, _deliver_cancel)
             except (
                 BridgeError,
                 SkipStep,
@@ -89,6 +103,17 @@ class BridgeRuntime:
                 tk_root.after(0, _deliver_err)
 
         fut.add_done_callback(_done)
+
+    def cancel_active(self) -> bool:
+        """Cancel the currently running background task if one is active."""
+        fut = self._active_future
+        if fut is None or fut.done():
+            return False
+        if self._loop is not None and self._loop.is_running():
+            self._loop.call_soon_threadsafe(fut.cancel)
+        else:
+            fut.cancel()
+        return True
 
     def stop(self) -> None:
         if self._loop is not None and self._loop.is_running():

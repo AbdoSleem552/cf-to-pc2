@@ -9,6 +9,7 @@ from typing import Literal
 
 from ..cf_parser import DetectedProblem
 from ..dumper import ProblemFlowState
+from ..pipeline import is_step_valid_for_branch, resolve_active_branch
 from .agent_chat import AgentChatPanel
 from .graph_widget import PipelineGraphCanvas
 from .theme import (
@@ -266,6 +267,8 @@ class ProblemWorkspacePanel(tk.Frame):
         backend_name: str = "",
         on_run_step: Callable[[str, str], None] | None = None,
         on_run_graph: Callable[[str], None] | None = None,
+        on_run_from_step: Callable[[str, str], None] | None = None,
+        on_stop_run: Callable[[], None] | None = None,
         on_send_chat: Callable[[str, str, set[str]], None] | None = None,
         on_clear_chat: Callable[[str], None] | None = None,
         on_popout: Callable[[str], None] | None = None,
@@ -278,6 +281,8 @@ class ProblemWorkspacePanel(tk.Frame):
         self.flow: ProblemFlowState | None = None
         self._on_run_step = on_run_step
         self._on_run_graph = on_run_graph
+        self._on_run_from_step = on_run_from_step
+        self._on_stop_run = on_stop_run
         self._on_send_chat = on_send_chat
         self._on_clear_chat = on_clear_chat
         self._on_popout = on_popout
@@ -366,7 +371,7 @@ class ProblemWorkspacePanel(tk.Frame):
         self.graph_toggle_btn.pack(side="left", padx=(0, 6))
 
         if self._on_run_graph is not None:
-            make_button(
+            self.run_graph_btn = make_button(
                 right,
                 "▸ Run Graph",
                 self._trigger_run_graph,
@@ -375,7 +380,45 @@ class ProblemWorkspacePanel(tk.Frame):
                 fg="#ffffff",
                 padx=12,
                 pady=4,
-            ).pack(side="left", padx=(0, 6))
+            )
+            self.run_graph_btn.pack(side="left", padx=(0, 6))
+
+        if self._on_run_from_step is not None:
+            self.start_from_menu = tk.Menu(
+                self,
+                tearoff=0,
+                bg=PALETTE["surface"],
+                fg=PALETTE["text"],
+                activebackground=PALETTE["accent"],
+                activeforeground="#ffffff",
+                disabledforeground=PALETTE["muted"],
+                relief="flat",
+                bd=1,
+                font=("Segoe UI", 9),
+            )
+            self.start_from_btn = make_button(
+                right,
+                "Start From ▾",
+                self._open_start_from_menu,
+                padx=10,
+                pady=4,
+            )
+            self.start_from_btn.pack(side="left", padx=(0, 6))
+
+        if self._on_stop_run is not None:
+            self.stop_btn = make_button(
+                right,
+                "⏹ Stop",
+                self._trigger_stop,
+                bg=PALETTE["error"],
+                hover_bg="#dc2626",
+                fg="#ffffff",
+                padx=10,
+                pady=4,
+                font=("Segoe UI", 8, "bold"),
+            )
+            self.stop_btn.configure(state="disabled")
+            self.stop_btn.pack(side="left", padx=(0, 6))
 
         if self._on_run_step is not None:
             self.step_menu = tk.Menu(
@@ -463,6 +506,49 @@ class ProblemWorkspacePanel(tk.Frame):
             self.graph_wrap, on_node_click=self._on_graph_node_click
         )
         self.graph_canvas.pack(fill="x")
+
+        # Optional User Hints / Wrong Code Feedback bar for AI generator refinement
+        fb_bar = tk.Frame(
+            self.graph_wrap,
+            bg=PALETTE["card"],
+            highlightbackground=PALETTE["border"],
+            highlightthickness=1,
+            padx=10,
+            pady=6,
+        )
+        fb_bar.pack(fill="x", pady=(6, 0))
+        tk.Label(
+            fb_bar,
+            text="HINTS / WRONG CODE",
+            bg=PALETTE["card"],
+            fg=PALETTE["muted"],
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="left", padx=(0, 8))
+        self.hints_text = tk.Text(
+            fb_bar,
+            height=2,
+            bg=PALETTE["surface"],
+            fg=PALETTE["text"],
+            insertbackground=PALETTE["text"],
+            relief="flat",
+            wrap="word",
+            font=("Consolas", 8),
+            highlightbackground=PALETTE["border"],
+            highlightthickness=1,
+        )
+        self.hints_text.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.refine_feedback_btn = make_button(
+            fb_bar,
+            "Refine w/ Feedback",
+            lambda: self._trigger_single_step("update_generator"),
+            bg=PALETTE["surface"],
+            hover_bg=PALETTE["accent"],
+            fg=PALETTE["text"],
+            padx=10,
+            pady=4,
+            font=("Segoe UI", 8, "bold"),
+        )
+        self.refine_feedback_btn.pack(side="right")
 
         self.steps_frame = tk.Frame(self.workflow_view, bg=PALETTE["bg"], padx=14, pady=8)
         self.steps_frame.pack(fill="both", expand=True)
@@ -593,6 +679,10 @@ class ProblemWorkspacePanel(tk.Frame):
                 self._node_states[attr_key] = bool(node_states[attr_key])
         self._refresh_node_pills()
 
+    def get_ai_hints(self) -> str:
+        """Return optional user hints / pasted wrong-code feedback for AI generator steps."""
+        return str(self.hints_text.get("1.0", "end")).strip()
+
     def _refresh_node_pills(self) -> None:
         for attr_key, short_lbl in self.NODE_TOGGLE_SPECS:
             btn = self.node_buttons.get(attr_key)
@@ -631,6 +721,57 @@ class ProblemWorkspacePanel(tk.Frame):
         bx = self.step_menu_btn.winfo_rootx()
         by = self.step_menu_btn.winfo_rooty() + self.step_menu_btn.winfo_height()
         self.step_menu.tk_popup(bx, by)
+
+    def _active_branch_name(self) -> str:
+        if self.flow is not None and self.flow.output_dir is not None:
+            return resolve_active_branch(self.flow.output_dir)
+        return "standard"
+
+    def _refresh_start_from_menu(self) -> None:
+        if self._on_run_from_step is None or not hasattr(self, "start_from_menu"):
+            return
+        self.start_from_menu.delete(0, "end")
+        branch = self._active_branch_name()
+        for s_key, s_label in self._ACTIONABLE_STEPS:
+            if s_key == "update_generator":
+                continue
+            valid, _ = is_step_valid_for_branch(s_key, branch)
+
+            def _pick(key: str = s_key) -> None:
+                self._trigger_run_from_step(key)
+
+            self.start_from_menu.add_command(
+                label=s_label if valid else f"{s_label} ({branch} only)",
+                state="normal" if valid else "disabled",
+                command=_pick,
+            )
+
+    def _open_start_from_menu(self) -> None:
+        if self.problem is None:
+            return
+        self._refresh_start_from_menu()
+        bx = self.start_from_btn.winfo_rootx()
+        by = self.start_from_btn.winfo_rooty() + self.start_from_btn.winfo_height()
+        self.start_from_menu.tk_popup(bx, by)
+
+    def _trigger_run_from_step(self, step_key: str) -> None:
+        if self.problem is not None and self._on_run_from_step is not None:
+            self.set_view_mode("workflow")
+            self._on_run_from_step(self.problem.index, step_key)
+
+    def _trigger_stop(self) -> None:
+        if self._on_stop_run is not None:
+            self._on_stop_run()
+
+    def set_running_busy(self, busy: bool) -> None:
+        if hasattr(self, "stop_btn"):
+            self.stop_btn.configure(state="normal" if busy else "disabled")
+        if hasattr(self, "run_graph_btn"):
+            self.run_graph_btn.configure(state="disabled" if busy else "normal")
+        if hasattr(self, "start_from_btn"):
+            self.start_from_btn.configure(state="disabled" if busy else "normal")
+        if hasattr(self, "step_menu_btn"):
+            self.step_menu_btn.configure(state="disabled" if busy else "normal")
 
     def _on_graph_node_click(self, step_key: str) -> None:
         if self.problem is None:
@@ -779,6 +920,8 @@ class ProblemDetailWindow:
         model_name: str = "gemini",
         on_run_step: Callable[[str, str], None] | None = None,
         on_run_graph: Callable[[str], None] | None = None,
+        on_run_from_step: Callable[[str, str], None] | None = None,
+        on_stop_run: Callable[[], None] | None = None,
         on_send_chat: Callable[[str, str, set[str]], None] | None = None,
         on_clear_chat: Callable[[str], None] | None = None,
         on_toggle_node: Callable[[str, bool], None] | None = None,

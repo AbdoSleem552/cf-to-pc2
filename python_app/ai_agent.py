@@ -22,6 +22,7 @@ from .ai import (
     build_problem_chat_message,
     build_test_generator_message,
     collect_escaping_solutions_from_disk,
+    collect_wrong_feedback_from_disk,
     extract_interactive_scripts,
     extract_json_object,
     extract_local_pdf_text,
@@ -699,6 +700,7 @@ async def extract_pdf_statement_with_ai(
 async def generate_standard_tests_with_ai(
     problem_dir: Path,
     *,
+    user_hints: str = "",
     api_key: str | None = None,
     model: str | None = None,
     prompts_dir: Path | None = None,
@@ -714,7 +716,7 @@ async def generate_standard_tests_with_ai(
     ):
         raise SkipStep(f"Not a standard-input problem (type={ptype or checker})")
 
-    base_msg = build_test_generator_message(problem_dir)
+    base_msg = build_test_generator_message(problem_dir, user_hints=user_hints)
     return await _generate_and_run_script(
         problem_dir,
         "generate_tests_standard",
@@ -733,6 +735,8 @@ async def update_generator_with_ai(
     problem_dir: Path,
     escaping_solutions: list[dict[str, Any]] | None = None,
     *,
+    user_hints: str = "",
+    wrong_feedback: list[dict[str, Any]] | None = None,
     api_key: str | None = None,
     model: str | None = None,
     prompts_dir: Path | None = None,
@@ -741,16 +745,28 @@ async def update_generator_with_ai(
     timeout_s: float = 60.0,
     max_code_attempts: int = 3,
 ) -> dict[str, Any]:
-    """Update existing `generator.py` using AI to break passing WA/TLE/RE solutions."""
+    """Update existing `generator.py` using AI from escaping solutions, wrong feedback, or user hints."""
     targets = (
         list(escaping_solutions)
         if escaping_solutions is not None
         else collect_escaping_solutions_from_disk(problem_dir)
     )
-    if not targets:
-        raise SkipStep("No escaping WA/TLE/RE solutions found to refine against")
+    extra_wrong = (
+        list(wrong_feedback)
+        if wrong_feedback is not None
+        else collect_wrong_feedback_from_disk(problem_dir)
+    )
+    if not targets and not extra_wrong and not user_hints.strip():
+        raise SkipStep(
+            "No escaping solutions, wrong-verdict feedback, or user hints provided to refine against"
+        )
 
-    base_msg = build_generator_update_message(problem_dir, targets)
+    base_msg = build_generator_update_message(
+        problem_dir,
+        targets,
+        user_hints=user_hints,
+        wrong_feedback=extra_wrong,
+    )
     res = await _generate_and_run_script(
         problem_dir,
         "update_generator",
@@ -763,7 +779,12 @@ async def update_generator_with_ai(
         timeout_s=timeout_s,
         max_code_attempts=max_code_attempts,
     )
-    res["updated_for"] = [str(t.get("solution") or "") for t in targets]
+    updated_labels = [str(t.get("solution") or "") for t in targets]
+    if extra_wrong and not updated_labels:
+        updated_labels.extend(str(w.get("solution") or w.get("bucket") or "") for w in extra_wrong)
+    if user_hints.strip() and not updated_labels:
+        updated_labels.append("user_hints")
+    res["updated_for"] = [lbl for lbl in updated_labels if lbl]
     return res
 
 

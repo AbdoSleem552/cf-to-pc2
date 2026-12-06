@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import itertools
 import json
 import time
@@ -31,6 +32,52 @@ from .models import (
     StepRecord,
     resolve_active_branch,
 )
+
+STEP_BRANCH_MAP: dict[str, str] = {
+    "pdf_extract": "pdf_only",
+    "generate_tests": "standard",
+    "run_ac_pc2": "standard",
+    "verify_outputs": "standard",
+    "check_wa": "standard",
+    "check_tle": "standard",
+    "check_re": "standard",
+    "checker_setup": "custom_checker",
+    "checker_test_ac": "custom_checker",
+    "checker_test_wrong": "custom_checker",
+    "interactive_setup": "interactive",
+    "interactive_test_ac": "interactive",
+    "interactive_test_wrong": "interactive",
+    "comm_setup": "communication",
+    "comm_test_ac": "communication",
+    "comm_test_wrong": "communication",
+    "output_only_setup": "output_only",
+    "output_only_test_ac": "output_only",
+    "output_only_test_wrong": "output_only",
+}
+
+
+def is_step_valid_for_branch(
+    step_key: str,
+    active_branch: str,
+    steps: list[PipelineStep] | None = None,
+) -> tuple[bool, str]:
+    """Return `(True, '')` if `step_key` can execute on `active_branch`, else `(False, reason)`."""
+    clean_key = "generate_tests" if step_key == "update_generator" else step_key
+    req_branch = ""
+    lbl = clean_key
+    if steps is not None:
+        matched = next((s for s in steps if s.key == clean_key), None)
+        if matched is not None:
+            req_branch = matched.branch
+            lbl = matched.label
+    if not req_branch:
+        req_branch = STEP_BRANCH_MAP.get(clean_key, "")
+    if req_branch and req_branch != active_branch:
+        return (
+            False,
+            f"Step '{lbl}' belongs to '{req_branch}' problems (current problem is '{active_branch}').",
+        )
+    return True, ""
 
 
 def build_pipeline_edges(steps: list[PipelineStep]) -> list[PipelineEdge]:
@@ -435,6 +482,10 @@ async def execute_problem_steps(
     key_to_idx = {s.key: i for i, s in enumerate(steps)}
     step_idx = 0
     if force_from_key and force_from_key in key_to_idx:
+        cur_branch = resolve_active_branch(flow.output_dir)
+        ok_branch, reason = is_step_valid_for_branch(force_from_key, cur_branch, steps)
+        if not ok_branch:
+            raise ValueError(reason)
         step_idx = key_to_idx[force_from_key]
 
     cycles_this_run = 0
@@ -619,6 +670,22 @@ async def execute_problem_steps(
                 force_emit=True,
             )
             save_problem_step_cache(contest.contest_id, flow.output_dir, flow)
+        except asyncio.CancelledError:
+            record.duration_ms = int((time.perf_counter() - t0) * 1000)
+            record.status = "failed"
+            record.detail = "Stopped by user"
+            flow.overall_status = "failed"
+            flow.error = "Stopped by user"
+            flow.current_step_label = f"Stopped at {step.label}"
+            ctx.emit_chat(
+                "error",
+                f"Stopped by user during {step.label}",
+                step_label=step.label,
+                force_emit=True,
+            )
+            save_problem_step_cache(contest.contest_id, flow.output_dir, flow)
+            emit_prob()
+            raise
         except Exception as exc:
             record.duration_ms = int((time.perf_counter() - t0) * 1000)
             record.status = "failed"

@@ -69,8 +69,12 @@ def build_problem_analysis_message(problem_dir: Path) -> str:
     return "\n\n".join(parts)
 
 
-def build_test_generator_message(problem_dir: Path) -> str:
-    """Build the user message for generating standard problem corner & stress test cases."""
+def build_test_generator_message(
+    problem_dir: Path,
+    *,
+    user_hints: str = "",
+) -> str:
+    """Build prompt input for `generate_tests_standard.md`."""
     parts: list[str] = [
         f"Generate a complete Python 3 test generator for the problem in: {problem_dir}"
     ]
@@ -81,6 +85,8 @@ def build_test_generator_message(problem_dir: Path) -> str:
         include_samples=True,
         require_any_source=True,
     )
+    if user_hints.strip():
+        parts.append("## User Hints & Feedback\n" + user_hints.strip())
     parts.append(
         "Write one complete Python 3 generator script in a ```python``` block that writes 12-20 "
         ".in files (covering small, corner, adversarial, and max-constraint large cases) into sys.argv[1]."
@@ -114,11 +120,58 @@ def collect_escaping_solutions_from_disk(problem_dir: Path) -> list[dict[str, An
     return found
 
 
+def collect_wrong_feedback_from_disk(problem_dir: Path) -> list[dict[str, Any]]:
+    """Collect verification warnings or wrong/failing solution results from disk."""
+    feedback: list[dict[str, Any]] = []
+    vrep = problem_dir / "verification_report.json"
+    if vrep.is_file():
+        try:
+            data = json.loads(vrep.read_text(encoding="utf-8"))
+            warnings = [str(w) for w in (data.get("warnings") or []) if str(w).strip()]
+            if warnings:
+                feedback.append(
+                    {
+                        "bucket": "AC_VERIFY",
+                        "solution": "verification_report.json",
+                        "verdict_line": f"{len(warnings)} AC output warning(s)",
+                        "detail": "\n".join(warnings[:8]),
+                    }
+                )
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    for bucket in ("WA", "TLE", "RE"):
+        summary_file = problem_dir / "check_outputs" / bucket / "summary.json"
+        if not summary_file.is_file():
+            continue
+        try:
+            data = json.loads(summary_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        for item in data.get("solutions") or []:
+            status = str(item.get("status") or "")
+            if status in {"mismatch", "compile_error"}:
+                sol_name = str(item.get("solution") or "")
+                feedback.append(
+                    {
+                        "bucket": bucket,
+                        "solution": sol_name,
+                        "rel_path": f"solutions/{bucket}/{sol_name}",
+                        "verdict_line": str(item.get("verdict_line") or status),
+                        "detail": str(item.get("compile_error") or item.get("detail") or ""),
+                    }
+                )
+    return feedback
+
+
 def build_generator_update_message(
     problem_dir: Path,
     escaping_solutions: list[dict[str, Any]],
+    *,
+    user_hints: str = "",
+    wrong_feedback: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Build prompt input with problem statement, old `generator.py`, and passing wrong solutions."""
+    """Build prompt input with statement, old `generator.py`, passing/wrong solutions, and user hints."""
     parts: list[str] = [
         f"Update the Python 3 test generator for the problem in: {problem_dir}"
     ]
@@ -163,9 +216,37 @@ def build_generator_update_message(
             + "\n\n".join(sol_blocks)
         )
 
+    wrong_blocks: list[str] = []
+    for entry in (wrong_feedback or [])[:4]:
+        bucket = str(entry.get("bucket") or "WRONG")
+        sol_name = str(entry.get("solution") or "")
+        verdict_line = str(entry.get("verdict_line") or "")
+        detail = str(entry.get("detail") or "").strip()
+        rel_path = str(entry.get("rel_path") or "")
+        src = ""
+        if rel_path and (problem_dir / rel_path).is_file():
+            src = (problem_dir / rel_path).read_text(encoding="utf-8", errors="replace")
+            if len(src) > 6000:
+                src = src[:6000] + "\n# ... [truncated]"
+        ext = Path(sol_name).suffix.lstrip(".") or "txt"
+        block = f"### {bucket}: `{sol_name}` ({verdict_line})"
+        if detail:
+            block += f"\n```\n{detail[:1500]}\n```"
+        if src:
+            block += f"\n```{ext}\n{src.rstrip()}\n```"
+        wrong_blocks.append(block)
+    if wrong_blocks:
+        parts.append(
+            "## Solutions / Verification Feedback (Got Wrong or Failed)\n\n"
+            + "\n\n".join(wrong_blocks)
+        )
+
+    if user_hints.strip():
+        parts.append("## User Hints & Feedback\n" + user_hints.strip())
+
     parts.append(
-        "Update `generator.py` to keep existing valid test cases AND add targeted hack tests that break "
-        "every escaping solution above (WA -> wrong output, TLE -> exceeds time limit, RE -> runtime crash). "
+        "Update `generator.py` to keep valid test cases AND address the escaping solutions, "
+        "wrong/failing feedback, and user hints above. "
         "Output ONLY ONE ```python``` fenced code block."
     )
     return "\n\n".join(parts)

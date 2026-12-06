@@ -79,6 +79,7 @@ from .output_verifier import (
     test_output_only_wrong_for_problem,
     verify_ac_outputs_for_problem,
 )
+from .pipeline import is_step_valid_for_branch
 from .problem_db import ProblemDatabase, ProblemDBEntry
 from .solutions_dumper import (
     SolutionDumpConfig,
@@ -102,6 +103,7 @@ from .ui import (
     open_local_path,
     setup_ttk_styles,
 )
+from .ui.runtime import TaskCancelledError
 
 _BridgeRuntime = BridgeRuntime
 
@@ -464,6 +466,8 @@ class CodeforcesDumperApp:
             backend_name=self.active_backend,
             on_run_step=self._run_step_for_problem,
             on_run_graph=self._run_graph_for_problem,
+            on_run_from_step=self._run_graph_from_step,
+            on_stop_run=self._stop_active_task,
             on_send_chat=self._send_chat_message,
             on_clear_chat=self._clear_problem_chat,
             on_popout=None,
@@ -981,6 +985,8 @@ class CodeforcesDumperApp:
         self.detect_btn.configure(state=state)
         self.dump_btn.configure(state=state)
         self.active_tab_btn.configure(state=state)
+        if hasattr(self, "workspace_panel"):
+            self.workspace_panel.set_running_busy(busy)
 
     def _current_output_dir(self) -> Path:
         return Path(self.output_var.get().strip() or str(self.default_output))
@@ -1448,6 +1454,8 @@ class CodeforcesDumperApp:
             model_name=self.active_model,
             on_run_step=self._run_step_for_problem,
             on_run_graph=self._run_graph_for_problem,
+            on_run_from_step=self._run_graph_from_step,
+            on_stop_run=self._stop_active_task,
             on_send_chat=self._send_chat_message,
             on_clear_chat=self._clear_problem_chat,
             on_toggle_node=self._on_node_toggled,
@@ -1604,16 +1612,23 @@ class CodeforcesDumperApp:
         if step_key in {"generate_tests", "update_generator"}:
             is_update = step_key == "update_generator"
             lbl = "Update Generator (AI)" if is_update else "Generate Tests (AI)"
+            user_hints = self.workspace_panel.get_ai_hints()
 
             def _coro_gen(
                 prob_dir: Path, on_chat: Callable[[str, str, bool], None]
             ) -> Coroutine[Any, Any, dict[str, Any]]:
                 if is_update:
                     return update_generator_with_ai(
-                        prob_dir, model=self._selected_model_ref(), on_chat_event=on_chat
+                        prob_dir,
+                        user_hints=user_hints,
+                        model=self._selected_model_ref(),
+                        on_chat_event=on_chat,
                     )
                 return generate_standard_tests_with_ai(
-                    prob_dir, model=self._selected_model_ref(), on_chat_event=on_chat
+                    prob_dir,
+                    user_hints=user_hints,
+                    model=self._selected_model_ref(),
+                    on_chat_event=on_chat,
                 )
 
             def _finish_gen(result: dict[str, Any], flow: ProblemFlowState) -> str:
@@ -1916,7 +1931,16 @@ class CodeforcesDumperApp:
                 finish_handler=lambda r, _f: f"Completed ({r.get('branch', 'standard')} path)",
             )
 
-    def _run_graph_for_problem(self, index: str) -> None:
+    def _stop_active_task(self) -> None:
+        if self.runtime.cancel_active():
+            self.status_label.configure(text="Stopping...")
+
+    def _run_graph_from_step(self, index: str, step_key: str) -> None:
+        self._run_graph_for_problem(index, force_from_key=step_key)
+
+    def _run_graph_for_problem(
+        self, index: str, *, force_from_key: str | None = None
+    ) -> None:
         if self._busy or not self.current_contest:
             messagebox.showinfo(
                 "Busy",
@@ -1968,8 +1992,19 @@ class CodeforcesDumperApp:
             )
 
         steps = [*DEFAULT_STEPS, *extra]
+        if force_from_key:
+            active_branch = resolve_active_branch(prob_dir)
+            valid, reason = is_step_valid_for_branch(force_from_key, active_branch, steps)
+            if not valid:
+                messagebox.showwarning("Invalid Start Step", reason)
+                return
 
-        self._set_busy(True, f"[{index}] Running workflow graph...")
+        start_msg = (
+            f"[{index}] Starting graph from {force_from_key}..."
+            if force_from_key
+            else f"[{index}] Running workflow graph..."
+        )
+        self._set_busy(True, start_msg)
         self.progress.configure(mode="indeterminate")
         self.progress.start(12)
 
@@ -1992,7 +2027,7 @@ class CodeforcesDumperApp:
             steps,
             contest_dir=contest_dir,
             options=self.dump_options,
-            force_from_key=None,
+            force_from_key=force_from_key,
             on_progress=_on_progress,
             on_problem_update=_on_prob_upd,
         )
@@ -2006,6 +2041,10 @@ class CodeforcesDumperApp:
         def _err(exc: Exception) -> None:
             self.progress.stop()
             self.progress.configure(mode="determinate", value=0)
+            if isinstance(exc, TaskCancelledError):
+                self._update_single_problem_row(index, flow.copy(), force_chat=True)
+                self._set_busy(False, f"[{index}] Stopped")
+                return
             self._set_busy(False, f"[{index}] Graph failed")
             messagebox.showerror("Workflow Graph Error", str(exc))
 
@@ -2097,6 +2136,17 @@ class CodeforcesDumperApp:
             self.progress.stop()
             self.progress.configure(mode="determinate", value=0)
             elapsed = int((time.perf_counter() - t0) * 1000)
+            if isinstance(exc, TaskCancelledError):
+                step_rec.status = "failed"
+                step_rec.duration_ms = elapsed
+                step_rec.detail = "Stopped by user"
+                flow.overall_status = "failed"
+                flow.current_step_label = f"Stopped at {step_label}"
+                flow.append_chat("error", step_label, "Stopped by user")
+                save_problem_step_cache(contest.contest_id, prob_dir, flow)
+                self._update_single_problem_row(index, flow.copy(), force_chat=True)
+                self._set_busy(False, f"[{index}] Stopped")
+                return
             if isinstance(exc, SkipStep):
                 step_rec.status = "skipped"
                 step_rec.duration_ms = elapsed
