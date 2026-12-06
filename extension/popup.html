@@ -16,8 +16,8 @@
             <span class="bar red"></span>
           </div>
           <div>
-            <h1>CF Python Bridge</h1>
-            <p class="subtitle">Codeforces &harr; Python App</p>
+            <h1>CF &amp; Gemini Bridge</h1>
+            <p class="subtitle">Codeforces &amp; Gemini &harr; Python</p>
           </div>
         </div>
         <span id="statusBadge" class="badge badge-disconnected">Disconnected</span>
@@ -45,8 +45,42 @@
         </div>
 
         <div id="metaRow" class="meta-row">
-          <span id="cfTabsText">CF tabs: 0</span>
+          <span id="cfTabsText">CF: 0 | Gemini: 0</span>
           <span id="errorText" class="error-text"></span>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-header">
+          <h2>Gemini Web Chat</h2>
+          <div class="header-actions">
+            <button id="readGeminiBtn" class="btn-link" title="Read messages from active Gemini tab">Read Chat</button>
+          </div>
+        </div>
+        <div class="chat-input-row">
+          <input
+            id="geminiPromptInput"
+            type="text"
+            placeholder="Ask Gemini in web tab..."
+            spellcheck="false"
+          />
+          <button id="sendGeminiBtn" class="btn btn-primary btn-sm">Send</button>
+        </div>
+        <div id="geminiOutput" class="gemini-output empty-state">
+          Open gemini.google.com to chat or stream from Python.
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-header">
+          <h2>Python Server Messages</h2>
+          <div class="header-actions">
+            <button id="readServerBtn" class="btn-link" title="Fetch messages from Python server">Read Server</button>
+            <button id="clearMessagesBtn" class="btn-link">Clear</button>
+          </div>
+        </div>
+        <div id="serverMessagesContainer" class="logs-list small-list">
+          <div class="empty-state">No messages from Python server yet.</div>
         </div>
       </section>
 

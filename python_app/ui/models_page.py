@@ -24,6 +24,7 @@ _BACKEND_BADGE_COLORS: dict[str, tuple[str, str]] = {
     "antigravity": ("#1b2e4b", "#7ab3ff"),
     "genai_live": ("#3a251c", "#f3a683"),
     "genai_standard": ("#153226", "#34d399"),
+    "gemini_web": ("#1b3536", "#5eead4"),
     "openai_compatible": ("#2b223a", "#c4a7f5"),
 }
 
@@ -562,6 +563,8 @@ class ModelsPage(tk.Frame):
                 self.form_thinking_var.set("MEDIUM")
         elif backend == "openai_compatible" and not self.form_base_url_var.get().strip():
             self.form_base_url_var.set("https://api.openai.com/v1")
+        elif backend == "gemini_web" and not self.form_model_id_var.get().strip():
+            self.form_model_id_var.set("gemini-web")
 
     def _set_feedback(self, msg: str, *, color: str | None = None) -> None:
         self.feedback_banner.configure(text=msg, fg=color or PALETTE["text"])

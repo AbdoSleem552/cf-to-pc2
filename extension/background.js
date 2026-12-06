@@ -6,6 +6,7 @@ const HEARTBEAT_INTERVAL_MS = 20000;
 const RECONNECT_INTERVAL_MS = 3500;
 const PROBE_TIMEOUT_MS = 2000;
 const MAX_LOGS = 25;
+const MAX_SERVER_MESSAGES = 50;
 
 let ws = null;
 let connectionState = "disconnected"; // "disconnected" | "connecting" | "connected"
@@ -17,8 +18,10 @@ let reconnectTimer = null;
 let heartbeatTimer = null;
 let connectGeneration = 0;
 let recentLogs = [];
+let serverMessages = [];
 let initPromise = null;
 let dnrRuleCounter = 1000;
+const activeGeminiStreams = new Map();
 
 function allocateDnrRuleId() {
   dnrRuleCounter = dnrRuleCounter >= 29000 ? 1000 : dnrRuleCounter + 1;
@@ -132,8 +135,112 @@ async function getCodeforcesTabs() {
   }
 }
 
+async function getGeminiTabs() {
+  try {
+    return await chrome.tabs.query({
+      url: ["https://gemini.google.com/*"],
+    });
+  } catch {
+    return [];
+  }
+}
+
+async function ensureGeminiContentScript(tabId) {
+  try {
+    const ping = await chrome.tabs.sendMessage(tabId, { type: "GEMINI_PING" });
+    if (ping && ping.ok) {
+      return ping;
+    }
+  } catch {
+    // Content script not yet injected.
+  }
+
+  await chrome.scripting.executeScript({
+    target: { tabId },
+    files: ["gemini_content.js"],
+  });
+
+  return await chrome.tabs.sendMessage(tabId, { type: "GEMINI_PING" });
+}
+
+async function waitForTabComplete(tabId, timeoutMs = 20000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      if (tab && tab.status === "complete") {
+        return tab;
+      }
+    } catch {
+      throw new Error("Gemini tab was closed while loading.");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  throw new Error("Timed out waiting for Gemini tab to finish loading.");
+}
+
+async function waitForGeminiReady(tabId, timeoutMs = 20000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const ping = await ensureGeminiContentScript(tabId);
+      if (ping && ping.ok && ping.hasInput) {
+        return ping;
+      }
+    } catch {
+      // Tab may still be initializing
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  return await ensureGeminiContentScript(tabId);
+}
+
+async function openOrFindGeminiTab(openIfMissing = true) {
+  const existing = await findGeminiTab();
+  if (existing) {
+    return existing;
+  }
+  if (!openIfMissing) {
+    return null;
+  }
+  const created = await chrome.tabs.create({
+    url: "https://gemini.google.com/app",
+    active: true,
+  });
+  await waitForTabComplete(created.id, 25000);
+  await waitForGeminiReady(created.id, 20000);
+  broadcastStatusToPopup();
+  return await chrome.tabs.get(created.id);
+}
+
+async function findGeminiTab() {
+  const tabs = await getGeminiTabs();
+  if (tabs.length === 0) {
+    return null;
+  }
+  tabs.sort((a, b) => {
+    const scoreA = (a.active ? 10 : 0) + (a.status === "complete" ? 5 : 0);
+    const scoreB = (b.active ? 10 : 0) + (b.status === "complete" ? 5 : 0);
+    if (scoreB !== scoreA) return scoreB - scoreA;
+    return (b.lastAccessed || 0) - (a.lastAccessed || 0);
+  });
+
+  for (const tab of tabs) {
+    try {
+      await ensureGeminiContentScript(tab.id);
+      return tab;
+    } catch {
+      // Try next tab
+    }
+  }
+  return null;
+}
+
 async function buildStatusPayload() {
-  const cfTabs = await getCodeforcesTabs();
+  const [cfTabs, geminiTabs] = await Promise.all([
+    getCodeforcesTabs(),
+    getGeminiTabs(),
+  ]);
   return {
     connectionState,
     wsUrl,
@@ -141,7 +248,9 @@ async function buildStatusPayload() {
     lastError,
     connectedAt,
     recentLogs,
+    serverMessages,
     codeforcesTabsCount: cfTabs.length,
+    geminiTabsCount: geminiTabs.length,
   };
 }
 
@@ -163,6 +272,120 @@ async function appendLog(entry) {
     // Ignore storage quota errors
   }
   broadcastStatusToPopup();
+}
+
+async function appendServerMessage(msgObj) {
+  if (!msgObj || !msgObj.text) return;
+  const exists = serverMessages.some((m) => m.id && msgObj.id && m.id === msgObj.id);
+  if (exists) return;
+  serverMessages = [msgObj, ...serverMessages].slice(0, MAX_SERVER_MESSAGES);
+  try {
+    await chrome.storage.local.set({ serverMessages });
+  } catch {
+    // Ignore storage quota errors
+  }
+  broadcastStatusToPopup();
+}
+
+function getHttpApiBaseUrl() {
+  const probeUrl = CFBridgeUtils.wsUrlToProbeUrl(wsUrl);
+  if (!probeUrl) return null;
+  try {
+    return new URL(probeUrl).origin;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchServerMessagesFromHttp() {
+  const baseUrl = getHttpApiBaseUrl();
+  if (!baseUrl) {
+    throw new Error("Invalid WebSocket URL");
+  }
+  const resp = await fetch(`${baseUrl}/api/messages`, { cache: "no-store" });
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}`);
+  }
+  const data = await resp.json();
+  if (Array.isArray(data.messages)) {
+    serverMessages = [...data.messages].reverse().slice(0, MAX_SERVER_MESSAGES);
+    await chrome.storage.local.set({ serverMessages }).catch(() => {});
+    broadcastStatusToPopup();
+  }
+  return serverMessages;
+}
+
+async function handleGeminiReadMessages() {
+  const tab = await findGeminiTab();
+  if (!tab) {
+    return {
+      ok: false,
+      error: "No open Gemini tab found at https://gemini.google.com/. Please open Gemini in Chrome.",
+      messages: [],
+    };
+  }
+  return await chrome.tabs.sendMessage(tab.id, { type: "GEMINI_READ_MESSAGES" });
+}
+
+async function startGeminiChatStream({
+  streamId,
+  prompt,
+  new_chat,
+  open_if_missing = true,
+  timeout_ms,
+  source,
+}) {
+  const startedAt = Date.now();
+  let tab = null;
+  let openErr = null;
+  try {
+    tab = await openOrFindGeminiTab(Boolean(open_if_missing));
+  } catch (err) {
+    openErr = err && err.message ? err.message : String(err);
+  }
+  if (!tab) {
+    const errMsg =
+      openErr ||
+      "No open Gemini tab found at https://gemini.google.com/. Please open Gemini in Chrome.";
+    if (source === "ws") {
+      sendWsJson({ type: "gemini_error", id: streamId, error: errMsg });
+    }
+    await appendLog({
+      ts: startedAt,
+      method: "GEMINI",
+      endpoint: prompt.slice(0, 60),
+      status: 0,
+      ok: false,
+      durationMs: Date.now() - startedAt,
+      executedIn: "gemini_web",
+      error: errMsg,
+    });
+    return { ok: false, error: errMsg };
+  }
+
+  activeGeminiStreams.set(streamId, {
+    startedAt,
+    prompt,
+    source,
+  });
+
+  try {
+    await chrome.tabs.sendMessage(tab.id, {
+      type: "GEMINI_SEND_AND_STREAM",
+      streamId,
+      prompt,
+      new_chat: Boolean(new_chat),
+      timeout_ms: timeout_ms || 120000,
+    });
+    return { ok: true, streamId };
+  } catch (err) {
+    activeGeminiStreams.delete(streamId);
+    const errMsg = err && err.message ? err.message : String(err);
+    if (source === "ws") {
+      sendWsJson({ type: "gemini_error", id: streamId, error: errMsg });
+    }
+    return { ok: false, error: errMsg };
+  }
 }
 
 function clearTimers() {
@@ -530,8 +753,8 @@ async function connectWebSocket(force = false) {
 
     sendWsJson({
       type: "hello",
-      client: "codeforces-python-bridge",
-      version: "1.1.0",
+      client: "codeforces-gemini-python-bridge",
+      version: "1.2.0",
     });
 
     heartbeatTimer = setInterval(() => {
@@ -580,6 +803,42 @@ async function connectWebSocket(force = false) {
           ...info,
         });
       });
+      return;
+    }
+
+    if (msg.type === "gemini_read_messages") {
+      handleGeminiReadMessages().then((res) => {
+        sendWsJson({
+          type: "response",
+          id: msg.id,
+          ...res,
+        });
+      });
+      return;
+    }
+
+    if (msg.type === "gemini_chat") {
+      startGeminiChatStream({
+        streamId: msg.id,
+        prompt: String(msg.prompt || ""),
+        new_chat: msg.new_chat !== undefined ? Boolean(msg.new_chat) : true,
+        open_if_missing:
+          msg.open_if_missing !== undefined ? Boolean(msg.open_if_missing) : true,
+        timeout_ms: msg.timeout_ms || 180000,
+        source: "ws",
+      });
+      return;
+    }
+
+    if (msg.type === "server_message" && msg.message) {
+      appendServerMessage(msg.message);
+      return;
+    }
+
+    if (msg.type === "server_messages_list" && Array.isArray(msg.messages)) {
+      serverMessages = [...msg.messages].reverse().slice(0, MAX_SERVER_MESSAGES);
+      chrome.storage.local.set({ serverMessages }).catch(() => {});
+      broadcastStatusToPopup();
     }
   };
 
@@ -608,6 +867,7 @@ async function ensureInitialized() {
           "wsUrl",
           "autoConnect",
           "recentLogs",
+          "serverMessages",
         ]);
         if (typeof stored.wsUrl === "string" && stored.wsUrl.trim()) {
           wsUrl = stored.wsUrl.trim();
@@ -617,6 +877,9 @@ async function ensureInitialized() {
         }
         if (Array.isArray(stored.recentLogs)) {
           recentLogs = stored.recentLogs.slice(0, MAX_LOGS);
+        }
+        if (Array.isArray(stored.serverMessages)) {
+          serverMessages = stored.serverMessages.slice(0, MAX_SERVER_MESSAGES);
         }
       } catch {
         // Ignore storage read errors
@@ -663,6 +926,99 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   (async () => {
     await ensureInitialized();
+
+    if (message.type === "GEMINI_STREAM_CHUNK") {
+      const meta = activeGeminiStreams.get(message.streamId);
+      if (meta && meta.source === "ws") {
+        sendWsJson({
+          type: "gemini_chunk",
+          id: message.streamId,
+          delta: message.delta || "",
+          text: message.text || "",
+        });
+      }
+      chrome.runtime
+        .sendMessage({
+          type: "GEMINI_POPUP_STREAM",
+          event: "chunk",
+          streamId: message.streamId,
+          delta: message.delta || "",
+          text: message.text || "",
+        })
+        .catch(() => {});
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (message.type === "GEMINI_STREAM_DONE") {
+      const meta = activeGeminiStreams.get(message.streamId);
+      activeGeminiStreams.delete(message.streamId);
+      if (meta) {
+        if (meta.source === "ws") {
+          sendWsJson({
+            type: "gemini_done",
+            id: message.streamId,
+            delta: message.delta || "",
+            text: message.text || "",
+          });
+        }
+        await appendLog({
+          ts: meta.startedAt,
+          method: "GEMINI",
+          endpoint: meta.prompt.slice(0, 60),
+          status: 200,
+          ok: true,
+          durationMs: Date.now() - meta.startedAt,
+          executedIn: "gemini_web",
+          error: null,
+        });
+      }
+      chrome.runtime
+        .sendMessage({
+          type: "GEMINI_POPUP_STREAM",
+          event: "done",
+          streamId: message.streamId,
+          delta: message.delta || "",
+          text: message.text || "",
+        })
+        .catch(() => {});
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (message.type === "GEMINI_STREAM_ERROR") {
+      const meta = activeGeminiStreams.get(message.streamId);
+      activeGeminiStreams.delete(message.streamId);
+      if (meta) {
+        if (meta.source === "ws") {
+          sendWsJson({
+            type: "gemini_error",
+            id: message.streamId,
+            error: message.error || "Gemini stream error",
+          });
+        }
+        await appendLog({
+          ts: meta.startedAt,
+          method: "GEMINI",
+          endpoint: meta.prompt.slice(0, 60),
+          status: 0,
+          ok: false,
+          durationMs: Date.now() - meta.startedAt,
+          executedIn: "gemini_web",
+          error: message.error || "Gemini stream error",
+        });
+      }
+      chrome.runtime
+        .sendMessage({
+          type: "GEMINI_POPUP_STREAM",
+          event: "error",
+          streamId: message.streamId,
+          error: message.error || "Gemini stream error",
+        })
+        .catch(() => {});
+      sendResponse({ ok: true });
+      return;
+    }
 
     if (message.type === "GET_STATUS") {
       sendResponse(await buildStatusPayload());
@@ -715,6 +1071,51 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         }
       );
       sendResponse({ result, status: await buildStatusPayload() });
+      return;
+    }
+
+    if (message.type === "READ_SERVER_MESSAGES") {
+      try {
+        const messages = await fetchServerMessagesFromHttp();
+        sendResponse({ ok: true, messages, status: await buildStatusPayload() });
+      } catch (err) {
+        if (connectionState === "connected") {
+          sendWsJson({ type: "get_server_messages", id: String(Date.now()) });
+        }
+        sendResponse({
+          ok: false,
+          error: err && err.message ? err.message : String(err),
+          messages: serverMessages,
+          status: await buildStatusPayload(),
+        });
+      }
+      return;
+    }
+
+    if (message.type === "CLEAR_SERVER_MESSAGES") {
+      serverMessages = [];
+      await chrome.storage.local.set({ serverMessages: [] });
+      sendResponse(await buildStatusPayload());
+      return;
+    }
+
+    if (message.type === "GEMINI_POPUP_CHAT") {
+      const streamId = `popup-${Date.now()}`;
+      const res = await startGeminiChatStream({
+        streamId,
+        prompt: String(message.prompt || ""),
+        new_chat: Boolean(message.new_chat),
+        timeout_ms: 120000,
+        source: "popup",
+      });
+      sendResponse(res);
+      return;
+    }
+
+    if (message.type === "GEMINI_POPUP_READ") {
+      const res = await handleGeminiReadMessages();
+      sendResponse(res);
+      return;
     }
   })().catch((err) => {
     sendResponse({

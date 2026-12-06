@@ -301,3 +301,59 @@ h1 {
   display: flex;
   justify-content: space-between;
 }
+
+.chat-input-row {
+  display: flex;
+  gap: 6px;
+}
+
+.chat-input-row input {
+  flex: 1;
+  padding: 6px 8px;
+  background: #0f172a;
+  color: #f8fafc;
+  border: 1px solid #334155;
+  border-radius: 6px;
+  font-size: 12px;
+  outline: none;
+}
+
+.chat-input-row input:focus {
+  border-color: #3b82f6;
+}
+
+.btn-sm {
+  flex: 0 0 auto;
+  padding: 6px 12px;
+}
+
+.gemini-output {
+  background: #0f172a;
+  border: 1px solid #293548;
+  border-radius: 6px;
+  padding: 8px;
+  max-height: 140px;
+  overflow-y: auto;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #e2e8f0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  text-align: left;
+}
+
+.gemini-output.empty-state {
+  color: #64748b;
+  text-align: center;
+}
+
+.small-list {
+  max-height: 130px;
+}
+
+.server-msg-text {
+  font-size: 12px;
+  color: #e2e8f0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

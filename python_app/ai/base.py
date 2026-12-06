@@ -25,6 +25,7 @@ class ModelRequest:
     on_token: Callable[[str], None] | None = None
     on_tool_call: Callable[[str, Any], None] | None = None
     on_chat_event: ChatEventCallback | None = None
+    bridge_server: Any = None
 
 
 def emit_text_chunk(req: ModelRequest, text: str, chunks: list[str]) -> None:

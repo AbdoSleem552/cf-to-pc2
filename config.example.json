@@ -37,6 +37,17 @@
   "active_model_profile": "gemini-4-live",
   "models": [
     {
+      "id": "gemini-web",
+      "name": "Gemini Web (Browser Tab)",
+      "backend": "gemini_web",
+      "model_id": "gemini-web",
+      "api_version": "",
+      "thinking_level": "",
+      "base_url": "",
+      "api_key": "",
+      "enabled": true
+    },
+    {
       "id": "gemini-4-hydrogen",
       "name": "Gemini 4 Hydrogen (Agent)",
       "backend": "antigravity",

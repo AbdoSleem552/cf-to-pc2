@@ -8,6 +8,7 @@ import aiohttp
 import pytest
 
 from python_app import (
+    BridgeError,
     CodeforcesBridgeClient,
     CodeforcesBridgeServer,
     ExtensionNotConnectedError,
@@ -178,4 +179,76 @@ async def test_bridge_disconnect_mid_request_and_timeout() -> None:
                 await ws.close()
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+            await session.close()
+
+
+@pytest.mark.asyncio
+async def test_bridge_gemini_chat_streaming_and_authoritative_done() -> None:
+    async with CodeforcesBridgeServer(host="127.0.0.1", port=0) as server:
+        session = aiohttp.ClientSession()
+        ws = await session.ws_connect(server.ws_url)
+        await ws.send_str(
+            json.dumps({"type": "hello", "client": "test", "version": "1.2.0"})
+        )
+
+        async def _worker() -> None:
+            async for msg in ws:
+                if msg.type != aiohttp.WSMsgType.TEXT:
+                    continue
+                cmd = json.loads(msg.data)
+                if cmd.get("type") != "gemini_chat":
+                    continue
+                stream_id = cmd["id"]
+                assert cmd["open_if_missing"] is True
+                assert cmd["new_chat"] is True
+                if "FAIL" in cmd["prompt"]:
+                    await ws.send_str(
+                        json.dumps(
+                            {
+                                "type": "gemini_error",
+                                "id": stream_id,
+                                "error": "Gemini tab error",
+                            }
+                        )
+                    )
+                else:
+                    await ws.send_str(
+                        json.dumps(
+                            {
+                                "type": "gemini_chunk",
+                                "id": stream_id,
+                                "delta": "Hello ",
+                                "text": "Hello ",
+                            }
+                        )
+                    )
+                    await asyncio.sleep(0.01)
+                    await ws.send_str(
+                        json.dumps(
+                            {
+                                "type": "gemini_done",
+                                "id": stream_id,
+                                "delta": "world!",
+                                "text": "Hello world!",
+                            }
+                        )
+                    )
+
+        worker_task = asyncio.create_task(_worker())
+        try:
+            await server.wait_for_extension(timeout=2.0)
+            seen_chunks: list[str] = []
+            reply = await server.gemini_chat(
+                "Say hello",
+                on_chunk=seen_chunks.append,
+            )
+            assert reply == "Hello world!"
+            assert seen_chunks == ["Hello ", "world!"]
+
+            with pytest.raises(BridgeError, match="Gemini tab error"):
+                await server.gemini_chat("FAIL please")
+        finally:
+            await ws.close()
+            worker_task.cancel()
+            await asyncio.gather(worker_task, return_exceptions=True)
             await session.close()

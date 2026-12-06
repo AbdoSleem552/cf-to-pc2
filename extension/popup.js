@@ -11,8 +11,16 @@
   const logsContainer = document.getElementById("logsContainer");
   const clearLogsBtn = document.getElementById("clearLogsBtn");
   const testBtn = document.getElementById("testBtn");
+  const geminiPromptInput = document.getElementById("geminiPromptInput");
+  const sendGeminiBtn = document.getElementById("sendGeminiBtn");
+  const readGeminiBtn = document.getElementById("readGeminiBtn");
+  const geminiOutput = document.getElementById("geminiOutput");
+  const serverMessagesContainer = document.getElementById("serverMessagesContainer");
+  const readServerBtn = document.getElementById("readServerBtn");
+  const clearMessagesBtn = document.getElementById("clearMessagesBtn");
 
   let inputDirty = false;
+  let activePopupStreamId = null;
 
   wsUrlInput.addEventListener("input", () => {
     inputDirty = true;
@@ -98,11 +106,9 @@
     }
     autoConnectInput.checked = Boolean(status.autoConnect);
 
-    const tabsCount = status.codeforcesTabsCount ?? 0;
-    cfTabsText.textContent =
-      tabsCount > 0
-        ? `CF tabs: ${tabsCount} (same-origin)`
-        : "CF tabs: 0 (bg fallback)";
+    const cfCount = status.codeforcesTabsCount ?? 0;
+    const geminiCount = status.geminiTabsCount ?? 0;
+    cfTabsText.textContent = `CF: ${cfCount} | Gemini: ${geminiCount}`;
 
     if (status.lastError) {
       errorText.className = "error-text";
@@ -119,6 +125,41 @@
     }
 
     renderLogs(status.recentLogs || []);
+    renderServerMessages(status.serverMessages || []);
+  }
+
+  function renderServerMessages(messages) {
+    serverMessagesContainer.textContent = "";
+    if (!Array.isArray(messages) || messages.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.textContent = "No messages from Python server yet.";
+      serverMessagesContainer.appendChild(empty);
+      return;
+    }
+
+    for (const msg of messages) {
+      const item = document.createElement("div");
+      item.className = "log-item";
+
+      const meta = document.createElement("div");
+      meta.className = "log-meta";
+
+      const sender = document.createElement("span");
+      sender.textContent = msg.sender || "python";
+      const time = document.createElement("span");
+      time.textContent = msg.ts ? formatTime(msg.ts * 1000) : "";
+      meta.appendChild(sender);
+      meta.appendChild(time);
+
+      const body = document.createElement("div");
+      body.className = "server-msg-text";
+      body.textContent = msg.text || "";
+
+      item.appendChild(meta);
+      item.appendChild(body);
+      serverMessagesContainer.appendChild(item);
+    }
   }
 
   async function sendRuntimeMessage(payload) {
@@ -179,6 +220,94 @@
     if (message && message.type === "STATUS_UPDATE" && message.status) {
       renderStatus(message.status);
     }
+    if (
+      message &&
+      message.type === "GEMINI_POPUP_STREAM" &&
+      message.streamId === activePopupStreamId
+    ) {
+      if (message.event === "chunk" || message.event === "done") {
+        geminiOutput.className = "gemini-output";
+        geminiOutput.textContent = message.text || "";
+        geminiOutput.scrollTop = geminiOutput.scrollHeight;
+        if (message.event === "done") {
+          sendGeminiBtn.disabled = false;
+          sendGeminiBtn.textContent = "Send";
+        }
+      } else if (message.event === "error") {
+        geminiOutput.className = "gemini-output";
+        geminiOutput.textContent = `Error: ${message.error || "Unknown error"}`;
+        sendGeminiBtn.disabled = false;
+        sendGeminiBtn.textContent = "Send";
+      }
+    }
+  });
+
+  async function sendGeminiPrompt() {
+    const prompt = geminiPromptInput.value.trim();
+    if (!prompt) return;
+    sendGeminiBtn.disabled = true;
+    sendGeminiBtn.textContent = "...";
+    geminiOutput.className = "gemini-output";
+    geminiOutput.textContent = "Waiting for Gemini...";
+
+    const res = await sendRuntimeMessage({
+      type: "GEMINI_POPUP_CHAT",
+      prompt,
+    });
+    if (!res || !res.ok) {
+      geminiOutput.textContent = `Error: ${(res && res.error) || "Failed to send"}`;
+      sendGeminiBtn.disabled = false;
+      sendGeminiBtn.textContent = "Send";
+      return;
+    }
+    activePopupStreamId = res.streamId;
+    geminiPromptInput.value = "";
+  }
+
+  sendGeminiBtn.addEventListener("click", sendGeminiPrompt);
+  geminiPromptInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      sendGeminiPrompt();
+    }
+  });
+
+  readGeminiBtn.addEventListener("click", async () => {
+    readGeminiBtn.disabled = true;
+    try {
+      const res = await sendRuntimeMessage({ type: "GEMINI_POPUP_READ" });
+      geminiOutput.className = "gemini-output";
+      if (!res || !res.ok) {
+        geminiOutput.textContent = `Error: ${(res && res.error) || "Could not read chat"}`;
+        return;
+      }
+      const msgs = res.messages || [];
+      if (msgs.length === 0) {
+        geminiOutput.textContent = "No messages found in the active Gemini tab.";
+        return;
+      }
+      geminiOutput.textContent = msgs
+        .map((m) => `[${(m.role || "unknown").toUpperCase()}]: ${m.text}`)
+        .join("\n\n");
+    } finally {
+      readGeminiBtn.disabled = false;
+    }
+  });
+
+  readServerBtn.addEventListener("click", async () => {
+    readServerBtn.disabled = true;
+    try {
+      const res = await sendRuntimeMessage({ type: "READ_SERVER_MESSAGES" });
+      if (res && res.status) {
+        renderStatus(res.status);
+      }
+    } finally {
+      readServerBtn.disabled = false;
+    }
+  });
+
+  clearMessagesBtn.addEventListener("click", async () => {
+    const status = await sendRuntimeMessage({ type: "CLEAR_SERVER_MESSAGES" });
+    renderStatus(status);
   });
 
   refreshStatus();

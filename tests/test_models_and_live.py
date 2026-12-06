@@ -481,7 +481,7 @@ async def test_openai_compatible_and_custom_backend_extensibility(tmp_path: Path
     live_names = {b.name for b in list_backends(live=True)}
     std_names = {b.name for b in list_backends(live=False)}
     assert "genai_live" in live_names
-    assert {"antigravity", "genai_standard", "openai_compatible"} <= std_names
+    assert {"antigravity", "genai_standard", "gemini_web", "openai_compatible"} <= std_names
     assert live_names.isdisjoint(std_names)
 
     # Future extensibility: register any custom protocol adapter without modifying ai_agent.py
@@ -631,3 +631,75 @@ def test_models_page_ui_add_select_remove_and_persistence(tmp_path: Path) -> Non
             reopened._on_close()
             reopened = None
         gc.collect()
+
+
+@pytest.mark.asyncio
+async def test_gemini_web_backend_generates_via_bridge_without_api_key(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+
+    import aiohttp
+
+    from python_app.server import CodeforcesBridgeServer, get_active_bridge_server
+
+    cfg_path = tmp_path / "config.json"
+    save_config(AppConfig(gemini_api_key=""), cfg_path)
+
+    async with CodeforcesBridgeServer(host="127.0.0.1", port=0) as server:
+        assert get_active_bridge_server() is server
+        session = aiohttp.ClientSession()
+        ws = await session.ws_connect(server.ws_url)
+        await ws.send_str(json.dumps({"type": "hello", "client": "test"}))
+
+        captured: dict[str, Any] = {}
+
+        async def _worker() -> None:
+            async for msg in ws:
+                if msg.type != aiohttp.WSMsgType.TEXT:
+                    continue
+                cmd = json.loads(msg.data)
+                if cmd.get("type") == "gemini_chat":
+                    captured.update(cmd)
+                    await ws.send_str(
+                        json.dumps(
+                            {
+                                "type": "gemini_chunk",
+                                "id": cmd["id"],
+                                "delta": "Part1 ",
+                                "text": "Part1 ",
+                            }
+                        )
+                    )
+                    await ws.send_str(
+                        json.dumps(
+                            {
+                                "type": "gemini_done",
+                                "id": cmd["id"],
+                                "delta": "Part2",
+                                "text": "Part1 Part2",
+                            }
+                        )
+                    )
+
+        worker_task = asyncio.create_task(_worker())
+        try:
+            await server.wait_for_extension(timeout=2.0)
+            profile = ModelProfile(
+                id="gemini-web",
+                name="Gemini Web",
+                backend="gemini_web",
+                model_id="gemini-web",
+            )
+            res = await probe_model_profile(profile, config_path=cfg_path)
+            assert res["ok"] is True
+            assert res["backend"] == "gemini_web"
+            assert res["is_live"] is False
+            assert res["reply"] == "Part1 Part2"
+            assert "System instructions:" in captured["prompt"]
+            assert "Reply with exactly OK." in captured["prompt"]
+        finally:
+            await ws.close()
+            worker_task.cancel()
+            await asyncio.gather(worker_task, return_exceptions=True)
+            await session.close()

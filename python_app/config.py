@@ -34,6 +34,7 @@ BACKEND_LABELS: dict[str, str] = {
     "antigravity": "Antigravity Agent (Workspace Tools)",
     "genai_live": "Google Gemini Live (v1beta WebSocket)",
     "genai_standard": "Google Gemini Interactions API (Streaming)",
+    "gemini_web": "Gemini Web (Browser Extension Tab)",
     "openai_compatible": "OpenAI-Compatible HTTP (External / Local)",
 }
 
@@ -194,6 +195,12 @@ def default_model_profiles() -> list[ModelProfile]:
             name="Gemini 3.5 Flash-Lite (Interactions API)",
             backend="genai_standard",
             model_id="gemini-3.5-flash-lite",
+        ),
+        ModelProfile(
+            id="gemini-web",
+            name="Gemini Web (Browser Tab)",
+            backend="gemini_web",
+            model_id="gemini-web",
         ),
     ]
 
@@ -405,6 +412,8 @@ def resolve_model_api_key(
     if profile.api_key and profile.api_key not in _PLACEHOLDER_KEYS:
         return profile.api_key
 
+    if profile.backend == "gemini_web":
+        return ""
     if profile.backend in {"antigravity", "genai_live", "genai_standard"}:
         return resolve_gemini_api_key(config_path=config_path)
 

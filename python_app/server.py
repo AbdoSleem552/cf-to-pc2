@@ -5,6 +5,7 @@ import json
 import logging
 import time
 import uuid
+from collections.abc import Callable
 from typing import Any, Self
 
 from aiohttp import ContentTypeError, WSMsgType, web
@@ -18,6 +19,19 @@ from .models import (
 )
 
 logger = logging.getLogger("cf_bridge")
+
+_ACTIVE_BRIDGE_SERVER: CodeforcesBridgeServer | None = None
+
+
+def set_active_bridge_server(server: CodeforcesBridgeServer | None) -> None:
+    """Register or clear the process-wide active `CodeforcesBridgeServer`."""
+    global _ACTIVE_BRIDGE_SERVER
+    _ACTIVE_BRIDGE_SERVER = server
+
+
+def get_active_bridge_server() -> CodeforcesBridgeServer | None:
+    """Return the currently active `CodeforcesBridgeServer`, if any."""
+    return _ACTIVE_BRIDGE_SERVER
 
 
 class CodeforcesBridgeServer:
@@ -42,6 +56,9 @@ class CodeforcesBridgeServer:
         self._connected_event = asyncio.Event()
         self._pending: dict[
             str, tuple[web.WebSocketResponse, asyncio.Future[dict[str, Any]]]
+        ] = {}
+        self._gemini_streams: dict[
+            str, tuple[web.WebSocketResponse, asyncio.Queue[dict[str, Any]]]
         ] = {}
 
     @property
@@ -72,6 +89,7 @@ class CodeforcesBridgeServer:
             self._actual_port = int(addresses[0][1])
         else:
             self._actual_port = self.port
+        set_active_bridge_server(self)
         logger.info(
             "Codeforces bridge listening on %s (WebSocket: %s)",
             self.http_url,
@@ -79,6 +97,8 @@ class CodeforcesBridgeServer:
         )
 
     async def stop(self) -> None:
+        if get_active_bridge_server() is self:
+            set_active_bridge_server(None)
         self._fail_pending_for_socket(
             None, ExtensionNotConnectedError("Bridge server is shutting down.")
         )
@@ -132,6 +152,11 @@ class CodeforcesBridgeServer:
                 self._pending.pop(req_id, None)
                 if not fut.done():
                     fut.set_exception(exc)
+        for stream_id in list(self._gemini_streams.keys()):
+            owner_ws, queue = self._gemini_streams[stream_id]
+            if target_ws is None or owner_ws is target_ws:
+                self._gemini_streams.pop(stream_id, None)
+                queue.put_nowait({"type": "gemini_error", "error": str(exc)})
 
     async def _send_command(
         self, payload: dict[str, Any], timeout_s: float
@@ -264,6 +289,73 @@ class CodeforcesBridgeServer:
         }
         return await self._send_command(payload, timeout_s=timeout_s)
 
+    async def gemini_chat(
+        self,
+        prompt: str,
+        *,
+        new_chat: bool = True,
+        open_if_missing: bool = True,
+        timeout_ms: int = 180000,
+        on_chunk: Callable[[str], None] | None = None,
+    ) -> str:
+        """Send a prompt to Gemini Web via the extension and stream back the full reply."""
+        ws = self._active_ws
+        if ws is None or ws.closed:
+            raise ExtensionNotConnectedError(
+                "No browser extension is currently connected."
+            )
+
+        stream_id = str(uuid.uuid4())
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self._gemini_streams[stream_id] = (ws, queue)
+        payload = {
+            "type": "gemini_chat",
+            "id": stream_id,
+            "prompt": prompt,
+            "new_chat": new_chat,
+            "open_if_missing": open_if_missing,
+            "timeout_ms": timeout_ms,
+        }
+
+        deadline = time.monotonic() + max(10.0, (timeout_ms / 1000.0) + 15.0)
+        chunks: list[str] = []
+        try:
+            await ws.send_str(json.dumps(payload))
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ExtensionTimeoutError(
+                        f"Extension Gemini Web request {stream_id} timed out."
+                    )
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=remaining)
+                except TimeoutError as exc:
+                    raise ExtensionTimeoutError(
+                        f"Extension Gemini Web request {stream_id} timed out."
+                    ) from exc
+
+                ev_type = event.get("type")
+                if ev_type == "gemini_chunk":
+                    delta = str(event.get("delta") or "")
+                    if delta:
+                        chunks.append(delta)
+                        if on_chunk is not None:
+                            on_chunk(delta)
+                elif ev_type == "gemini_done":
+                    delta = str(event.get("delta") or "")
+                    if delta:
+                        chunks.append(delta)
+                        if on_chunk is not None:
+                            on_chunk(delta)
+                    final_text = str(event.get("text") or "")
+                    return final_text if final_text else "".join(chunks)
+                elif ev_type == "gemini_error":
+                    raise BridgeError(
+                        str(event.get("error") or "Gemini Web extension error.")
+                    )
+        finally:
+            self._gemini_streams.pop(stream_id, None)
+
     async def _handle_ws(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse(
             heartbeat=30.0,
@@ -276,6 +368,7 @@ class CodeforcesBridgeServer:
         self._connected_at = time.time()
         self._client_info = {"remote": request.remote}
         self._connected_event.set()
+        set_active_bridge_server(self)
         logger.info("Extension connected from %s", request.remote)
 
         if previous_ws is not None and previous_ws is not ws and not previous_ws.closed:
@@ -314,6 +407,12 @@ class CodeforcesBridgeServer:
                             _, fut = entry
                             if not fut.done():
                                 fut.set_result(data)
+                    elif msg_type in {"gemini_chunk", "gemini_done", "gemini_error"}:
+                        stream_id = str(data.get("id") or "")
+                        stream_entry = self._gemini_streams.get(stream_id)
+                        if stream_entry is not None:
+                            _, queue = stream_entry
+                            queue.put_nowait(data)
                 elif msg.type == WSMsgType.ERROR:
                     logger.warning("WebSocket error: %s", ws.exception())
         finally:
@@ -324,7 +423,8 @@ class CodeforcesBridgeServer:
                 self._active_ws = None
                 self._connected_at = None
                 self._connected_event.clear()
-                logger.info("Extension disconnected")
+                set_active_bridge_server(self)
+        logger.info("Extension disconnected")
 
         return ws
 
