@@ -476,16 +476,26 @@ async def test_openai_compatible_and_custom_backend_extensibility(tmp_path: Path
     finally:
         await runner.cleanup()
 
+    from python_app.ai.base import list_backends
+
+    live_names = {b.name for b in list_backends(live=True)}
+    std_names = {b.name for b in list_backends(live=False)}
+    assert "genai_live" in live_names
+    assert {"antigravity", "genai_standard", "openai_compatible"} <= std_names
+    assert live_names.isdisjoint(std_names)
+
     # Future extensibility: register any custom protocol adapter without modifying ai_agent.py
     class _EchoBackend(ModelBackend):
         name = "test_future_echo"
         label = "Future Echo"
         description = "Test custom future backend."
+        is_live = True
 
         async def generate(self, req: ModelRequest) -> str:
             return f"ECHO[{req.profile.model_id}]:{req.prompt_name}"
 
     register_backend(_EchoBackend())
+    assert "test_future_echo" in {b.name for b in list_backends(live=True)}
     echo_prof = ModelProfile(
         id="future-model",
         name="Future Model",
@@ -494,6 +504,7 @@ async def test_openai_compatible_and_custom_backend_extensibility(tmp_path: Path
     )
     out = await probe_model_profile(echo_prof)
     assert out["reply"] == "ECHO[future-v9]:connectivity_test"
+    assert out["is_live"] is True
 
 
 @pytest.mark.asyncio
