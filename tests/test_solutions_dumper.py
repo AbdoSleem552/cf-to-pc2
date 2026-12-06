@@ -731,3 +731,130 @@ async def test_per_problem_status_html_fallback_and_runtime_skip_step(
         assert isinstance(captured[0], SkipStep)
     finally:
         rt.stop()
+
+
+@pytest.mark.asyncio
+async def test_setup_submission_filter_switches_verdicts_and_resets(tmp_path: Path) -> None:
+    posted_filters: list[dict[str, Any]] = []
+
+    def _status_html(rows: list[tuple[int, str, str, str]]) -> str:
+        trs = []
+        for sid, cf_verdict, verdict_text, lang in rows:
+            trs.append(
+                f'<tr data-submission-id="{sid}">'
+                f'<td><a href="/group/Rilx5irOux/contest/720395/submission/{sid}">{sid}</a></td>'
+                f"<td>now</td>"
+                f'<td><a href="/profile/u">u</a></td>'
+                f'<td><a href="/group/Rilx5irOux/contest/720395/problem/A">A - Prob</a></td>'
+                f"<td>{lang}</td>"
+                f'<td><span class="submissionVerdictWrapper" submissionverdict="{cf_verdict}">{verdict_text}</span></td>'
+                f"<td>15 ms</td><td>100 KB</td></tr>"
+            )
+        return (
+            '<form class="status-filter">'
+            '<input type="hidden" name="csrf_token" value="tok123"/>'
+            '<input type="hidden" name="_tta" value="270"/>'
+            "</form>"
+            '<table class="status-frame-datatable">'
+            "<tr><th>#</th><th>When</th><th>Who</th><th>Problem</th><th>Lang</th><th>Verdict</th><th>Time</th><th>Memory</th></tr>"
+            + "".join(trs)
+            + "</table>"
+        )
+
+    async def mock_handler(cmd: dict[str, Any]) -> dict[str, Any]:
+        ep = str(cmd.get("endpoint") or "")
+        method = str(cmd.get("method") or "GET").upper()
+        if ep == "/api/contest.status":
+            return {"ok": False, "status": 403, "body": "", "executed_in": "background"}
+        if ep == "/group/Rilx5irOux/contest/720395/status/A":
+            if method == "GET":
+                return {
+                    "ok": True,
+                    "status": 200,
+                    "body": _status_html([]),
+                    "executed_in": "content_script",
+                }
+            if method == "POST":
+                data = dict(cmd.get("data") or {})
+                posted_filters.append(data)
+                verdict = str(data.get("verdictName") or "")
+                if verdict == "OK":
+                    body = _status_html([(7001, "OK", "Accepted", "GNU C++20")])
+                elif verdict == "WRONG_ANSWER":
+                    body = _status_html([(7002, "WRONG_ANSWER", "Wrong answer on test 2", "GNU C++20")])
+                elif verdict == "TIME_LIMIT_EXCEEDED":
+                    body = _status_html([(7003, "TIME_LIMIT_EXCEEDED", "Time limit exceeded on test 3", "Python 3")])
+                else:
+                    body = _status_html([])
+                return {"ok": True, "status": 200, "body": body, "executed_in": "content_script"}
+        if ep == "/group/Rilx5irOux/data/submitSource":
+            sid = str((cmd.get("data") or {}).get("submissionId"))
+            return {
+                "ok": True,
+                "status": 200,
+                "json": {"source": f"// sol {sid}\nint main(){{return 0;}}\n"},
+                "body": "{}",
+                "executed_in": "content_script",
+            }
+        return {"ok": False, "status": 404, "body": "", "executed_in": "background"}
+
+    async with CodeforcesBridgeServer(host="127.0.0.1", port=0) as server:
+        session = aiohttp.ClientSession()
+        ws = await session.ws_connect(server.ws_url)
+        await ws.send_json({"type": "hello", "client": "mock-ext", "version": "1.1.0"})
+        await ws.receive_json()
+
+        async def worker() -> None:
+            async for msg in ws:
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    data = json.loads(msg.data)
+                    if data.get("type") == "request":
+                        reply = await mock_handler(data)
+                        await ws.send_json({"type": "response", "id": data["id"], **reply})
+
+        worker_task = asyncio.create_task(worker())
+        try:
+            await server.wait_for_extension(timeout=2.0)
+            target = parse_contest_input("https://codeforces.com/group/Rilx5irOux/contest/720395/problem/A")
+            contest = DetectedContest(
+                contest_id=720395,
+                kind="group",
+                group_id="Rilx5irOux",
+                title="Group 720395",
+                url="https://codeforces.com/group/Rilx5irOux/contest/720395",
+                base_path="/group/Rilx5irOux/contest/720395",
+            )
+            dumper = SolutionFetcher(server)
+            prob_dir = tmp_path / "720395" / "A"
+            res = await dumper.dump_solutions_for_problem(
+                contest,
+                target,
+                "A",
+                prob_dir,
+                config=SolutionDumpConfig(
+                    ac_count=1,
+                    wa_count=1,
+                    tle_count=1,
+                    re_count=0,
+                    max_status_pages=1,
+                    request_delay_s=0.0,
+                ),
+            )
+            assert res["counts"] == {"AC": 1, "WA": 1, "TLE": 1, "RE": 0}
+            assert [p["verdictName"] for p in posted_filters] == [
+                "OK",
+                "WRONG_ANSWER",
+                "TIME_LIMIT_EXCEEDED",
+                "anyVerdict",
+            ]
+            assert all(p["action"] == "setupSubmissionFilter" for p in posted_filters)
+            assert all(p["_tta"] == "270" for p in posted_filters)
+            assert (prob_dir / "solutions" / "AC" / "7001.cpp").is_file()
+            assert (prob_dir / "solutions" / "WA" / "7002.cpp").is_file()
+            assert (prob_dir / "solutions" / "TLE" / "7003.py").is_file()
+        finally:
+            await ws.close()
+            worker_task.cancel()
+            await asyncio.gather(worker_task, return_exceptions=True)
+            await session.close()
+

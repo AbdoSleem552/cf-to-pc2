@@ -323,11 +323,19 @@ class GeminiLiveBackend(ModelBackend):
 
         sys_text = req.system_instructions.strip()
         if req.prompt_name in _LIVE_STRUCTURED_PROMPTS:
-            live_rule = (
-                "\n\n[LIVE OUTPUT RULE]\n"
-                "Output ONLY the raw JSON object or fenced Python code directly from the first token. "
-                "Do NOT speak greetings, filler sentences, or commentary before or after your output."
-            )
+            if req.prompt_name in _LIVE_JSON_PROMPTS:
+                live_rule = (
+                    "\n\n[LIVE OUTPUT RULE]\n"
+                    "Output ONLY the raw JSON object directly from the first token. "
+                    "Do NOT speak greetings, filler sentences, or commentary."
+                )
+            else:
+                live_rule = (
+                    "\n\n[LIVE OUTPUT RULE]\n"
+                    "Output ONLY a concise fenced ```python ... ``` code block directly from the first token. "
+                    "Omit docstrings and long comments so the entire script completes cleanly in one turn. "
+                    "Do NOT speak greetings, UI labels, or commentary."
+                )
             sys_text = f"{sys_text}{live_rule}" if sys_text else live_rule.strip()
         if sys_text:
             config_kwargs["system_instruction"] = types.Content(
@@ -351,10 +359,12 @@ class GeminiLiveBackend(ModelBackend):
             await _receive_live_turn(req, session, types, stream_filter)
 
             if req.prompt_name in _LIVE_STRUCTURED_PROMPTS:
-                for _hop in range(3):
+                for _hop in range(5):
                     stream_filter.flush()
-                    if not _needs_live_continuation("".join(chunks), req.prompt_name):
+                    cur_text = "".join(chunks)
+                    if not _needs_live_continuation(cur_text, req.prompt_name):
                         break
+                    tail_ctx = cur_text[-200:].strip()
                     await session.send_client_content(
                         turns=types.Content(
                             role="user",
@@ -362,9 +372,10 @@ class GeminiLiveBackend(ModelBackend):
                                 types.Part(
                                     text=(
                                         "Your previous output was cut off before completing valid "
-                                        "JSON/code. Continue immediately from the exact character "
-                                        "where you stopped. Do not repeat earlier text or add "
-                                        "intro commentary."
+                                        f"JSON/code. It ended with:\n{tail_ctx}\n\n"
+                                        "Continue immediately from the exact character where you stopped "
+                                        "until the closing brace or closing ``` fence. Do not repeat "
+                                        "earlier text or add commentary."
                                     )
                                 )
                             ],

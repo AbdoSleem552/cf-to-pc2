@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime as dt
 import json
 import logging
@@ -31,6 +32,44 @@ from .models import ExtensionResponse
 from .server import CodeforcesBridgeServer
 
 TARGET_BUCKETS: tuple[str, ...] = ("AC", "WA", "TLE", "RE")
+_BUCKET_TO_CF_VERDICT: dict[str, str] = {
+    "AC": "OK",
+    "WA": "WRONG_ANSWER",
+    "TLE": "TIME_LIMIT_EXCEEDED",
+    "RE": "RUNTIME_ERROR",
+}
+
+
+def _extract_status_form_tokens(html_text: str) -> tuple[str | None, str | None]:
+    """Extract `_tta` and `csrf_token` hidden inputs from a Codeforces status page."""
+    tta_match = (
+        re.search(
+            r'name=["\']_tta["\'][^>]*value=["\']([^"\']+)["\']',
+            html_text,
+            re.IGNORECASE,
+        )
+        or re.search(
+            r'value=["\']([^"\']+)["\'][^>]*name=["\']_tta["\']',
+            html_text,
+            re.IGNORECASE,
+        )
+    )
+    csrf_match = (
+        re.search(
+            r'name=["\']csrf_token["\'][^>]*value=["\']([^"\']+)["\']',
+            html_text,
+            re.IGNORECASE,
+        )
+        or re.search(
+            r'value=["\']([^"\']+)["\'][^>]*name=["\']csrf_token["\']',
+            html_text,
+            re.IGNORECASE,
+        )
+    )
+    return (
+        tta_match.group(1).strip() if tta_match else None,
+        csrf_match.group(1).strip() if csrf_match else None,
+    )
 
 
 @dataclass
@@ -167,6 +206,7 @@ class SolutionFetcher:
         target: ParsedTarget,
         *,
         problem_index: str | None = None,
+        needed_buckets: tuple[str, ...] | None = None,
         force_refresh: bool = False,
         max_status_pages: int = 6,
         on_log: Callable[[str], None] | None = None,
@@ -255,25 +295,45 @@ class SolutionFetcher:
         # 2. HTML status fallback when /api/contest.status is unavailable.
         if not api_succeeded:
             idx_clean = problem_index.strip() if problem_index else ""
-            raw_total = 0
-            if idx_clean:
-                prob_cands, raw_total = await self._scan_html_status_pages(
-                    f"{contest.base_path}/status/{idx_clean}",
-                    target,
-                    seen_ids,
-                    max_status_pages,
-                    log,
-                )
-                candidates.extend(prob_cands)
-            if not idx_clean or raw_total == 0:
-                gen_cands, _ = await self._scan_html_status_pages(
-                    f"{contest.base_path}/status",
-                    target,
-                    seen_ids,
-                    max_status_pages,
-                    log,
-                )
-                candidates.extend(gen_cands)
+            primary_status_path = (
+                f"{contest.base_path}/status/{idx_clean}"
+                if idx_clean
+                else f"{contest.base_path}/status"
+            )
+            buckets_to_fetch = tuple(
+                b for b in (needed_buckets or TARGET_BUCKETS) if b in _BUCKET_TO_CF_VERDICT
+            )
+            filtered_cands, used_filter = await self._scan_filtered_html_status(
+                primary_status_path,
+                target,
+                seen_ids,
+                frame_problem_index=idx_clean or "anyProblem",
+                buckets=buckets_to_fetch or TARGET_BUCKETS,
+                max_status_pages=max_status_pages,
+                log=log,
+            )
+            candidates.extend(filtered_cands)
+
+            if not used_filter:
+                raw_total = 0
+                if idx_clean:
+                    prob_cands, raw_total = await self._scan_html_status_pages(
+                        f"{contest.base_path}/status/{idx_clean}",
+                        target,
+                        seen_ids,
+                        max_status_pages,
+                        log,
+                    )
+                    candidates.extend(prob_cands)
+                if not idx_clean or raw_total == 0:
+                    gen_cands, _ = await self._scan_html_status_pages(
+                        f"{contest.base_path}/status",
+                        target,
+                        seen_ids,
+                        max_status_pages,
+                        log,
+                    )
+                    candidates.extend(gen_cands)
 
         if api_succeeded:
             if candidates:
@@ -292,6 +352,113 @@ class SolutionFetcher:
             self.invalidate_contest_cache(contest)
         return candidates
 
+    async def _scan_filtered_html_status(
+        self,
+        status_path: str,
+        target: ParsedTarget,
+        seen_ids: set[int],
+        *,
+        frame_problem_index: str,
+        buckets: tuple[str, ...],
+        max_status_pages: int,
+        log: Callable[[str], None],
+    ) -> tuple[list[SubmissionCandidate], bool]:
+        """Switch Codeforces status filter per verdict via `setupSubmissionFilter` POST."""
+        collected: list[SubmissionCandidate] = []
+        status_ref = f"{CF_BASE_URL}{status_path}"
+        init_resp = await self.server.get(
+            status_path,
+            headers={"Referer": status_ref},
+            timeout_ms=20000,
+        )
+        if not init_resp.ok or not init_resp.body:
+            return collected, False
+        wall = is_cloudflare_or_login_wall(init_resp.body, init_resp.status)
+        if wall:
+            log(wall)
+            return collected, False
+
+        tta_val, csrf_val = _extract_status_form_tokens(init_resp.body)
+        for cand in parse_status_page_html(init_resp.body, target):
+            if cand.submission_id not in seen_ids:
+                seen_ids.add(cand.submission_id)
+                collected.append(cand)
+
+        def _build_filter_payload(cf_verdict: str) -> dict[str, str]:
+            payload: dict[str, str] = {
+                "action": "setupSubmissionFilter",
+                "frameProblemIndex": frame_problem_index,
+                "verdictName": cf_verdict,
+                "programTypeForInvoker": "anyProgramTypeForInvoker",
+                "comparisonType": "NOT_USED",
+                "judgedTestCount": "",
+                "participantTypeName": "anyParticipantType",
+                "participantSubstring": "",
+            }
+            if tta_val:
+                payload["_tta"] = tta_val
+            if csrf_val:
+                payload["csrf_token"] = csrf_val
+            return payload
+
+        any_filter_ok = False
+        for bucket in buckets:
+            cf_verdict = _BUCKET_TO_CF_VERDICT[bucket]
+            log(f"Filtering {status_path} by verdict={cf_verdict}...")
+            resp = await self._request_with_backoff(
+                "POST",
+                status_path,
+                data=_build_filter_payload(cf_verdict),
+                headers={"Referer": status_ref},
+                data_type="form",
+                include_csrf=True,
+                timeout_ms=20000,
+            )
+            if not resp.ok or not resp.body:
+                continue
+            f_wall = is_cloudflare_or_login_wall(resp.body, resp.status)
+            if f_wall:
+                log(f_wall)
+                break
+            any_filter_ok = True
+            new_tta, new_csrf = _extract_status_form_tokens(resp.body)
+            if new_tta:
+                tta_val = new_tta
+            if new_csrf:
+                csrf_val = new_csrf
+
+            bucket_found = 0
+            for cand in parse_status_page_html(resp.body, target):
+                if cand.submission_id not in seen_ids:
+                    seen_ids.add(cand.submission_id)
+                    collected.append(cand)
+                if cand.bucket == bucket:
+                    bucket_found += 1
+
+            # Paginate page 2+ only if page 1 didn't yield enough for this bucket.
+            if bucket_found < 3 and max_status_pages > 1:
+                extra, _ = await self._scan_html_status_pages(
+                    status_path,
+                    target,
+                    seen_ids,
+                    min(max_status_pages, 3),
+                    log,
+                    start_page=2,
+                )
+                collected.extend(extra)
+
+        if any_filter_ok:
+            with contextlib.suppress(Exception):
+                await self.server.post(
+                    status_path,
+                    data=_build_filter_payload("anyVerdict"),
+                    headers={"Referer": status_ref},
+                    data_type="form",
+                    include_csrf=True,
+                    timeout_ms=10000,
+                )
+        return collected, any_filter_ok
+
     async def _scan_html_status_pages(
         self,
         base_status_path: str,
@@ -299,10 +466,12 @@ class SolutionFetcher:
         seen_ids: set[int],
         max_status_pages: int,
         log: Callable[[str], None],
+        *,
+        start_page: int = 1,
     ) -> tuple[list[SubmissionCandidate], int]:
         collected: list[SubmissionCandidate] = []
         seen_raw_ids: set[int] = set()
-        for page in range(1, max(1, max_status_pages) + 1):
+        for page in range(max(1, start_page), max(1, max_status_pages) + 1):
             status_path = (
                 base_status_path if page == 1 else f"{base_status_path}/page/{page}"
             )
@@ -448,16 +617,18 @@ class SolutionFetcher:
             if on_log:
                 on_log(msg)
 
+        targets = cfg.target_counts()
+        needed_buckets = tuple(b for b in TARGET_BUCKETS if targets[b] > 0)
         pool = await self.get_contest_candidates(
             contest,
             target,
             problem_index=problem_index,
+            needed_buckets=needed_buckets or TARGET_BUCKETS,
             force_refresh=force_refresh,
             max_status_pages=cfg.max_status_pages,
             on_log=log,
         )
         grouped = self.select_problem_candidates(pool, problem_index, cfg)
-        targets = cfg.target_counts()
 
         solutions_dir = problem_dir / "solutions"
         solutions_dir.mkdir(parents=True, exist_ok=True)
