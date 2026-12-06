@@ -561,7 +561,7 @@ def test_problem_db_gui_page_save_reorder_and_export(tmp_path: Path) -> None:
 
         cfg_out = tmp_path / "exported_cdp" / "config"
         assert (cfg_out / "contest.yaml").is_file()
-        assert (tmp_path / "exported_cdp" / "MY900_cdp.zip").is_file()
+        assert (tmp_path / "exported_cdp" / "my900_cdp.zip").is_file()
         assert "Generated 2 problem(s)" in page.export_status_lbl.cget("text")
     finally:
         if app is not None:
