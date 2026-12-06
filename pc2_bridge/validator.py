@@ -97,9 +97,9 @@ def _compile_submission_for_local_exec(
     if language in {"GNU C++", "GNU C"}:
         exe_path = build_dir / f"{solution_path.stem}.exe"
         cmd = (
-            ["g++", "-O2", "-std=gnu++23", "-o", str(exe_path), str(solution_path)]
+            ["g++", "-O2", "-DONLINE_JUDGE", "-Wl,--stack,268435456", "-std=gnu++23", "-include", "cstdint", "-o", str(exe_path), str(solution_path)]
             if language == "GNU C++"
-            else ["gcc", "-O2", "-std=gnu17", "-o", str(exe_path), str(solution_path)]
+            else ["gcc", "-O2", "-DONLINE_JUDGE", "-Wl,--stack,268435456", "-std=gnu17", "-o", str(exe_path), str(solution_path)]
         )
         res = run_cmd(cmd, cwd=build_dir, timeout=30)
         if res.returncode != 0 or not exe_path.is_file():

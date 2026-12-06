@@ -342,6 +342,8 @@ def test_build_multi_problem_cdp_non_deferred_and_deferred_bridges(tmp_path: Pat
     assert "letter: C" in contest_yaml_std
     assert "letters: All" in contest_yaml_std
     assert "execCmd: '{:basename}.exe'" in contest_yaml_std
+    assert "g++ -O2 -DONLINE_JUDGE" in contest_yaml_std
+    assert "gcc -O2 -DONLINE_JUDGE" in contest_yaml_std
 
     # Critical regression check: float_tolerance YAML must NOT include a `validator:` block,
     # otherwise PC^2 ContestSnakeYAMLLoader skips validator_flags!

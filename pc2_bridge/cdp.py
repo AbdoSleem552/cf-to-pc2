@@ -134,7 +134,7 @@ languages:
 
   - name: 'GNU C++'
     active: true
-    compilerCmd: 'g++ -O2 -std=gnu++23 -o {{:basename}}.exe {{:mainfile}}'
+    compilerCmd: 'g++ -O2 -DONLINE_JUDGE -Wl,--stack,268435456 -std=gnu++23 -include cstdint -o {{:basename}}.exe {{:mainfile}}'
     interpreted: false
     exemask: '{{:basename}}.exe'
     execCmd: '{cpp_exec}'
@@ -143,7 +143,7 @@ languages:
 
   - name: 'GNU C'
     active: true
-    compilerCmd: 'gcc -O2 -std=gnu17 -o {{:basename}}.exe {{:mainfile}}'
+    compilerCmd: 'gcc -O2 -DONLINE_JUDGE -Wl,--stack,268435456 -std=gnu17 -o {{:basename}}.exe {{:mainfile}}'
     interpreted: false
     exemask: '{{:basename}}.exe'
     execCmd: '{c_exec}'
