@@ -66,6 +66,11 @@ $zipPath = Join-Path $PSScriptRoot "dist\cf-to-pc2-$cleanVer-windows.zip"
 Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -Force
 Remove-Item -Recurse -Force $stageDir
 
+$extZipPath = Join-Path $PSScriptRoot "dist\extension.zip"
+if (Test-Path $extDir) {
+    Compress-Archive -Path $extDir -DestinationPath $extZipPath -Force
+}
+
 if (Get-Command "ie4uinit.exe" -ErrorAction SilentlyContinue) {
     ie4uinit.exe -show | Out-Null
 }

@@ -1,4 +1,4 @@
-name: Build & Release Windows App
+name: Build & Release App (Windows & Linux)
 
 on:
   push:
@@ -17,7 +17,32 @@ permissions:
   contents: write
 
 jobs:
+  resolve-version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Resolve release version
+        id: meta
+        shell: bash
+        run: |
+          ver=""
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "${{ inputs.version }}" ]]; then
+            ver="${{ inputs.version }}"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            ver="${{ github.ref_name }}"
+          else
+            ver="v1.0.${{ github.run_number }}"
+          fi
+          ver="$(echo "$ver" | xargs)"
+          if [[ "$ver" != v* ]]; then
+            ver="v$ver"
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: $ver"
+
   build-windows:
+    needs: resolve-version
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -58,23 +83,6 @@ jobs:
       - name: Run pytest suite
         run: python -m pytest -v
 
-      - name: Resolve release version
-        id: meta
-        run: |
-          $ver = ""
-          if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.version }}" -ne "") {
-            $ver = "${{ inputs.version }}".Trim()
-          } elseif ("${{ github.ref }}".StartsWith("refs/tags/")) {
-            $ver = "${{ github.ref_name }}".Trim()
-          } else {
-            $ver = "v1.0.${{ github.run_number }}"
-          }
-          if (-not $ver.StartsWith("v")) {
-            $ver = "v$ver"
-          }
-          echo "version=$ver" >> $env:GITHUB_OUTPUT
-          Write-Host "Resolved release version: $ver"
-
       - name: Build single-file EXE
         run: |
           python -m PyInstaller --noconfirm --clean --windowed --onefile --name cf-to-pc2 `
@@ -83,9 +91,9 @@ jobs:
             --add-data "assets;assets" `
             python_app/main.py
 
-      - name: Prepare versioned release bundle
+      - name: Prepare versioned Windows release bundle
         run: |
-          $ver = "${{ steps.meta.outputs.version }}"
+          $ver = "${{ needs.resolve-version.outputs.version }}"
           $stage = "dist/release_stage"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item dist/cf-to-pc2.exe "$stage/cf-to-pc2.exe" -Force
@@ -94,24 +102,109 @@ jobs:
           if (Test-Path "README.md") { Copy-Item README.md "$stage/README.md" -Force }
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/cf-to-pc2-$ver-windows.zip" -Force
 
-      - name: Upload Windows EXE artifact
+      - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: cf-to-pc2-${{ steps.meta.outputs.version }}-windows
+          name: cf-to-pc2-${{ needs.resolve-version.outputs.version }}-windows
           path: |
             dist/cf-to-pc2.exe
-            dist/cf-to-pc2-${{ steps.meta.outputs.version }}-windows.zip
+            dist/cf-to-pc2-${{ needs.resolve-version.outputs.version }}-windows.zip
           if-no-files-found: error
 
+  build-linux:
+    needs: resolve-version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Tkinter and Xvfb system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk xvfb
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies and build tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install google-genai pytest pytest-asyncio ruff mypy pyinstaller
+
+      - name: Lint with ruff
+        run: python -m ruff check python_app pc2_bridge tests
+
+      - name: Typecheck with mypy
+        run: python -m mypy python_app pc2_bridge
+
+      - name: Run extension tests
+        run: node --test tests/test_extension_utils.js
+
+      - name: Run pytest suite
+        run: xvfb-run -a python -m pytest -v
+
+      - name: Build single-file Linux binary
+        run: |
+          python -m PyInstaller --noconfirm --clean --windowed --onefile --name cf-to-pc2 \
+            --icon "assets/app_icon.png" \
+            --add-data "prompts:prompts" \
+            --add-data "assets:assets" \
+            python_app/main.py
+
+      - name: Prepare versioned Linux release bundle
+        run: |
+          ver="${{ needs.resolve-version.outputs.version }}"
+          stage="dist/release_stage"
+          mkdir -p "$stage"
+          cp dist/cf-to-pc2 "$stage/cf-to-pc2"
+          chmod +x "$stage/cf-to-pc2"
+          cp dist/cf-to-pc2 "dist/cf-to-pc2-linux"
+          chmod +x "dist/cf-to-pc2-linux"
+          cp config.example.json "$stage/config.json"
+          cp -r extension "$stage/extension"
+          if [[ -f "README.md" ]]; then cp README.md "$stage/README.md"; fi
+          tar -czf "dist/cf-to-pc2-$ver-linux.tar.gz" -C "$stage" .
+          python -m zipfile -c "dist/extension.zip" extension
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cf-to-pc2-${{ needs.resolve-version.outputs.version }}-linux
+          path: |
+            dist/cf-to-pc2-linux
+            dist/cf-to-pc2-${{ needs.resolve-version.outputs.version }}-linux.tar.gz
+            dist/extension.zip
+          if-no-files-found: error
+
+  release:
+    needs: [resolve-version, build-windows, build-linux]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
       - name: Create GitHub Release
-        if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.version }}
-          name: "CF-to-PC2 ${{ steps.meta.outputs.version }}"
+          tag_name: ${{ needs.resolve-version.outputs.version }}
+          name: "CF-to-PC2 ${{ needs.resolve-version.outputs.version }}"
           generate_release_notes: true
           files: |
-            dist/cf-to-pc2.exe
-            dist/cf-to-pc2-${{ steps.meta.outputs.version }}-windows.zip
+            artifacts/cf-to-pc2-${{ needs.resolve-version.outputs.version }}-windows/cf-to-pc2.exe
+            artifacts/cf-to-pc2-${{ needs.resolve-version.outputs.version }}-windows/cf-to-pc2-${{ needs.resolve-version.outputs.version }}-windows.zip
+            artifacts/cf-to-pc2-${{ needs.resolve-version.outputs.version }}-linux/cf-to-pc2-linux
+            artifacts/cf-to-pc2-${{ needs.resolve-version.outputs.version }}-linux/cf-to-pc2-${{ needs.resolve-version.outputs.version }}-linux.tar.gz
+            artifacts/cf-to-pc2-${{ needs.resolve-version.outputs.version }}-linux/extension.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
