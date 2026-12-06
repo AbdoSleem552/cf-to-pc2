@@ -1,11 +1,20 @@
-name: Build Windows App
+name: Build & Release Windows App
 
 on:
   push:
     branches: [ main, master ]
+    tags: [ "v*" ]
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag (e.g. v1.0.0). Leave empty for auto v1.0.<run_number>."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
 
 jobs:
   build-windows:
@@ -47,6 +56,23 @@ jobs:
           if (Test-Path $tk) { $env:TK_LIBRARY = $tk }
           python -m pytest -v
 
+      - name: Resolve release version
+        id: meta
+        run: |
+          $ver = ""
+          if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.version }}" -ne "") {
+            $ver = "${{ inputs.version }}".Trim()
+          } elseif ("${{ github.ref }}".StartsWith("refs/tags/")) {
+            $ver = "${{ github.ref_name }}".Trim()
+          } else {
+            $ver = "v1.0.${{ github.run_number }}"
+          }
+          if (-not $ver.StartsWith("v")) {
+            $ver = "v$ver"
+          }
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+          Write-Host "Resolved release version: $ver"
+
       - name: Build single-file EXE
         run: |
           python -m PyInstaller --noconfirm --clean --windowed --onefile --name cf-to-pc2 `
@@ -55,17 +81,35 @@ jobs:
             --add-data "assets;assets" `
             python_app/main.py
 
-      - name: Prepare release bundle
+      - name: Prepare versioned release bundle
         run: |
-          Copy-Item config.example.json dist/config.json -Force
-          Copy-Item -Recurse extension dist/extension -Force
+          $ver = "${{ steps.meta.outputs.version }}"
+          $stage = "dist/release_stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item dist/cf-to-pc2.exe "$stage/cf-to-pc2.exe" -Force
+          Copy-Item config.example.json "$stage/config.json" -Force
+          Copy-Item -Recurse extension "$stage/extension" -Force
+          if (Test-Path "README.md") { Copy-Item README.md "$stage/README.md" -Force }
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/cf-to-pc2-$ver-windows.zip" -Force
 
       - name: Upload Windows EXE artifact
         uses: actions/upload-artifact@v4
         with:
-          name: cf-to-pc2-windows
+          name: cf-to-pc2-${{ steps.meta.outputs.version }}-windows
           path: |
             dist/cf-to-pc2.exe
-            dist/config.json
-            dist/extension/**
+            dist/cf-to-pc2-${{ steps.meta.outputs.version }}-windows.zip
           if-no-files-found: error
+
+      - name: Create GitHub Release
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.version }}
+          name: "CF-to-PC2 ${{ steps.meta.outputs.version }}"
+          generate_release_notes: true
+          files: |
+            dist/cf-to-pc2.exe
+            dist/cf-to-pc2-${{ steps.meta.outputs.version }}-windows.zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
