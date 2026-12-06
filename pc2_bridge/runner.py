@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 Automate testing and judging solutions against PC^2 using test cases from files (.in / .ans).
 

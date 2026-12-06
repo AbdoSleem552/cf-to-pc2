@@ -1,213 +1,157 @@
-# Codeforces Browser Extension ↔ Python Bridge
+# CF → PC² Studio
 
-A Chromium Manifest V3 browser extension (`extension/`) paired with a Python bridge application (`python_app/`).  
-Your Python app instructs the extension to execute HTTP requests against `codeforces.com` endpoints with any HTTP method, optional payload (`data`), headers, and automatic Codeforces CSRF token injection—using your browser's live Codeforces session and cookies.
+**Codeforces Browser Bridge, AI Test-Suite Generator, and PC² Contest Automation**
+
+CF → PC² Studio pairs a Chromium Manifest V3 extension (`extension/`) with a cross-platform Python desktop studio (`python_app/`) and a standalone PC² judge runner (`pc2_bridge/`). It dumps Codeforces contests, gyms, groups, and single problems using your live browser session, generates and repairs test suites with AI, verifies AC/WA/TLE/RE solutions against PC², and exports ready-to-import PC² Contest Data Packages (CDPs).
+
+---
+
+## Highlights
+
+- **Zero-Key Default AI (`gemini_web`):** Uses **Gemini Web (Browser Tab)** as the default model—automatically opening or reusing a `gemini.google.com` tab through the Chrome extension, pasting prompts reliably even when backgrounded, and streaming complete responses back.
+- **Modular AI Protocol Layer (`python_app/ai/protocols/`):** Unified `ModelBackend` interface supporting both live and non-live protocols:
+  - `gemini_web` — Gemini Web via Chrome Extension (default, no API key required)
+  - `genai_live` — Google Gemini Live (`v1beta` bidirectional WebSocket)
+  - `genai_standard` — Google Gemini Interactions API (streaming)
+  - `antigravity` — Antigravity Agent (workspace tools)
+  - `openai_compatible` — Any OpenAI-compatible local or cloud endpoint
+- **5-Branch Problem Pipeline:** Automated DAG workflow supporting **Standard**, **Custom Checker**, **Interactive**, **Communication**, and **Output-Only** problems, with disk caching, **Start From Step**, **Stop**, and automatic generator-repair cycles when WA/TLE/RE solutions pass.
+- **Single-Window Dark Studio (`python_app/ui/`):** Fullscreen-capable (`F11` / `Esc`) workspace with **Contest & Problems**, **Workflow Graph**, **Statement & Files**, **Problem DB & Contest Export**, **Agent Chat**, **Models**, and **Settings** (auto-saved to `config.json`).
+- **PC² Bridge & CDP Builder (`pc2_bridge/`):** Compiles and runs AC/WA/TLE/RE submissions in PC², validates float tolerances (`EPS`) and special judges, and builds multi-problem PC² CDPs.
+- **Cross-Platform Releases:** Automated Windows (`cf-to-pc2.exe`, `.zip`), Linux (`cf-to-pc2-linux`, `.tar.gz`), and `extension.zip` release artifacts via GitHub Actions.
+
+---
+
+## Quick Start
+
+### Option 1: Prebuilt Releases (Windows & Linux)
+
+1. Download the latest release for your OS from **GitHub Releases**:
+   - **Windows:** `cf-to-pc2-<version>-windows.zip` (or standalone `cf-to-pc2.exe`)
+   - **Linux:** `cf-to-pc2-<version>-linux.tar.gz` (or standalone `cf-to-pc2-linux`)
+   - **Browser Extension:** `extension.zip` (also bundled inside the release archives)
+2. Extract `extension.zip`, open `chrome://extensions` (or `edge://extensions`), enable **Developer mode**, and click **Load unpacked** on the `extension/` folder.
+3. Run `cf-to-pc2.exe` (Windows) or `./cf-to-pc2` (Linux), open `https://codeforces.com` and `https://gemini.google.com` in Chrome, and verify the extension badge shows **ON** (green).
+
+### Option 2: Run from Source
+
+```bash
+pip install -r requirements.txt
+# Optional for Google API / Live WebSocket backends:
+pip install google-genai
+```
+
+Launch the desktop studio (starts the WebSocket bridge at `ws://127.0.0.1:8765/ws`):
+
+```bash
+python -m python_app
+```
+
+Headless bridge server or interactive CLI:
+
+```bash
+python -m python_app serve
+python -m python_app -i
+```
+
+---
 
 ## Project Structure
 
 ```text
 cf-to-pc2/
-├── extension/              # Load this folder as an unpacked Chrome/Edge extension
+├── extension/                    # Chrome / Edge MV3 extension
 │   ├── manifest.json
-│   ├── background.js       # WebSocket client, keepalive, tab/background dispatcher
-│   ├── content.js          # Same-origin Codeforces fetch + DOM CSRF/handle reader
-│   ├── request_utils.js    # Shared URL validation, payload encoding, fetch wrapper
-│   ├── popup.html / .css / .js
-│   └── icons/
-├── python_app/             # Modular Python desktop GUI, WebSocket/HTTP bridge & workflow engine
-│   ├── cf/                 # Codeforces models, URL parser, HTML statement & status parsers
-│   ├── pipeline/           # DAG flow models, disk/inferred step cache, cyclic branched runner
-│   ├── ai/                 # Separated model adapters (`backends`), prompt loader, quota classifier, code extractors & builders
-│   ├── verifier/           # Output comparator (float EPS/standard), WA/TLE/RE specs & interactive checks
-│   ├── ui/                 # Single-window multi-page dark UI (`theme`, `runtime`, `graph_widget`, `agent_chat`, `detail_window`, `models_page`, `settings_page`)
-│   ├── cf_parser.py        # Public facade re-exporting `python_app.cf`
-│   ├── dumper.py           # ContestDumper & public pipeline facade
-│   ├── solutions_dumper.py # Dumps AC/WA/TLE/RE submissions (skips unavailable/'N/A' sources)
-│   ├── output_verifier.py  # Solution judging & pipeline step factories facade
-│   ├── ai_agent.py         # AI workflow orchestrators & step factories
-│   ├── gui.py              # `CodeforcesDumperApp` orchestrator & `launch_gui`
-│   ├── graph_widget.py     # Compatibility re-export for `ui.graph_widget`
-│   ├── config.py           # Loads config.json settings & API key
-│   ├── server.py           # CodeforcesBridgeServer (async WebSocket + HTTP API)
-│   ├── client.py           # CodeforcesBridgeClient (sync HTTP client)
-│   ├── models.py           # ExtensionRequest / ExtensionResponse / exceptions
-│   └── main.py             # Entrypoint (`gui`, `serve`, `send`, `detect-type`, `extract-pdf`, `generate-tests`, `setup-checker`, `setup-interactive`, `setup-comm`, `setup-output-only`, `run-ac`, `verify-outputs`)
-├── pc2_bridge/             # Separated PC^2 contest/judge automation package
-│   ├── models.py           # `SubmissionSpec`, `PC2RunResult`, `resolve_pc2_dir`, language mapping
-│   ├── cdp.py              # Standard, custom checker & interactive Contest Data Package (CDP) builder
-│   ├── validator.py        # CLICS special-judge, communication & interactive stdio runner (`42=AC, 43=WA`)
-│   ├── runner.py           # Sequential PC^2 server/auto-judge runner & CLI facade
-│   └── __main__.py         # Standalone PC^2 CLI (`python -m pc2_bridge`)
-├── config.json             # Local config (API key, model, bridge host/port)
-├── config.example.json     # Safe config template
-├── prompts/                # AI prompt templates (Antigravity SDK)
-│   ├── communication_runner.md
-│   ├── custom_checker.md
-│   ├── detect_problem_type.md
-│   ├── extract_pdf_statement.md
-│   ├── generate_standard_tests.md
-│   ├── interactive_validator.md
-│   ├── output_only.md
-│   ├── problem_chat.md
-│   ├── update_generator.md
-│   └── README.md
-├── examples/
-│   ├── example_requests.py
-│   └── detect_problem_type_ai.py
-├── tests/
-│   ├── test_server.py
-│   └── test_extension_utils.js
-└── requirements.txt
+│   ├── background.js             # WebSocket bridge, keepalive, tab management
+│   ├── content.js                # Same-origin Codeforces fetch + CSRF/handle reader
+│   ├── gemini_content.js         # Gemini Web DOM automation & streaming reader
+│   ├── request_utils.js          # URL validation, payload encoding, fetch wrapper
+│   └── popup.html / .css / .js
+├── python_app/                   # Desktop GUI, bridge server & workflow engine
+│   ├── ai/
+│   │   ├── base.py               # Global ModelBackend interface & registry
+│   │   ├── backends.py           # Facade, Google model catalog & profile tester
+│   │   └── protocols/            # Separated protocol modules (gemini_web, genai_live, genai_standard, antigravity, openai_compatible)
+│   ├── cf/                       # Codeforces URL, HTML & status parsers
+│   ├── pipeline/                 # DAG models, disk cache & cyclic branched runner
+│   ├── verifier/                 # Output comparator (standard / EPS) & verdict checks
+│   ├── ui/                       # Single-window dark studio pages & graph canvas
+│   ├── server.py                 # CodeforcesBridgeServer (async WebSocket + HTTP)
+│   ├── client.py                 # CodeforcesBridgeClient (sync HTTP client)
+│   ├── config.py                 # AppConfig & ModelProfile persistence
+│   └── main.py                   # GUI & CLI entrypoint
+├── pc2_bridge/                   # Standalone PC^2 CDP builder & judge runner
+│   ├── cdp.py                    # Single & multi-problem CDP builder
+│   ├── validator.py              # CLICS special-judge, comm & interactive runner
+│   ├── runner.py                 # Sequential PC^2 execution engine
+│   └── __main__.py               # CLI (`python -m pc2_bridge`)
+├── prompts/                      # System prompt templates for problem types & repair
+├── tests/                        # Pytest & Node.js extension test suites
+├── .github/workflows/build.yml   # Windows + Linux + extension.zip CI/CD release
+├── build_app.ps1                 # Local Windows EXE + extension.zip builder
+├── build_app.sh                  # Local Linux binary + extension.zip builder
+└── config.example.json           # Default configuration template
 ```
 
-## Setup
+---
 
-### 1. Install Python dependencies
+## Building Locally
+
+**Windows:**
 
 ```powershell
-pip install -r requirements.txt
+.\build_app.ps1 -Version v1.0.0
 ```
 
-### 2. Start the Python app (Modern GUI or Headless Server)
+**Linux** (requires `python3-tk` and `pyinstaller`):
 
-Launch the **desktop GUI app** (automatically starts the extension WebSocket bridge at `ws://127.0.0.1:8765/ws`):
-
-```powershell
-python -m python_app
-# or directly:
-python python_app/main.py
+```bash
+chmod +x build_app.sh
+./build_app.sh v1.0.0
 ```
 
-Or run headless server mode / interactive terminal mode:
+Outputs are written to `dist/` (`cf-to-pc2.exe` / `cf-to-pc2`, platform archive, and `extension.zip`).
 
-```powershell
-python -m python_app serve
-python -m python_app -i
-```
+---
 
-In the GUI you can:
-1. Launch in a **single maximized full-screen window** (`F11` toggles fullscreen, `Esc` exits fullscreen) with clean **Pages** navigation (`Contest & Problems`, `Workflow Graph`, `Statement & Files`, `Agent Chat`, `Models`, and `Settings`) — zero popup windows.
-2. Enter a Contest ID (`1950`), Gym ID (`104857`), or any full URL (`/contest/...`, `/gym/...`, `/group/.../contest/...`), or click **Active Tab** to detect problems and inline attachments.
-3. Inspect each problem on focused pages: **Workflow Graph** (with auto-saved ON/OFF node pills and live **Steps & Cycles**), **Statement & Files** (**Statement**, **Samples**, **Scripts**, **Files & Info**), and full-screen **Agent Chat**.
-4. Add and test **Google Live (`gemini-4-live`, `gemini-3.8-live` over `v1beta` WebSocket)**, **Antigravity Agent**, **Google Gemini Interactions API (`gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-3.5-flash-lite`)**, or any **OpenAI-compatible HTTP endpoint** in the **Models** page — each using its own separated `ModelBackend` adapter.
-5. Configure AI keys, models, paths, and all workflow nodes (all ON by default) in the embedded **Settings** page with instant auto-save to `config.json`.
+## CLI & Bridge Usage
 
-### 3. Load the Chrome / Edge extension
-
-1. Open `chrome://extensions` (or `edge://extensions`).
-2. Enable **Developer mode**.
-3. Click **Load unpacked** and select the `extension` folder inside this workspace.
-4. Click the extension icon to verify the badge shows **Connected** (green `ON`).
-5. Open a tab on `https://codeforces.com` (and log in if your endpoints require authentication).
-
-> **How execution works:** If an open `codeforces.com` tab matches the request origin, the extension runs `fetch()` inside that tab's content script (true same-origin with cookies and `X-Csrf-Token` access). Otherwise it falls back to the extension service worker with `credentials: "include"`.
-
-## Usage from Python
-
-### Option A: Synchronous client (while `python -m python_app` is running)
+### Codeforces Bridge Client
 
 ```python
 from python_app import CodeforcesBridgeClient
 
 cf = CodeforcesBridgeClient("http://127.0.0.1:8765")
 
-# GET request with query parameters
 res = cf.request("/api/user.info", method="GET", data={"handles": "tourist"})
 print(res.status, res.json)
 
-# POST form request with automatic Codeforces CSRF token injection
 res = cf.request(
     endpoint="/data/customtest",
     method="POST",
     data={"action": "check", "sourceCode": "int main(){}", "programTypeId": "54"},
-    data_type="form",       # "auto" (defaults to form), "form", "json", "multipart", "text"
+    data_type="form",
     include_csrf=True,
 )
-print(res.status, res.body)
 ```
 
-### Option B: Async in-process server
+### PC² Automation Commands
 
-```python
-import asyncio
-from python_app import CodeforcesBridgeServer
-
-async def main():
-    async with CodeforcesBridgeServer("127.0.0.1", 8765) as bridge:
-        await bridge.wait_for_extension()
-        res = await bridge.request("/api/contest.list", method="GET", data={"gym": "false"})
-        print(res.status, len(res.json["result"]))
-
-asyncio.run(main())
-```
-
-### Option C: CLI `send` command or HTTP `POST /request`
-
-```powershell
-python -m python_app send -m GET -e "/api/user.info?handles=tourist"
-```
-
-Or HTTP JSON request to `http://127.0.0.1:8765/request`:
-
-```json
-{
-  "endpoint": "/data/customtest",
-  "method": "POST",
-  "data": { "action": "check" },
-  "data_type": "form",
-  "include_csrf": true
-}
-```
-
-## Request Options
-
-| Field | Default | Description |
-| --- | --- | --- |
-| `endpoint` | *(required)* | Relative path (`/api/user.info`) or `https://*.codeforces.com/...` URL |
-| `method` | `"GET"` | HTTP method (`GET`, `POST`, `PUT`, `DELETE`, `PATCH`, etc.) |
-| `data` | `null` | Dict or string; on `GET`/`HEAD` dicts become query params; on `POST`+ dicts are encoded per `data_type` |
-| `params` | `null` | Optional dict always appended to URL query string |
-| `headers` | `{}` | Optional request headers |
-| `data_type` | `"auto"` | `"auto"` (defaults to form-urlencoded), `"form"`, `"json"`, `"multipart"`, `"text"` |
-| `include_csrf` | `false` | Reads `csrf_token` from Codeforces and injects into `data` and `X-Csrf-Token` header |
-| `response_type` | `"auto"` | `"auto"`, `"text"`, or `"base64"` |
-| `timeout_ms` | `30000` | Request timeout in milliseconds |
-
-## Running Tests
-
-```powershell
-pytest -v
-node --test tests/test_extension_utils.js
-```
-
-## Running AC Solutions in PC² & Verifying Outputs
-
-Configure `"pc2_dir"` in `config.json` (or set `$env:PC2_DIR` / pass `--pc2-dir`), generate tests (`inputs/*.in`), and dump AC solutions (`solutions/AC/`):
-
-```powershell
-# Run 1-4 AC solutions through PC^2 and capture per-test outputs in ac_outputs/
+```bash
 python -m python_app run-ac dumps/106733/A --max-ac 4
-
-# Verify AC outputs (averages float outputs & logs EPS warnings if diff > EPS; writes outputs/*.ans and inputs/*.ans)
 python -m python_app verify-outputs dumps/106733/A
-
-# Check dumped WA / TLE / RE solutions in PC^2 and emit warnings if any unexpectedly pass (AC) or mismatch
 python -m python_app check-wa dumps/106733/A
-python -m python_app check-tle dumps/106733/A
-python -m python_app check-re dumps/106733/A
-
-# Manually run the AI generator-repair step on any WA/TLE/RE solutions that passed tests
 python -m python_app update-generator dumps/106733/A
-
-# Interactive problems: generate interactive/generator.py, PC^2 CLICS validator.py (42=AC, 43=WA), and CDP
-python -m python_app setup-interactive dumps/106733/B
-python -m python_app test-interactive-ac dumps/106733/B
-python -m python_app test-interactive-wrong dumps/106733/B
+python -m pc2_bridge --help
 ```
 
-Or run directly via the separated `pc2_bridge` package (supports `--validator` for custom validators and `--interactive` for interactive CLICS pipes):
+---
 
-```powershell
-python -m pc2_bridge --help
-python -m pc2_bridge --testcases dumps/106733/B/inputs --validator dumps/106733/B/interactive/validator.py --interactive dumps/106733/B/solutions/AC/sol.cpp:AC
+## Development & Tests
+
+```bash
+python -m ruff check python_app pc2_bridge tests
+python -m mypy python_app pc2_bridge
+node --test tests/test_extension_utils.js
+python -m pytest -v
 ```

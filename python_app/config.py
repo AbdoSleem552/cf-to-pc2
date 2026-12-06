@@ -210,8 +210,8 @@ class AppConfig:
     """Application settings loaded from config.json."""
 
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-4-live"
-    active_model_profile: str = ""
+    gemini_model: str = "gemini-web"
+    active_model_profile: str = "gemini-web"
     models: list[ModelProfile] = field(default_factory=default_model_profiles)
     ai_max_api_retries: int = 20
     ai_busy_retry_attempts: int = 8
@@ -272,7 +272,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
 
     return AppConfig(
         gemini_api_key=str(raw.get("gemini_api_key") or "").strip(),
-        gemini_model=str(raw.get("gemini_model") or "gemini-4-live").strip(),
+        gemini_model=str(raw.get("gemini_model") or "gemini-web").strip(),
         active_model_profile=str(raw.get("active_model_profile") or "").strip(),
         models=parsed_models,
         ai_max_api_retries=max(0, int(raw.get("ai_max_api_retries", 20))),

@@ -413,8 +413,8 @@ async def test_detect_single_problem_url_and_defaults(
     assert [p.index for p in detected.problems] == ["A"]
     assert detected.problems[0].has_statement is True
 
-    # Default model matches config.json's gemini-4-live and icon assets exist
-    assert AppConfig().gemini_model == "gemini-4-live"
+    # Default model matches config.example.json's gemini-web and icon assets exist
+    assert AppConfig().gemini_model == "gemini-web"
     assert (BUNDLE_ROOT / "assets" / "app_icon.ico").is_file()
     assert (BUNDLE_ROOT / "assets" / "app_icon.png").is_file()
 
