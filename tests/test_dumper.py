@@ -310,6 +310,17 @@ async def test_contest_dumper_detects_and_dumps_to_disk(tmp_path: Path) -> None:
 
 
 def test_gui_initializes_and_renders_detected_contest(tmp_path: Path) -> None:
+    import gc
+    import tkinter as tk
+
+    try:
+        probe = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"Tk display unavailable: {exc}")
+    probe.destroy()
+    del probe
+    gc.collect()
+
     from python_app.gui import CodeforcesDumperApp
 
     app = CodeforcesDumperApp(

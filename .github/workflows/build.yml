@@ -48,13 +48,15 @@ jobs:
       - name: Run extension tests
         run: node --test tests/test_extension_utils.js
 
-      - name: Run pytest suite
+      - name: Configure Tcl/Tk library paths
         run: |
-          $tcl = Join-Path $env:pythonLocation "tcl\tcl8.6"
-          $tk = Join-Path $env:pythonLocation "tcl\tk8.6"
-          if (Test-Path $tcl) { $env:TCL_LIBRARY = $tcl }
-          if (Test-Path $tk) { $env:TK_LIBRARY = $tk }
-          python -m pytest -v
+          $initTcl = Get-ChildItem $env:pythonLocation -Filter "init.tcl" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          $tkTcl = Get-ChildItem $env:pythonLocation -Filter "tk.tcl" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($initTcl) { "TCL_LIBRARY=$($initTcl.DirectoryName)" >> $env:GITHUB_ENV }
+          if ($tkTcl) { "TK_LIBRARY=$($tkTcl.DirectoryName)" >> $env:GITHUB_ENV }
+
+      - name: Run pytest suite
+        run: python -m pytest -v
 
       - name: Resolve release version
         id: meta

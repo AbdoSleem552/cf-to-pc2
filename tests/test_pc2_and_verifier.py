@@ -424,6 +424,17 @@ async def test_pipeline_step_wrappers_verify_outputs_with_warning_chat(
 
 
 def test_gui_includes_pc2_and_verify_pipeline_steps_when_enabled(tmp_path: Path) -> None:
+    import gc
+    import tkinter as tk
+
+    try:
+        probe = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"Tk display unavailable: {exc}")
+    probe.destroy()
+    del probe
+    gc.collect()
+
     from python_app.gui import CodeforcesDumperApp
 
     app = CodeforcesDumperApp(

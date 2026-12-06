@@ -476,6 +476,14 @@ async def test_comm_and_output_only_ai_suite_generators(tmp_path: Path) -> None:
 
 
 def test_graph_canvas_renders_all_five_problem_type_lanes(tmp_path: Path) -> None:
+    try:
+        probe = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"Tk display unavailable: {exc}")
+    probe.destroy()
+    del probe
+    gc.collect()
+
     from python_app.gui import CodeforcesDumperApp
 
     cfg_path = tmp_path / "config.json"
