@@ -24,9 +24,9 @@ from ..theme import PALETTE, STATUS_RGBA, ThemeHandles
 WorkbenchSubtab = Literal["pipeline", "statement", "scripts"]
 
 _WB_SUBTABS: tuple[tuple[WorkbenchSubtab, str], ...] = (
-    ("pipeline", "Pipeline & Steps"),
-    ("statement", "Statement & Samples"),
-    ("scripts", "Scripts & PC^2 Reports"),
+    ("pipeline", "Pipeline"),
+    ("statement", "Statement"),
+    ("scripts", "Scripts"),
 )
 
 
@@ -399,10 +399,20 @@ class WorkbenchView:
     def _embedded_graph_height(self) -> int:
         if not self._steps_expanded:
             return -max(52, round(62 * self._zoom_scale))
-        return max(310, round(415 * self._zoom_scale))
+        target = max(310, round(415 * self._zoom_scale))
+        if dpg.is_viewport_ok():
+            vh = int(dpg.get_viewport_client_height() or 0)
+            if vh > 200:
+                reserve = round(380 * self._zoom_scale)
+                target = min(target, max(round(220 * self._zoom_scale), vh - reserve))
+        return target
 
-    def apply_zoom(self, scale: float) -> None:
+    def apply_zoom(self, scale: float, *, font_global_scale: float = 1.0) -> None:
         self._zoom_scale = scale
+        icon_px = max(16, round(18 * scale))
+        for btn in (self.dock_chat_btn, self.toggle_chat_btn, self.steps_toggle_btn):
+            if dpg.does_item_exist(btn):
+                dpg.configure_item(btn, width=icon_px, height=icon_px)
         dpg.configure_item(self.left_rail, width=max(180, round(225 * scale)))
         dpg.configure_item(self.rail_list, height=-max(155, round(196 * scale)))
         dpg.configure_item(self.banner_card, height=max(50, round(60 * scale)))
@@ -413,6 +423,7 @@ class WorkbenchView:
         if not self._graph_fullscreen:
             self.graph.set_height(self._embedded_graph_height())
         self._update_center_pane_width()
+        self.graph.apply_zoom(scale, font_global_scale=font_global_scale)
         self.chat_panel.apply_zoom(scale)
 
     def set_graph_fullscreen(self, enabled: bool) -> None:
@@ -672,6 +683,8 @@ class WorkbenchView:
             default_value=f"Branch: {branch}  |  Cycles: {flow.cycle_count}",
         )
 
+        if force and not self._graph_fullscreen:
+            self.graph.set_height(self._embedded_graph_height())
         self.graph.render_flow(flow, selected_key=self.ctrl.selected_step_key)
         self._refresh_step_inspector()
 

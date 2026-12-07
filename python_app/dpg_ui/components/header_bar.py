@@ -137,10 +137,15 @@ class HeaderBar:
 
         self.refresh()
 
-    def set_zoom_scale(self, scale: float) -> None:
+    def set_zoom_scale(self, scale: float, *, display_pct: int | None = None) -> None:
         dpg.configure_item(self.root, height=max(50, round(60 * scale)))
+        icon_px = max(16, round(18 * scale))
+        for btn in (self.zoom_out_btn, self.zoom_in_btn, self.fs_btn):
+            if btn is not None and dpg.does_item_exist(btn):
+                dpg.configure_item(btn, width=icon_px, height=icon_px)
         if self.zoom_pct_btn is not None and dpg.does_item_exist(self.zoom_pct_btn):
-            dpg.configure_item(self.zoom_pct_btn, label=f"{round(scale * 100)}%")
+            pct = display_pct if display_pct is not None else round(scale * 100)
+            dpg.configure_item(self.zoom_pct_btn, label=f"{pct}%")
 
     def _on_zoom_in_clicked(self) -> None:
         if self._on_zoom_in is not None:

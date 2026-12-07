@@ -161,6 +161,8 @@ class WorkflowNodeGraph:
         self._visible_keys: set[str] = set()
 
         self._graph_zoom: float = 1.0
+        self._ui_scale: float = float(getattr(themes, "ui_scale", 1.0) or 1.0)
+        self._global_font_scale: float = 1.0
         self._pan_x: float = self._DEFAULT_PAN[0]
         self._pan_y: float = self._DEFAULT_PAN[1]
         self._viewport_size: tuple[float, float] = (820.0, float(height))
@@ -206,8 +208,8 @@ class WorkflowNodeGraph:
 
                 self.zoom_out_btn = dpg.add_image_button(
                     themes.icons["zoom_out"],
-                    width=14,
-                    height=14,
+                    width=16,
+                    height=16,
                     callback=self.graph_zoom_out,
                 )
                 dpg.bind_item_theme(self.zoom_out_btn, themes.compact_icon_btn)
@@ -224,8 +226,8 @@ class WorkflowNodeGraph:
 
                 self.zoom_in_btn = dpg.add_image_button(
                     themes.icons["zoom_in"],
-                    width=14,
-                    height=14,
+                    width=16,
+                    height=16,
                     callback=self.graph_zoom_in,
                 )
                 dpg.bind_item_theme(self.zoom_in_btn, themes.compact_icon_btn)
@@ -234,8 +236,8 @@ class WorkflowNodeGraph:
 
                 self.reset_btn = dpg.add_image_button(
                     themes.icons["reset"],
-                    width=14,
-                    height=14,
+                    width=16,
+                    height=16,
                     callback=self.reset_layout,
                 )
                 dpg.bind_item_theme(self.reset_btn, themes.compact_icon_btn)
@@ -246,8 +248,8 @@ class WorkflowNodeGraph:
 
                 self.fullscreen_btn = dpg.add_image_button(
                     themes.icons["fullscreen"],
-                    width=14,
-                    height=14,
+                    width=16,
+                    height=16,
                     callback=self._handle_toggle_fullscreen,
                 )
                 dpg.bind_item_theme(
@@ -349,15 +351,36 @@ class WorkflowNodeGraph:
                     return True
         return False
 
+    @property
+    def _effective_zoom(self) -> float:
+        return self._ui_scale * self._graph_zoom
+
+    def apply_zoom(self, scale: float, *, font_global_scale: float = 1.0) -> None:
+        """Apply overall OS DPI & studio UI zoom to graph toolbar icons, popup buttons, and nodes."""
+        self._ui_scale = max(0.75, float(scale))
+        self._global_font_scale = max(0.5, float(font_global_scale))
+        icon_px = max(14, round(16 * self._ui_scale))
+        for btn in (self.zoom_out_btn, self.zoom_in_btn, self.reset_btn, self.fullscreen_btn):
+            if dpg.does_item_exist(btn):
+                dpg.configure_item(btn, width=icon_px, height=icon_px)
+        menu_w = max(180, round(215 * self._ui_scale))
+        for mb in (self.menu_run_btn, self.menu_start_from_btn, self.menu_stop_btn):
+            if dpg.does_item_exist(mb):
+                dpg.configure_item(mb, width=menu_w)
+        self._dirty_canvas = True
+        self._sync_editor_size()
+        self._redraw_canvas()
+
     def get_node_pos(self, step_key: str) -> tuple[float, float]:
         """Return screen coordinates `(x, y)` of the node's top-left corner."""
         wx, wy = self._logical_pos.get(step_key, (0.0, 0.0))
-        return (self._pan_x + wx * self._graph_zoom, self._pan_y + wy * self._graph_zoom)
+        ez = self._effective_zoom
+        return (self._pan_x + wx * ez, self._pan_y + wy * ez)
 
     def set_node_pos(self, step_key: str, sx: float, sy: float) -> None:
         """Move an individual node via screen coordinates `(sx, sy)` and redraw cleanly."""
-        z = max(0.01, self._graph_zoom)
-        self._logical_pos[step_key] = ((sx - self._pan_x) / z, (sy - self._pan_y) / z)
+        ez = max(0.01, self._effective_zoom)
+        self._logical_pos[step_key] = ((sx - self._pan_x) / ez, (sy - self._pan_y) / ez)
         self._dirty_canvas = True
         self._sync_editor_size()
         self._redraw_canvas()
@@ -407,11 +430,13 @@ class WorkflowNodeGraph:
                 self._viewport_size[1] * 0.5,
             )
         ax, ay = anchor_screen
-        if old_z > 0.01:
-            world_ax = (ax - self._pan_x) / old_z
-            world_ay = (ay - self._pan_y) / old_z
-            self._pan_x = ax - world_ax * new_z
-            self._pan_y = ay - world_ay * new_z
+        old_ez = self._ui_scale * old_z
+        new_ez = self._ui_scale * new_z
+        if old_ez > 0.01:
+            world_ax = (ax - self._pan_x) / old_ez
+            world_ay = (ay - self._pan_y) / old_ez
+            self._pan_x = ax - world_ax * new_ez
+            self._pan_y = ay - world_ay * new_ez
         self._graph_zoom = new_z
         if dpg.does_item_exist(self.zoom_pct_btn):
             dpg.configure_item(self.zoom_pct_btn, label=f"{round(new_z * 100)}%")
@@ -472,7 +497,7 @@ class WorkflowNodeGraph:
         ly = my - ry
         if lx < 0.0 or ly < 0.0 or lx > rw or ly > rh:
             return None
-        z = self._graph_zoom
+        z = self._effective_zoom
         cw = self._CARD_W * z
         ch = self._CARD_H * z
         ordered = [k for k in self._rendered_keys if k in self._visible_keys]
@@ -676,7 +701,7 @@ class WorkflowNodeGraph:
             dy = float(my) - self._last_mouse_pos[1]
             self._last_mouse_pos = (float(mx), float(my))
             if abs(dx) >= 0.01 or abs(dy) >= 0.01:
-                z = max(0.01, self._graph_zoom)
+                z = max(0.01, self._effective_zoom)
                 wx, wy = self._logical_pos.get(self._dragged_key, (0.0, 0.0))
                 self._logical_pos[self._dragged_key] = (wx + dx / z, wy + dy / z)
                 self._dirty_canvas = True
@@ -807,7 +832,7 @@ class WorkflowNodeGraph:
             thickness=1.0,
             parent=self.grid_layer,
         )
-        z = self._graph_zoom
+        z = self._effective_zoom
         step = max(12.0, 26.0 * z)
         start_ix = math.floor(-self._pan_x / step)
         ix = start_ix
@@ -836,7 +861,7 @@ class WorkflowNodeGraph:
             return
         dpg.delete_item(self.links_layer, children_only=True)
         self._link_ids.clear()
-        z = self._graph_zoom
+        z = self._effective_zoom
         cw = self._CARD_W * z
         ch = self._CARD_H * z
         thick = max(1.2, 2.1 * z)
@@ -893,9 +918,9 @@ class WorkflowNodeGraph:
         """Select the nearest 1:1 rasterized font to eliminate bilinear downscale blur."""
         fonts = self.themes.graph_fonts or {}
         if not fonts:
-            return round(max(8.0, target_px)), None
+            return round(max(8.0, target_px / self._global_font_scale)), None
         best_sz = min(fonts.keys(), key=lambda sz: abs(sz - target_px))
-        return float(best_sz), fonts[best_sz]
+        return float(best_sz) / self._global_font_scale, fonts[best_sz]
 
     def _redraw_node(self, step: StepRecord) -> None:
         layer_id = self._node_ids.get(step.key)
@@ -905,7 +930,7 @@ class WorkflowNodeGraph:
         if step.key not in self._visible_keys:
             return
 
-        z = self._graph_zoom
+        z = self._effective_zoom
         cw = self._CARD_W * z
         ch = self._CARD_H * z
         hdr_h = float(max(16, round(25.0 * z)))
@@ -985,14 +1010,16 @@ class WorkflowNodeGraph:
 
         # Crisp 1:1 native-size title & status text snapped to integer pixels
         pad_x = max(6.0, round(9.0 * z))
-        title_px, title_font = self._pick_crisp_font(16.0 * z)
-        sub_px, sub_font = self._pick_crisp_font(14.0 * z)
+        title_target_px = 16.0 * z
+        sub_target_px = 14.0 * z
+        title_px, title_font = self._pick_crisp_font(title_target_px)
+        sub_px, sub_font = self._pick_crisp_font(sub_target_px)
         title = _SHORT_TITLES.get(step.key, step.label)
-        max_chars = max(9, int((cw - pad_x * 1.5) / max(5.0, title_px * 0.50)))
+        max_chars = max(9, int((cw - pad_x * 1.5) / max(5.0, title_target_px * 0.50)))
         if len(title) > max_chars:
             title = title[: max(1, max_chars - 2)] + ".."
         title_tid = dpg.draw_text(
-            [round(sx_i + pad_x), round(sy_i + max(2.0, (hdr_h - title_px) * 0.45))],
+            [round(sx_i + pad_x), round(sy_i + max(2.0, (hdr_h - title_target_px) * 0.45))],
             title,
             color=PALETTE["text"],
             size=title_px,
@@ -1016,7 +1043,7 @@ class WorkflowNodeGraph:
         if step.visits > 1:
             st_text = f"{st_text} x{step.visits}"
         st_tid = dpg.draw_text(
-            [round(sx_i + pad_x + dot_r * 2.5 + 4.0 * z), round(row_mid_y - sub_px * 0.52)],
+            [round(sx_i + pad_x + dot_r * 2.5 + 4.0 * z), round(row_mid_y - sub_target_px * 0.52)],
             st_text,
             color=PALETTE["accent"] if is_sel else st_col,
             size=sub_px,

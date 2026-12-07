@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -91,12 +99,127 @@ class ThemeHandles:
     node_link_style: int | str
     node_padding_styles: tuple[int | str, ...]
     icons: dict[str, int | str]
+    ui_scale: float = 1.0
+    font_scale: float = 1.0
     mono_font: int | str | None = None
     heading_font: int | str | None = None
     title_font: int | str | None = None
     small_font: int | str | None = None
     default_font: int | str | None = None
     graph_fonts: dict[int, int | str] | None = None
+
+
+def _run_probe_cmd(args: list[str]) -> str:
+    try:
+        proc = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            timeout=1.2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return proc.stdout if proc.returncode == 0 else ""
+
+
+def detect_linux_work_area() -> tuple[int, int, int, int] | None:
+    """Return `(px_w, px_h, mm_w, mm_h)` of the primary Linux monitor if queryable."""
+    if not sys.platform.startswith("linux") or not shutil.which("xrandr"):
+        return None
+    out = _run_probe_cmd(["xrandr", "--current"])
+    if not out:
+        return None
+    pattern = re.compile(
+        r"\bconnected(?:\s+primary)?\s+(\d+)x(\d+)\+\d+\+\d+[^\n]*?\s(\d+)mm\s+x\s+(\d+)mm"
+    )
+    fallback: tuple[int, int, int, int] | None = None
+    for line in out.splitlines():
+        m = pattern.search(line)
+        if not m:
+            continue
+        parsed = (int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)))
+        if " primary " in line:
+            return parsed
+        if fallback is None:
+            fallback = parsed
+    return fallback
+
+
+def detect_display_scale() -> float:
+    """Detect effective UI scale factor so Linux HiDPI matches Windows sizing cleanly."""
+    override = os.environ.get("CF_STUDIO_UI_SCALE", "").strip()
+    if override:
+        with contextlib.suppress(ValueError):
+            val = float(override)
+            if 0.75 <= val <= 3.0:
+                return round(val, 2)
+
+    if not sys.platform.startswith("linux"):
+        return 1.0
+
+    # 1) Explicit GTK / Qt environment scale overrides
+    gdk_raw = os.environ.get("GDK_SCALE", "").strip()
+    if gdk_raw:
+        with contextlib.suppress(ValueError):
+            gdk = float(gdk_raw)
+            dpi_raw = os.environ.get("GDK_DPI_SCALE", "").strip()
+            gdk_dpi = float(dpi_raw) if dpi_raw else 1.0
+            comb = gdk * gdk_dpi
+            if abs(comb - 1.0) >= 0.08:
+                return round(min(2.5, max(0.75, comb)), 2)
+
+    for qt_var in ("QT_SCALE_FACTOR", "QT_SCREEN_SCALE_FACTORS"):
+        qt_raw = os.environ.get(qt_var, "").strip()
+        if qt_raw:
+            m = re.search(r"(\d+(?:\.\d+)?)", qt_raw)
+            if m:
+                val = float(m.group(1))
+                if val >= 1.1:
+                    return round(min(2.5, val), 2)
+
+    # 2) X11 Xft.dpi resource (set by GNOME, KDE, XFCE, and XWayland)
+    if shutil.which("xrdb"):
+        xrdb_out = _run_probe_cmd(["xrdb", "-query"])
+        m_dpi = re.search(r"Xft\.dpi:\s*(\d+(?:\.\d+)?)", xrdb_out)
+        if m_dpi:
+            dpi_val = float(m_dpi.group(1))
+            if dpi_val >= 106.0:
+                return round(min(2.5, max(1.0, round((dpi_val / 96.0) * 20.0) / 20.0)), 2)
+
+    # 3) GNOME text-scaling-factor (pure Wayland or when Xft.dpi is absent/96)
+    if shutil.which("gsettings"):
+        gs = _run_probe_cmd(
+            ["gsettings", "get", "org.gnome.desktop.interface", "text-scaling-factor"]
+        ).strip()
+        with contextlib.suppress(ValueError):
+            factor = float(gs)
+            if factor >= 1.08:
+                return round(min(2.25, factor), 2)
+
+    # 4) KDE Plasma KScreen ScaleFactor
+    kde_cfg = Path.home() / ".config" / "kdeglobals"
+    if kde_cfg.is_file():
+        with contextlib.suppress(OSError):
+            for line in kde_cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.strip().startswith("ScaleFactor="):
+                    with contextlib.suppress(ValueError):
+                        val = float(line.split("=", 1)[1].strip())
+                        if val >= 1.08:
+                            return round(min(2.5, val), 2)
+
+    # 5) Physical monitor DPI / high-resolution heuristic via xrandr
+    mon = detect_linux_work_area()
+    if mon is not None:
+        px_w, px_h, mm_w, _mm_h = mon
+        if mm_w >= 150 and px_w >= 1280:
+            phys_dpi = px_w / (mm_w / 25.4)
+            if phys_dpi >= 120.0:
+                return round(min(2.25, max(1.0, round((phys_dpi / 96.0) * 4.0) / 4.0)), 2)
+        elif px_w >= 2400 and px_h >= 1350:
+            return 1.5
+
+    return 1.0
 
 
 def _make_button_theme(
@@ -128,291 +251,182 @@ def _make_button_theme(
     return theme_id
 
 
-def _rasterize_icon(rows: tuple[str, ...], fg: RGBA) -> list[float]:
-    """Convert an 18x18 ASCII mask (`#` = foreground, `.` = subtle, space = empty) into RGBA floats."""
-    h = len(rows)
-    w = len(rows[0]) if rows else 18
+_ICON_TEX_PX = 54
+
+
+def _sd_box(px: float, py: float, x0: float, y0: float, x1: float, y1: float, r: float = 0.0) -> float:
+    cx, cy = (x0 + x1) * 0.5, (y0 + y1) * 0.5
+    hx, hy = max(0.0, (x1 - x0) * 0.5 - r), max(0.0, (y1 - y0) * 0.5 - r)
+    dx = max(abs(px - cx) - hx, 0.0)
+    dy = max(abs(py - cy) - hy, 0.0)
+    inner_dx = abs(px - cx) - hx
+    inner_dy = abs(py - cy) - hy
+    return math.hypot(dx, dy) + min(max(inner_dx, inner_dy), 0.0) - r
+
+
+def _sd_seg(px: float, py: float, ax: float, ay: float, bx: float, by: float, r: float) -> float:
+    vx, vy = bx - ax, by - ay
+    wx, wy = px - ax, py - ay
+    len2 = vx * vx + vy * vy
+    t = max(0.0, min(1.0, (wx * vx + wy * vy) / len2)) if len2 > 1e-8 else 0.0
+    dx, dy = wx - t * vx, wy - t * vy
+    return math.hypot(dx, dy) - r
+
+
+def _sd_reset(px: float, py: float) -> float:
+    dx, dy = px - 9.0, py - 9.2
+    rad = math.hypot(dx, dy)
+    ang = math.degrees(math.atan2(dy, dx))  # -180..180, -45 is top-right
+    in_gap = -52.0 <= ang <= 12.0
+    d_arc = 9.0 if in_gap else abs(rad - 5.2) - 0.92
+    # Crisp round end caps on the open arc + directional arrowhead at top-right
+    c1 = math.hypot(px - (9.0 + 5.2 * math.cos(math.radians(-52.0))), py - (9.2 + 5.2 * math.sin(math.radians(-52.0)))) - 0.92
+    c2 = math.hypot(px - (9.0 + 5.2 * math.cos(math.radians(12.0))), py - (9.2 + 5.2 * math.sin(math.radians(12.0)))) - 0.92
+    tip_x, tip_y = 13.6, 6.2
+    a1 = _sd_seg(px, py, 10.6, 5.7, tip_x, tip_y, 0.85)
+    a2 = _sd_seg(px, py, 13.3, 3.0, tip_x, tip_y, 0.85)
+    return min(d_arc, c1, c2, a1, a2)
+
+
+_ICON_SDF_FUNCS: dict[str, Callable[[float, float], float]] = {
+    "fullscreen": lambda x, y: min(
+        _sd_seg(x, y, 2.8, 6.6, 2.8, 2.8, 0.9),
+        _sd_seg(x, y, 2.8, 2.8, 6.6, 2.8, 0.9),
+        _sd_seg(x, y, 11.4, 2.8, 15.2, 2.8, 0.9),
+        _sd_seg(x, y, 15.2, 2.8, 15.2, 6.6, 0.9),
+        _sd_seg(x, y, 2.8, 11.4, 2.8, 15.2, 0.9),
+        _sd_seg(x, y, 2.8, 15.2, 6.6, 15.2, 0.9),
+        _sd_seg(x, y, 11.4, 15.2, 15.2, 15.2, 0.9),
+        _sd_seg(x, y, 15.2, 15.2, 15.2, 11.4, 0.9),
+    ),
+    "exit_fullscreen": lambda x, y: min(
+        _sd_seg(x, y, 2.5, 6.2, 6.2, 6.2, 0.9),
+        _sd_seg(x, y, 6.2, 6.2, 6.2, 2.5, 0.9),
+        _sd_seg(x, y, 11.8, 2.5, 11.8, 6.2, 0.9),
+        _sd_seg(x, y, 11.8, 6.2, 15.5, 6.2, 0.9),
+        _sd_seg(x, y, 2.5, 11.8, 6.2, 11.8, 0.9),
+        _sd_seg(x, y, 6.2, 11.8, 6.2, 15.5, 0.9),
+        _sd_seg(x, y, 11.8, 15.5, 11.8, 11.8, 0.9),
+        _sd_seg(x, y, 11.8, 11.8, 15.5, 11.8, 0.9),
+    ),
+    "dock_left": lambda x, y: min(
+        abs(_sd_box(x, y, 2.2, 2.6, 15.8, 15.4, 1.3)) - 0.72,
+        _sd_seg(x, y, 6.3, 2.8, 6.3, 15.2, 0.72),
+        _sd_seg(x, y, 11.9, 6.2, 9.0, 9.0, 0.78),
+        _sd_seg(x, y, 9.0, 9.0, 11.9, 11.8, 0.78),
+    ),
+    "dock_right": lambda x, y: min(
+        abs(_sd_box(x, y, 2.2, 2.6, 15.8, 15.4, 1.3)) - 0.72,
+        _sd_seg(x, y, 11.7, 2.8, 11.7, 15.2, 0.72),
+        _sd_seg(x, y, 6.1, 6.2, 9.0, 9.0, 0.78),
+        _sd_seg(x, y, 9.0, 9.0, 6.1, 11.8, 0.78),
+    ),
+    "chevron_left": lambda x, y: min(
+        _sd_seg(x, y, 11.6, 3.8, 6.2, 9.0, 1.02),
+        _sd_seg(x, y, 6.2, 9.0, 11.6, 14.2, 1.02),
+    ),
+    "chevron_right": lambda x, y: min(
+        _sd_seg(x, y, 6.4, 3.8, 11.8, 9.0, 1.02),
+        _sd_seg(x, y, 11.8, 9.0, 6.4, 14.2, 1.02),
+    ),
+    "chevron_down": lambda x, y: min(
+        _sd_seg(x, y, 3.8, 6.4, 9.0, 11.8, 1.02),
+        _sd_seg(x, y, 9.0, 11.8, 14.2, 6.4, 1.02),
+    ),
+    "chevron_up": lambda x, y: min(
+        _sd_seg(x, y, 3.8, 11.6, 9.0, 6.2, 1.02),
+        _sd_seg(x, y, 9.0, 6.2, 14.2, 11.6, 1.02),
+    ),
+    "reset": _sd_reset,
+    "zoom_in": lambda x, y: min(
+        _sd_seg(x, y, 3.4, 9.0, 14.6, 9.0, 1.02),
+        _sd_seg(x, y, 9.0, 3.4, 9.0, 14.6, 1.02),
+    ),
+    "zoom_out": lambda x, y: _sd_seg(x, y, 3.4, 9.0, 14.6, 9.0, 1.02),
+}
+
+
+def _rasterize_sdf_icon(sdf_fn: Callable[[float, float], float], fg: RGBA, size: int = _ICON_TEX_PX) -> list[float]:
+    """Rasterize an anti-aliased vector SDF icon onto an RGBA float buffer."""
     r, g, b, a = (c / 255.0 for c in fg)
+    scale = 18.0 / float(size)
     buf: list[float] = []
-    for y in range(h):
-        line = rows[y]
-        for x in range(w):
-            ch = line[x] if x < len(line) else " "
-            if ch == "#":
-                buf.extend((r, g, b, a))
-            elif ch == "+":
-                buf.extend((r, g, b, a * 0.55))
+    for py in range(size):
+        ny = (py + 0.5) * scale
+        for px in range(size):
+            nx = (px + 0.5) * scale
+            dist = sdf_fn(nx, ny)
+            cov = max(0.0, min(1.0, 0.5 - dist * (size / 18.0) * 0.72))
+            if cov > 0.002:
+                buf.extend((r, g, b, a * cov))
             else:
                 buf.extend((0.0, 0.0, 0.0, 0.0))
     return buf
 
 
-_ICON_MASKS: dict[str, tuple[str, ...]] = {
-    "fullscreen": (
-        "                  ",
-        "  ######  ######  ",
-        "  ######  ######  ",
-        "  ##          ##  ",
-        "  ##          ##  ",
-        "  ##          ##  ",
-        "                  ",
-        "                  ",
-        "                  ",
-        "                  ",
-        "                  ",
-        "                  ",
-        "  ##          ##  ",
-        "  ##          ##  ",
-        "  ##          ##  ",
-        "  ######  ######  ",
-        "  ######  ######  ",
-        "                  ",
-    ),
-    "exit_fullscreen": (
-        "                  ",
-        "                  ",
-        "      ##  ##      ",
-        "      ##  ##      ",
-        "  ######  ######  ",
-        "  ######  ######  ",
-        "                  ",
-        "                  ",
-        "                  ",
-        "                  ",
-        "                  ",
-        "                  ",
-        "  ######  ######  ",
-        "  ######  ######  ",
-        "      ##  ##      ",
-        "      ##  ##      ",
-        "                  ",
-        "                  ",
-    ),
-    "dock_left": (
-        "                  ",
-        "  ##############  ",
-        "  ##  ##      ##  ",
-        "  ##  ##  ##  ##  ",
-        "  ##  ## ###  ##  ",
-        "  ##  #####   ##  ",
-        "  ##  ## ###  ##  ",
-        "  ##  ##  ##  ##  ",
-        "  ##  ##      ##  ",
-        "  ##  ##      ##  ",
-        "  ##  ##  ##  ##  ",
-        "  ##  ## ###  ##  ",
-        "  ##  #####   ##  ",
-        "  ##  ## ###  ##  ",
-        "  ##  ##      ##  ",
-        "  ##############  ",
-        "                  ",
-        "                  ",
-    ),
-    "dock_right": (
-        "                  ",
-        "  ##############  ",
-        "  ##      ##  ##  ",
-        "  ##  ##  ##  ##  ",
-        "  ##  ### ##  ##  ",
-        "  ##   #####  ##  ",
-        "  ##  ### ##  ##  ",
-        "  ##  ##  ##  ##  ",
-        "  ##      ##  ##  ",
-        "  ##      ##  ##  ",
-        "  ##  ##  ##  ##  ",
-        "  ##  ### ##  ##  ",
-        "  ##   #####  ##  ",
-        "  ##  ### ##  ##  ",
-        "  ##      ##  ##  ",
-        "  ##############  ",
-        "                  ",
-        "                  ",
-    ),
-    "chevron_left": (
-        "                  ",
-        "          ##      ",
-        "         ###      ",
-        "        ###       ",
-        "       ###        ",
-        "      ###         ",
-        "     ###          ",
-        "    ###           ",
-        "    ###           ",
-        "     ###          ",
-        "      ###         ",
-        "       ###        ",
-        "        ###       ",
-        "         ###      ",
-        "          ##      ",
-        "                  ",
-        "                  ",
-        "                  ",
-    ),
-    "chevron_right": (
-        "                  ",
-        "      ##          ",
-        "      ###         ",
-        "       ###        ",
-        "        ###       ",
-        "         ###      ",
-        "          ###     ",
-        "           ###    ",
-        "           ###    ",
-        "          ###     ",
-        "         ###      ",
-        "        ###       ",
-        "       ###        ",
-        "      ###         ",
-        "      ##          ",
-        "                  ",
-        "                  ",
-        "                  ",
-    ),
-    "chevron_down": (
-        "                  ",
-        "                  ",
-        "                  ",
-        "                  ",
-        "  ##          ##  ",
-        "  ###        ###  ",
-        "   ###      ###   ",
-        "    ###    ###    ",
-        "     ###  ###     ",
-        "      ######      ",
-        "       ####       ",
-        "        ##        ",
-        "                  ",
-        "                  ",
-        "                  ",
-        "                  ",
-        "                  ",
-        "                  ",
-    ),
-    "chevron_up": (
-        "                  ",
-        "                  ",
-        "                  ",
-        "                  ",
-        "        ##        ",
-        "       ####       ",
-        "      ######      ",
-        "     ###  ###     ",
-        "    ###    ###    ",
-        "   ###      ###   ",
-        "  ###        ###  ",
-        "  ##          ##  ",
-        "                  ",
-        "                  ",
-        "                  ",
-        "                  ",
-        "                  ",
-        "                  ",
-    ),
-    "reset": (
-        "                  ",
-        "        ##        ",
-        "        ##        ",
-        "     ########     ",
-        "    ##  ##  ##    ",
-        "   ##        ##   ",
-        "   ##        ##   ",
-        "   ##        ##   ",
-        "  ####  ##  ####  ",
-        "   ##        ##   ",
-        "   ##        ##   ",
-        "   ##        ##   ",
-        "    ##  ##  ##    ",
-        "     ########     ",
-        "        ##        ",
-        "        ##        ",
-        "                  ",
-        "                  ",
-    ),
-    "zoom_in": (
-        "                  ",
-        "                  ",
-        "        ##        ",
-        "        ##        ",
-        "        ##        ",
-        "        ##        ",
-        "        ##        ",
-        "        ##        ",
-        "  ##############  ",
-        "  ##############  ",
-        "        ##        ",
-        "        ##        ",
-        "        ##        ",
-        "        ##        ",
-        "        ##        ",
-        "        ##        ",
-        "                  ",
-        "                  ",
-    ),
-    "zoom_out": (
-        "                  ",
-        "                  ",
-        "                  ",
-        "                  ",
-        "                  ",
-        "                  ",
-        "                  ",
-        "                  ",
-        "  ##############  ",
-        "  ##############  ",
-        "                  ",
-        "                  ",
-        "                  ",
-        "                  ",
-        "                  ",
-        "                  ",
-        "                  ",
-        "                  ",
-    ),
-}
-
-
 def _build_studio_icons() -> dict[str, int | str]:
     icons: dict[str, int | str] = {}
     with dpg.texture_registry():
-        for name, mask in _ICON_MASKS.items():
+        for name, sdf_fn in _ICON_SDF_FUNCS.items():
             tint = (
                 PALETTE["accent"]
                 if name == "exit_fullscreen"
                 else PALETTE["text"]
             )
             icons[name] = dpg.add_static_texture(
-                width=18,
-                height=18,
-                default_value=_rasterize_icon(mask, tint),
+                width=_ICON_TEX_PX,
+                height=_ICON_TEX_PX,
+                default_value=_rasterize_sdf_icon(sdf_fn, tint, _ICON_TEX_PX),
             )
     return icons
 
 
-def _load_fonts() -> tuple[
+def _resolve_font_path(candidates: list[Path], fc_pattern: str) -> Path | None:
+    found = next((p for p in candidates if p.is_file()), None)
+    if found is not None:
+        return found
+    if shutil.which("fc-match"):
+        out = _run_probe_cmd(["fc-match", "-f", "%{file}\n", fc_pattern]).strip()
+        if out:
+            cand = Path(out.splitlines()[0].strip())
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _load_fonts(base_scale: float = 1.0) -> tuple[
     int | str | None,
     int | str | None,
     int | str | None,
     int | str | None,
     int | str | None,
     dict[int, int | str],
+    float,
 ]:
     sans_candidates = [
         Path(r"C:\Windows\Fonts\segoeui.ttf"),
         Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
         Path("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
+        Path("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
+        Path("/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf"),
+        Path("/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf"),
         Path("/usr/share/fonts/TTF/DejaVuSans.ttf"),
+        Path("/System/Library/Fonts/SFNS.ttf"),
     ]
     mono_candidates = [
         Path(r"C:\Windows\Fonts\CascadiaMono.ttf"),
         Path(r"C:\Windows\Fonts\consola.ttf"),
         Path("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"),
         Path("/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf"),
+        Path("/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf"),
+        Path("/usr/share/fonts/TTF/DejaVuSansMono.ttf"),
     ]
-    sans_path = next((p for p in sans_candidates if p.is_file()), None)
-    mono_path = next((p for p in mono_candidates if p.is_file()), None)
+    sans_path = _resolve_font_path(sans_candidates, "sans")
+    mono_path = _resolve_font_path(mono_candidates, "monospace")
     if sans_path is None and mono_path is None:
-        return None, None, None, None, None, {}
+        return None, None, None, None, None, {}, 1.0
 
+    sc = max(0.75, min(2.5, float(base_scale)))
     default_font: int | str | None = None
     heading_font: int | str | None = None
     title_font: int | str | None = None
@@ -422,28 +436,29 @@ def _load_fonts() -> tuple[
     try:
         with dpg.font_registry():
             if sans_path is not None:
-                default_font = dpg.add_font(str(sans_path), 16)
+                default_font = dpg.add_font(str(sans_path), max(10, round(16 * sc)))
                 dpg.bind_font(default_font)
-                heading_font = dpg.add_font(str(sans_path), 19)
-                title_font = dpg.add_font(str(sans_path), 22)
-                small_font = dpg.add_font(str(sans_path), 14)
-                graph_fonts = {
-                    10: dpg.add_font(str(sans_path), 10),
-                    12: dpg.add_font(str(sans_path), 12),
-                    14: small_font,
-                    16: default_font,
-                    19: heading_font,
-                    22: title_font,
-                }
+                heading_font = dpg.add_font(str(sans_path), max(12, round(19 * sc)))
+                title_font = dpg.add_font(str(sans_path), max(14, round(22 * sc)))
+                small_font = dpg.add_font(str(sans_path), max(9, round(14 * sc)))
+                for px in (10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 36):
+                    graph_fonts[px] = dpg.add_font(str(sans_path), px)
             if mono_path is not None:
-                mono_font = dpg.add_font(str(mono_path), 15)
+                mono_font = dpg.add_font(str(mono_path), max(10, round(15 * sc)))
     except Exception:  # noqa: BLE001
-        return None, None, None, None, None, {}
-    return heading_font, mono_font, title_font, small_font, default_font, graph_fonts
+        return None, None, None, None, None, {}, 1.0
+    return heading_font, mono_font, title_font, small_font, default_font, graph_fonts, sc
 
 
-def build_studio_themes(*, load_fonts: bool = True) -> ThemeHandles:
+def build_studio_themes(
+    *, load_fonts: bool = True, ui_scale: float = 1.0
+) -> ThemeHandles:
     """Create and bind the global Claude dark theme and semantic sub-themes."""
+    sc = max(0.75, min(2.5, float(ui_scale)))
+
+    def _s(px: float, *, minimum: int = 1) -> int:
+        return max(minimum, round(px * sc))
+
     (
         heading_font,
         mono_font,
@@ -451,7 +466,8 @@ def build_studio_themes(*, load_fonts: bool = True) -> ThemeHandles:
         small_font,
         default_font,
         graph_fonts,
-    ) = _load_fonts() if load_fonts else (None, None, None, None, None, {})
+        font_scale,
+    ) = _load_fonts(sc) if load_fonts else (None, None, None, None, None, {}, 1.0)
 
     with dpg.theme() as global_theme, dpg.theme_component(dpg.mvAll):
         dpg.add_theme_color(dpg.mvThemeCol_WindowBg, PALETTE["bg"], category=dpg.mvThemeCat_Core)
@@ -483,39 +499,39 @@ def build_studio_themes(*, load_fonts: bool = True) -> ThemeHandles:
         dpg.add_theme_color(dpg.mvThemeCol_PlotHistogram, PALETTE["accent"], category=dpg.mvThemeCat_Core)
         dpg.add_theme_color(dpg.mvThemeCol_ScrollbarBg, PALETTE["bg"], category=dpg.mvThemeCat_Core)
         dpg.add_theme_color(dpg.mvThemeCol_ScrollbarGrab, PALETTE["border"], category=dpg.mvThemeCat_Core)
-        dpg.add_theme_style(dpg.mvStyleVar_WindowPadding, 10, 8, category=dpg.mvThemeCat_Core)
-        dpg.add_theme_style(dpg.mvStyleVar_FramePadding, 10, 6, category=dpg.mvThemeCat_Core)
-        dpg.add_theme_style(dpg.mvStyleVar_ItemSpacing, 8, 8, category=dpg.mvThemeCat_Core)
-        dpg.add_theme_style(dpg.mvStyleVar_CellPadding, 10, 7, category=dpg.mvThemeCat_Core)
-        dpg.add_theme_style(dpg.mvStyleVar_ChildRounding, 10, category=dpg.mvThemeCat_Core)
-        dpg.add_theme_style(dpg.mvStyleVar_FrameRounding, 6, category=dpg.mvThemeCat_Core)
+        dpg.add_theme_style(dpg.mvStyleVar_WindowPadding, _s(10), _s(8), category=dpg.mvThemeCat_Core)
+        dpg.add_theme_style(dpg.mvStyleVar_FramePadding, _s(10), _s(6), category=dpg.mvThemeCat_Core)
+        dpg.add_theme_style(dpg.mvStyleVar_ItemSpacing, _s(8), _s(8), category=dpg.mvThemeCat_Core)
+        dpg.add_theme_style(dpg.mvStyleVar_CellPadding, _s(10), _s(7), category=dpg.mvThemeCat_Core)
+        dpg.add_theme_style(dpg.mvStyleVar_ChildRounding, _s(10), category=dpg.mvThemeCat_Core)
+        dpg.add_theme_style(dpg.mvStyleVar_FrameRounding, _s(6), category=dpg.mvThemeCat_Core)
         dpg.add_theme_style(dpg.mvStyleVar_FrameBorderSize, 1, category=dpg.mvThemeCat_Core)
-        dpg.add_theme_style(dpg.mvStyleVar_PopupRounding, 8, category=dpg.mvThemeCat_Core)
-        dpg.add_theme_style(dpg.mvStyleVar_TabRounding, 6, category=dpg.mvThemeCat_Core)
-        dpg.add_theme_style(dpg.mvStyleVar_ScrollbarSize, 9, category=dpg.mvThemeCat_Core)
+        dpg.add_theme_style(dpg.mvStyleVar_PopupRounding, _s(8), category=dpg.mvThemeCat_Core)
+        dpg.add_theme_style(dpg.mvStyleVar_TabRounding, _s(6), category=dpg.mvThemeCat_Core)
+        dpg.add_theme_style(dpg.mvStyleVar_ScrollbarSize, _s(9, minimum=6), category=dpg.mvThemeCat_Core)
 
     dpg.bind_theme(global_theme)
 
     with dpg.theme() as card_child, dpg.theme_component(dpg.mvChildWindow):
         dpg.add_theme_color(dpg.mvThemeCol_ChildBg, PALETTE["card"], category=dpg.mvThemeCat_Core)
         dpg.add_theme_color(dpg.mvThemeCol_Border, PALETTE["border"], category=dpg.mvThemeCat_Core)
-        dpg.add_theme_style(dpg.mvStyleVar_ChildRounding, 10, category=dpg.mvThemeCat_Core)
+        dpg.add_theme_style(dpg.mvStyleVar_ChildRounding, _s(10), category=dpg.mvThemeCat_Core)
         dpg.add_theme_style(dpg.mvStyleVar_ChildBorderSize, 1, category=dpg.mvThemeCat_Core)
-        dpg.add_theme_style(dpg.mvStyleVar_WindowPadding, 16, 13, category=dpg.mvThemeCat_Core)
+        dpg.add_theme_style(dpg.mvStyleVar_WindowPadding, _s(16), _s(13), category=dpg.mvThemeCat_Core)
 
     with dpg.theme() as subcard_child, dpg.theme_component(dpg.mvChildWindow):
         dpg.add_theme_color(dpg.mvThemeCol_ChildBg, PALETTE["subcard"], category=dpg.mvThemeCat_Core)
         dpg.add_theme_color(dpg.mvThemeCol_Border, PALETTE["border_soft"], category=dpg.mvThemeCat_Core)
-        dpg.add_theme_style(dpg.mvStyleVar_ChildRounding, 8, category=dpg.mvThemeCat_Core)
+        dpg.add_theme_style(dpg.mvStyleVar_ChildRounding, _s(8), category=dpg.mvThemeCat_Core)
         dpg.add_theme_style(dpg.mvStyleVar_ChildBorderSize, 1, category=dpg.mvThemeCat_Core)
-        dpg.add_theme_style(dpg.mvStyleVar_WindowPadding, 14, 11, category=dpg.mvThemeCat_Core)
+        dpg.add_theme_style(dpg.mvStyleVar_WindowPadding, _s(14), _s(11), category=dpg.mvThemeCat_Core)
 
     with dpg.theme() as hero_card, dpg.theme_component(dpg.mvChildWindow):
         dpg.add_theme_color(dpg.mvThemeCol_ChildBg, (36, 30, 27, 255), category=dpg.mvThemeCat_Core)
         dpg.add_theme_color(dpg.mvThemeCol_Border, PALETTE["accent_border"], category=dpg.mvThemeCat_Core)
-        dpg.add_theme_style(dpg.mvStyleVar_ChildRounding, 10, category=dpg.mvThemeCat_Core)
+        dpg.add_theme_style(dpg.mvStyleVar_ChildRounding, _s(10), category=dpg.mvThemeCat_Core)
         dpg.add_theme_style(dpg.mvStyleVar_ChildBorderSize, 1, category=dpg.mvThemeCat_Core)
-        dpg.add_theme_style(dpg.mvStyleVar_WindowPadding, 16, 12, category=dpg.mvThemeCat_Core)
+        dpg.add_theme_style(dpg.mvStyleVar_WindowPadding, _s(16), _s(12), category=dpg.mvThemeCat_Core)
 
     with dpg.theme() as transparent_child, dpg.theme_component(dpg.mvChildWindow):
         dpg.add_theme_color(dpg.mvThemeCol_ChildBg, (0, 0, 0, 0), category=dpg.mvThemeCat_Core)
@@ -525,15 +541,15 @@ def build_studio_themes(*, load_fonts: bool = True) -> ThemeHandles:
     with dpg.theme() as stage_host_theme, dpg.theme_component(dpg.mvChildWindow):
         dpg.add_theme_color(dpg.mvThemeCol_ChildBg, PALETTE["bg"], category=dpg.mvThemeCat_Core)
         dpg.add_theme_style(dpg.mvStyleVar_ChildBorderSize, 0, category=dpg.mvThemeCat_Core)
-        dpg.add_theme_style(dpg.mvStyleVar_WindowPadding, 2, 2, category=dpg.mvThemeCat_Core)
+        dpg.add_theme_style(dpg.mvStyleVar_WindowPadding, _s(2), _s(2), category=dpg.mvThemeCat_Core)
 
     with dpg.theme() as popup_window, dpg.theme_component(dpg.mvWindowAppItem):
         dpg.add_theme_color(dpg.mvThemeCol_WindowBg, PALETTE["subcard"], category=dpg.mvThemeCat_Core)
         dpg.add_theme_color(dpg.mvThemeCol_Border, PALETTE["accent_border"], category=dpg.mvThemeCat_Core)
-        dpg.add_theme_style(dpg.mvStyleVar_WindowRounding, 8, category=dpg.mvThemeCat_Core)
+        dpg.add_theme_style(dpg.mvStyleVar_WindowRounding, _s(8), category=dpg.mvThemeCat_Core)
         dpg.add_theme_style(dpg.mvStyleVar_WindowBorderSize, 1, category=dpg.mvThemeCat_Core)
-        dpg.add_theme_style(dpg.mvStyleVar_WindowPadding, 12, 10, category=dpg.mvThemeCat_Core)
-        dpg.add_theme_style(dpg.mvStyleVar_ItemSpacing, 8, 7, category=dpg.mvThemeCat_Core)
+        dpg.add_theme_style(dpg.mvStyleVar_WindowPadding, _s(12), _s(10), category=dpg.mvThemeCat_Core)
+        dpg.add_theme_style(dpg.mvStyleVar_ItemSpacing, _s(8), _s(7), category=dpg.mvThemeCat_Core)
 
     node_themes: dict[str, int | str] = {}
     node_selected_themes: dict[str, int | str] = {}
@@ -599,37 +615,39 @@ def build_studio_themes(*, load_fonts: bool = True) -> ThemeHandles:
 
     return ThemeHandles(
         global_theme=global_theme,
-        primary_btn=_make_button_theme(PALETTE["accent"], PALETTE["accent_hover"], PALETTE["accent_active"], (255, 255, 255, 255)),
-        secondary_btn=_make_button_theme(PALETTE["surface"], PALETTE["surface_hover"], (68, 68, 60, 255), border_col=PALETTE["border"]),
-        subtle_btn=_make_button_theme(PALETTE["subcard"], PALETTE["surface"], PALETTE["surface_hover"], PALETTE["muted"], pad_x=10, pad_y=5),
-        success_btn=_make_button_theme((22, 110, 78, 255), (24, 138, 96, 255), (16, 92, 65, 255), (255, 255, 255, 255)),
-        danger_btn=_make_button_theme((136, 42, 46, 255), (172, 54, 60, 255), (112, 34, 38, 255), (255, 255, 255, 255)),
-        nav_active=_make_button_theme(PALETTE["accent_tint"], (74, 48, 38, 255), PALETTE["accent_active"], PALETTE["accent"], border_col=PALETTE["accent_border"], pad_x=14, pad_y=7, rounding=8),
-        nav_idle=_make_button_theme((26, 26, 23, 255), PALETTE["surface"], PALETTE["surface_hover"], PALETTE["muted"], pad_x=14, pad_y=7, rounding=8),
-        subtab_active=_make_button_theme(PALETTE["accent_tint"], (74, 48, 38, 255), PALETTE["accent_active"], PALETTE["text"], border_col=PALETTE["accent_border"], pad_x=16, pad_y=7, rounding=8),
-        subtab_idle=_make_button_theme(PALETTE["subcard"], PALETTE["surface"], PALETTE["surface_hover"], PALETTE["muted"], border_col=PALETTE["border_soft"], pad_x=16, pad_y=7, rounding=8),
+        primary_btn=_make_button_theme(PALETTE["accent"], PALETTE["accent_hover"], PALETTE["accent_active"], (255, 255, 255, 255), pad_x=_s(12), pad_y=_s(6), rounding=_s(6)),
+        secondary_btn=_make_button_theme(PALETTE["surface"], PALETTE["surface_hover"], (68, 68, 60, 255), border_col=PALETTE["border"], pad_x=_s(12), pad_y=_s(6), rounding=_s(6)),
+        subtle_btn=_make_button_theme(PALETTE["subcard"], PALETTE["surface"], PALETTE["surface_hover"], PALETTE["muted"], pad_x=_s(10), pad_y=_s(5), rounding=_s(6)),
+        success_btn=_make_button_theme((22, 110, 78, 255), (24, 138, 96, 255), (16, 92, 65, 255), (255, 255, 255, 255), pad_x=_s(12), pad_y=_s(6), rounding=_s(6)),
+        danger_btn=_make_button_theme((136, 42, 46, 255), (172, 54, 60, 255), (112, 34, 38, 255), (255, 255, 255, 255), pad_x=_s(12), pad_y=_s(6), rounding=_s(6)),
+        nav_active=_make_button_theme(PALETTE["accent_tint"], (74, 48, 38, 255), PALETTE["accent_active"], PALETTE["accent"], border_col=PALETTE["accent_border"], pad_x=_s(14), pad_y=_s(7), rounding=_s(8)),
+        nav_idle=_make_button_theme((26, 26, 23, 255), PALETTE["surface"], PALETTE["surface_hover"], PALETTE["muted"], pad_x=_s(14), pad_y=_s(7), rounding=_s(8)),
+        subtab_active=_make_button_theme(PALETTE["accent_tint"], (74, 48, 38, 255), PALETTE["accent_active"], PALETTE["text"], border_col=PALETTE["accent_border"], pad_x=_s(13), pad_y=_s(7), rounding=_s(8)),
+        subtab_idle=_make_button_theme(PALETTE["subcard"], PALETTE["surface"], PALETTE["surface_hover"], PALETTE["muted"], border_col=PALETTE["border_soft"], pad_x=_s(13), pad_y=_s(7), rounding=_s(8)),
         card_child=card_child,
         subcard_child=subcard_child,
         hero_card=hero_card,
         transparent_child=transparent_child,
         stage_host_theme=stage_host_theme,
         popup_window=popup_window,
-        pill_on=_make_button_theme((20, 68, 50, 255), (25, 86, 62, 255), (20, 68, 50, 255), PALETTE["success"], border_col=(36, 118, 86, 255), pad_x=10, pad_y=5, rounding=12),
-        pill_off=_make_button_theme((34, 34, 30, 255), (46, 46, 41, 255), (34, 34, 30, 255), PALETTE["muted"], border_col=PALETTE["border_soft"], pad_x=10, pad_y=5, rounding=12),
+        pill_on=_make_button_theme((20, 68, 50, 255), (25, 86, 62, 255), (20, 68, 50, 255), PALETTE["success"], border_col=(36, 118, 86, 255), pad_x=_s(10), pad_y=_s(5), rounding=_s(12)),
+        pill_off=_make_button_theme((34, 34, 30, 255), (46, 46, 41, 255), (34, 34, 30, 255), PALETTE["muted"], border_col=PALETTE["border_soft"], pad_x=_s(10), pad_y=_s(5), rounding=_s(12)),
         node_themes=node_themes,
         node_selected_themes=node_selected_themes,
         node_editor_theme=node_editor_theme,
         link_next_theme=_make_link_theme((126, 122, 112, 220)),
         link_branch_theme=_make_link_theme((45, 212, 191, 235)),
         link_cycle_theme=_make_link_theme((232, 134, 102, 245)),
-        icon_btn=_make_button_theme(PALETTE["surface"], PALETTE["surface_hover"], (68, 68, 60, 255), border_col=PALETTE["border"], pad_x=6, pad_y=6, rounding=6),
-        icon_btn_active=_make_button_theme(PALETTE["accent_tint"], (74, 48, 38, 255), PALETTE["accent_active"], PALETTE["accent"], border_col=PALETTE["accent_border"], pad_x=6, pad_y=6, rounding=6),
-        compact_icon_btn=_make_button_theme(PALETTE["surface"], PALETTE["surface_hover"], (68, 68, 60, 255), border_col=PALETTE["border"], pad_x=4, pad_y=4, rounding=5),
-        compact_icon_btn_active=_make_button_theme(PALETTE["accent_tint"], (74, 48, 38, 255), PALETTE["accent_active"], PALETTE["accent"], border_col=PALETTE["accent_border"], pad_x=4, pad_y=4, rounding=5),
+        icon_btn=_make_button_theme(PALETTE["surface"], PALETTE["surface_hover"], (68, 68, 60, 255), border_col=PALETTE["border"], pad_x=_s(6), pad_y=_s(6), rounding=_s(6)),
+        icon_btn_active=_make_button_theme(PALETTE["accent_tint"], (74, 48, 38, 255), PALETTE["accent_active"], PALETTE["accent"], border_col=PALETTE["accent_border"], pad_x=_s(6), pad_y=_s(6), rounding=_s(6)),
+        compact_icon_btn=_make_button_theme(PALETTE["surface"], PALETTE["surface_hover"], (68, 68, 60, 255), border_col=PALETTE["border"], pad_x=_s(5), pad_y=_s(5), rounding=_s(5)),
+        compact_icon_btn_active=_make_button_theme(PALETTE["accent_tint"], (74, 48, 38, 255), PALETTE["accent_active"], PALETTE["accent"], border_col=PALETTE["accent_border"], pad_x=_s(5), pad_y=_s(5), rounding=_s(5)),
         node_grid_style=node_grid_style,
         node_link_style=node_link_style,
         node_padding_styles=tuple(node_padding_styles),
         icons=_build_studio_icons(),
+        ui_scale=sc,
+        font_scale=font_scale,
         mono_font=mono_font,
         heading_font=heading_font,
         title_font=title_font,

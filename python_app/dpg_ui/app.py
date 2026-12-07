@@ -12,7 +12,12 @@ import dearpygui.dearpygui as dpg
 from ..app_state import StageName, StudioController
 from ..config import BUNDLE_ROOT
 from .components import HeaderBar
-from .theme import PALETTE, build_studio_themes
+from .theme import (
+    PALETTE,
+    build_studio_themes,
+    detect_display_scale,
+    detect_linux_work_area,
+)
 from .views import ExportView, ImportView, SystemView, WorkbenchView
 
 _ACTIVE_DPG_APP: DearPyGuiStudioApp | None = None
@@ -50,7 +55,11 @@ class DearPyGuiStudioApp:
         dpg.create_context()
         _ACTIVE_DPG_APP = self
 
-        self.themes = build_studio_themes(load_fonts=not headless)
+        self._display_scale: float = 1.0 if headless else detect_display_scale()
+        self.themes = build_studio_themes(
+            load_fonts=not headless,
+            ui_scale=self._display_scale,
+        )
         self.stage_containers: dict[StageName, int | str] = {}
 
         with dpg.window(
@@ -209,26 +218,40 @@ class DearPyGuiStudioApp:
         self.system_view.refresh(force=force)
 
     @property
+    def display_scale(self) -> float:
+        return self._display_scale
+
+    @property
+    def effective_scale(self) -> float:
+        return round(self._zoom * self._display_scale, 3)
+
+    @property
     def zoom_scale(self) -> float:
         return self._zoom
 
     def set_zoom(self, scale: float, *, persist: bool = True) -> float:
         clamped = round(min(1.5, max(0.75, float(scale))), 2)
         self._zoom = clamped
+        eff_scale = round(clamped * self._display_scale, 3)
+        font_global_scale = round(
+            eff_scale / max(0.75, float(self.themes.font_scale or 1.0)), 3
+        )
         with contextlib.suppress(Exception):
-            dpg.set_global_font_scale(clamped)
-        dpg.configure_item(self.stage_host, height=-max(46, round(52 * clamped)))
-        dpg.configure_item(self.footer, height=max(40, round(46 * clamped)))
+            dpg.set_global_font_scale(font_global_scale)
+        dpg.configure_item(self.stage_host, height=-max(46, round(52 * eff_scale)))
+        dpg.configure_item(self.footer, height=max(40, round(46 * eff_scale)))
         dpg.configure_item(
             self.progress_bar,
-            width=max(160, round(210 * clamped)),
-            height=max(16, round(20 * clamped)),
+            width=max(160, round(210 * eff_scale)),
+            height=max(16, round(20 * eff_scale)),
         )
-        self.header.set_zoom_scale(clamped)
-        self.import_view.apply_zoom(clamped)
-        self.workbench_view.apply_zoom(clamped)
-        self.export_view.apply_zoom(clamped)
-        self.system_view.apply_zoom(clamped)
+        self.header.set_zoom_scale(eff_scale, display_pct=round(clamped * 100))
+        self.import_view.apply_zoom(eff_scale)
+        self.workbench_view.apply_zoom(
+            eff_scale, font_global_scale=font_global_scale
+        )
+        self.export_view.apply_zoom(eff_scale)
+        self.system_view.apply_zoom(eff_scale)
         if persist and abs(self.ctrl.config.app_zoom - clamped) >= 0.005:
             self.ctrl.config.app_zoom = clamped
             self.ctrl.persist_config()
@@ -327,6 +350,16 @@ class DearPyGuiStudioApp:
                     vp_x = int(rect.left) + max(0, (work_w - vp_w) // 2)
                     vp_y = int(rect.top) + max(0, (work_h - vp_h) // 2)
                     return vp_x, vp_y, vp_w, vp_h
+        mon = detect_linux_work_area()
+        if mon is not None:
+            work_w = max(800, mon[0])
+            work_h = max(560, mon[1])
+            sc = detect_display_scale()
+            vp_w = min(round(1440 * sc), max(800, work_w - 40))
+            vp_h = min(round(900 * sc), max(560, work_h - 48))
+            vp_x = max(0, (work_w - vp_w) // 2)
+            vp_y = max(0, (work_h - vp_h) // 2)
+            return vp_x, vp_y, vp_w, vp_h
         return 40, 40, 1360, 840
 
     def run(self) -> int:
@@ -384,6 +417,7 @@ class DearPyGuiStudioApp:
         with contextlib.suppress(Exception):
             dpg.maximize_viewport()
         dpg.set_primary_window(self.primary_window, True)
+        self.set_zoom(self._zoom, persist=False)
         try:
             while dpg.is_dearpygui_running() and not self._closed:
                 self.pump()

@@ -142,6 +142,10 @@ class AgentChatPanel:
 
     def apply_zoom(self, scale: float) -> None:
         self._zoom_scale = scale
+        icon_px = max(16, round(18 * scale))
+        for btn in (self.dock_btn, self.collapse_btn):
+            if btn is not None and dpg.does_item_exist(btn):
+                dpg.configure_item(btn, width=icon_px, height=icon_px)
         dpg.configure_item(self.feed, height=-max(90, round(108 * scale)))
         dpg.configure_item(self.input_box, height=max(44, round(54 * scale)))
         if self._last_flow is not None:

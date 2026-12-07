@@ -179,7 +179,6 @@ def test_fullscreen_docked_workspace_and_sidebar_toggles(tmp_path: Path) -> None
             app = None
         gc.collect()
 
-
 def test_all_nodes_default_on_and_persist_when_changed(tmp_path: Path) -> None:
     from python_app.dpg_ui import DearPyGuiStudioApp
 
@@ -238,7 +237,6 @@ def test_all_nodes_default_on_and_persist_when_changed(tmp_path: Path) -> None:
             app.close()
             app = None
         gc.collect()
-
     reopened: DearPyGuiStudioApp | None = DearPyGuiStudioApp(
         host="127.0.0.1",
         port=0,
@@ -321,7 +319,6 @@ def test_single_window_pages_and_modern_settings_switches(tmp_path: Path) -> Non
             app.close()
             app = None
         gc.collect()
-
 
 def test_dpg_callbacks_route_tabs_models_and_nodes_via_run_callbacks(
     tmp_path: Path,
@@ -411,7 +408,6 @@ def test_dpg_callbacks_route_tabs_models_and_nodes_via_run_callbacks(
             app.close()
             app = None
         gc.collect()
-
 
 def test_agent_chat_send_shows_user_sent_and_details_toggles(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -517,7 +513,6 @@ def test_agent_chat_send_shows_user_sent_and_details_toggles(
             app.close()
             app = None
         gc.collect()
-
 
 def test_pipeline_graph_fullscreen_focus_links_and_viewport_bounds(
     tmp_path: Path,
@@ -718,7 +713,6 @@ def test_pipeline_graph_fullscreen_focus_links_and_viewport_bounds(
             app.close()
             app = None
         gc.collect()
-
     reopened_zoom = DearPyGuiStudioApp(
         host="127.0.0.1",
         port=0,
@@ -876,7 +870,6 @@ def test_import_clean_flow_settings_workspace_and_active_model_format(
             app = None
         gc.collect()
 
-
 def test_model_test_chat_sends_custom_message_and_renders_reply(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -969,3 +962,78 @@ def test_model_test_chat_sends_custom_message_and_renders_reply(
             app = None
         gc.collect()
 
+
+def test_linux_dpi_detection_font_fallback_and_icon_scaling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    from python_app.dpg_ui import DearPyGuiStudioApp
+    from python_app.dpg_ui import theme as ui_theme
+
+    # Verify explicit UI scale override and Linux Xft.dpi / GDK_SCALE / xrandr probes
+    monkeypatch.setenv("CF_STUDIO_UI_SCALE", "1.5")
+    assert ui_theme.detect_display_scale() == 1.5
+    monkeypatch.delenv("CF_STUDIO_UI_SCALE", raising=False)
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.delenv("GDK_SCALE", raising=False)
+    monkeypatch.delenv("GDK_DPI_SCALE", raising=False)
+    monkeypatch.delenv("QT_SCALE_FACTOR", raising=False)
+    monkeypatch.delenv("QT_SCREEN_SCALE_FACTORS", raising=False)
+    monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(
+        ui_theme,
+        "_run_probe_cmd",
+        lambda args: "Xft.dpi:\t144\n" if args[0] == "xrdb" else "",
+    )
+    assert ui_theme.detect_display_scale() == 1.5
+
+    # Physical DPI fallback via xrandr (e.g. 2560x1600 14" panel at 96 Xft.dpi)
+    monkeypatch.setattr(
+        ui_theme,
+        "_run_probe_cmd",
+        lambda args: (
+            "eDP-1 connected primary 2560x1600+0+0 normal 302mm x 189mm\n"
+            if args[0] == "xrandr"
+            else ""
+        ),
+    )
+    assert ui_theme.detect_display_scale() >= 2.0
+
+    # Verify fc-match fallback when hardcoded TTF paths are absent
+    fake_ttf = tmp_path / "CustomSans.ttf"
+    fake_ttf.write_text("", encoding="utf-8")
+    monkeypatch.setattr(ui_theme, "_run_probe_cmd", lambda _args: str(fake_ttf))
+    assert ui_theme._resolve_font_path([tmp_path / "missing.ttf"], "sans") == fake_ttf
+
+    # Verify icon textures are high-res SDF (54x54) and all icon buttons scale cleanly on zoom
+    app = DearPyGuiStudioApp(
+        host="127.0.0.1",
+        port=0,
+        default_output_dir=tmp_path,
+        config_path=tmp_path / "cfg.json",
+        headless=True,
+    )
+    try:
+        for icon_tag in app.themes.icons.values():
+            cfg = dpg.get_item_configuration(icon_tag)
+            assert int(cfg["width"]) == ui_theme._ICON_TEX_PX
+            assert int(cfg["height"]) == ui_theme._ICON_TEX_PX
+
+        assert app.header.fs_btn is not None
+        w_before = int(dpg.get_item_configuration(app.header.fs_btn)["width"])
+        gw_before = int(dpg.get_item_configuration(app.workbench_view.graph.zoom_in_btn)["width"])
+        app.set_zoom(1.4, persist=False)
+        w_after = int(dpg.get_item_configuration(app.header.fs_btn)["width"])
+        gw_after = int(dpg.get_item_configuration(app.workbench_view.graph.zoom_in_btn)["width"])
+        cw_after = int(dpg.get_item_configuration(app.workbench_view.dock_chat_btn)["width"])
+
+        assert w_after > w_before
+        assert gw_after > gw_before
+        assert cw_after > w_before - 2
+        assert abs(app.workbench_view.graph._ui_scale - 1.4) < 0.01
+    finally:
+        app.close()
+        gc.collect()
