@@ -6,6 +6,7 @@ import datetime as dt
 import json
 import logging
 import re
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -82,7 +83,7 @@ class SolutionDumpConfig:
     re_count: int = 2
     languages: list[str] | None = None
     max_status_pages: int = 6
-    request_delay_s: float = 0.35
+    request_delay_s: float = 1.2
 
     def target_counts(self) -> dict[str, int]:
         return {
@@ -193,6 +194,8 @@ class SolutionFetcher:
         self.server = server
         self._contest_pool_cache: dict[tuple[str, int], list[SubmissionCandidate]] = {}
         self._contest_pool_from_api: dict[tuple[str, int], bool] = {}
+        self._request_delay_s: float = 1.2
+        self._last_request_at: float = 0.0
 
     def invalidate_contest_cache(self, contest: DetectedContest) -> None:
         """Clear any in-memory submission pool cached for `contest`."""
@@ -243,7 +246,8 @@ class SolutionFetcher:
             api_headers["Referer"] = contest_url
 
         log(f"Querying /api/contest.status for {contest.kind} #{contest.contest_id}...")
-        api_resp = await self.server.get(
+        api_resp = await self._request_with_backoff(
+            "GET",
             "/api/contest.status",
             params={
                 "contestId": str(contest.contest_id),
@@ -366,7 +370,8 @@ class SolutionFetcher:
         """Switch Codeforces status filter per verdict via `setupSubmissionFilter` POST."""
         collected: list[SubmissionCandidate] = []
         status_ref = f"{CF_BASE_URL}{status_path}"
-        init_resp = await self.server.get(
+        init_resp = await self._request_with_backoff(
+            "GET",
             status_path,
             headers={"Referer": status_ref},
             timeout_ms=20000,
@@ -449,7 +454,8 @@ class SolutionFetcher:
 
         if any_filter_ok:
             with contextlib.suppress(Exception):
-                await self.server.post(
+                await self._paced_request(
+                    "POST",
                     status_path,
                     data=_build_filter_payload("anyVerdict"),
                     headers={"Referer": status_ref},
@@ -476,7 +482,7 @@ class SolutionFetcher:
                 base_status_path if page == 1 else f"{base_status_path}/page/{page}"
             )
             log(f"Scanning HTML status page {page}: {status_path}...")
-            page_resp = await self.server.get(status_path)
+            page_resp = await self._request_with_backoff("GET", status_path)
             if not page_resp.ok or not page_resp.body:
                 break
             wall = is_cloudflare_or_login_wall(page_resp.body, page_resp.status)
@@ -518,32 +524,74 @@ class SolutionFetcher:
 
         return grouped
 
+    async def _paced_request(
+        self,
+        method: str,
+        endpoint: str,
+        *,
+        data: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        data_type: str = "auto",
+        include_csrf: bool = False,
+        timeout_ms: int = 15000,
+    ) -> ExtensionResponse:
+        if self._request_delay_s > 0 and self._last_request_at > 0:
+            elapsed = time.monotonic() - self._last_request_at
+            remaining = self._request_delay_s - elapsed
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+        try:
+            return await self.server.request(
+                endpoint,
+                method=method,
+                data=data,
+                params=params,
+                headers=headers,
+                data_type=data_type,
+                include_csrf=include_csrf,
+                timeout_ms=timeout_ms,
+            )
+        finally:
+            self._last_request_at = time.monotonic()
+
     async def _request_with_backoff(
         self,
         method: str,
         endpoint: str,
         *,
         data: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
         data_type: str = "auto",
         include_csrf: bool = False,
         timeout_ms: int = 15000,
     ) -> ExtensionResponse:
-        resp = await self.server.request(
+        resp = await self._paced_request(
+            method,
             endpoint,
-            method=method,
             data=data,
+            params=params,
             headers=headers,
             data_type=data_type,
             include_csrf=include_csrf,
             timeout_ms=timeout_ms,
         )
-        if resp.status in {429, 503}:
-            await asyncio.sleep(1.5)
-            resp = await self.server.request(
+        for backoff_s in (2.5, 5.0, 10.0):
+            if resp.status not in {429, 503}:
+                break
+            logger.warning(
+                "Codeforces returned HTTP %s on %s; waiting %.1fs before retry...",
+                resp.status,
                 endpoint,
-                method=method,
+                backoff_s,
+            )
+            await asyncio.sleep(backoff_s)
+            resp = await self._paced_request(
+                method,
+                endpoint,
                 data=data,
+                params=params,
                 headers=headers,
                 data_type=data_type,
                 include_csrf=include_csrf,
@@ -612,6 +660,7 @@ class SolutionFetcher:
         on_log: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         cfg = config or SolutionDumpConfig()
+        self._request_delay_s = max(0.0, float(cfg.request_delay_s))
 
         def log(msg: str) -> None:
             if on_log:
@@ -663,8 +712,6 @@ class SolutionFetcher:
                 if counts[bucket] >= needed:
                     break
                 source = await self.fetch_submission_source(contest.base_path, cand)
-                if cfg.request_delay_s > 0:
-                    await asyncio.sleep(cfg.request_delay_s)
                 if not is_valid_submission_source(source):
                     log(
                         f"Skipped {bucket} submission {cand.submission_id} "

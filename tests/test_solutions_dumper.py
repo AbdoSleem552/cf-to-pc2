@@ -858,3 +858,46 @@ async def test_setup_submission_filter_switches_verdicts_and_resets(tmp_path: Pa
             await asyncio.gather(worker_task, return_exceptions=True)
             await session.close()
 
+
+@pytest.mark.asyncio
+async def test_solution_fetcher_paces_requests_and_retries_429(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from python_app.models import ExtensionResponse
+
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr("python_app.solutions_dumper.asyncio.sleep", fake_sleep)
+
+    class _FakeServer:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def request(self, endpoint: str, **_kwargs: Any) -> ExtensionResponse:
+            self.calls += 1
+            if self.calls == 2:
+                return ExtensionResponse(
+                    ok=False, status=429, status_text="Too Many Requests",
+                    url=endpoint, redirected=False, headers={}, body="",
+                    body_encoding="utf-8", json=None, executed_in="test", error=None,
+                )
+            return ExtensionResponse(
+                ok=True, status=200, status_text="OK",
+                url=endpoint, redirected=False, headers={}, body="ok",
+                body_encoding="utf-8", json=None, executed_in="test", error=None,
+            )
+
+    fetcher = SolutionFetcher(_FakeServer())  # type: ignore[arg-type]
+    fetcher._request_delay_s = 1.2
+
+    r1 = await fetcher._request_with_backoff("GET", "/api/test1")
+    r2 = await fetcher._request_with_backoff("GET", "/api/test2")
+    assert r1.status == 200
+    assert r2.status == 200
+    # First request: no pre-delay; second request: ~1.2s pacing + 2.5s 429 backoff + ~1.2s pacing
+    assert any(0.5 < d <= 1.25 for d in sleeps)
+    assert 2.5 in sleeps
+
