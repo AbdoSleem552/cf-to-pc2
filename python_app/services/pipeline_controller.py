@@ -112,10 +112,10 @@ def build_pipeline_steps(cfg: PipelineRunConfig) -> list[PipelineStep]:
     steps: list[PipelineStep] = []
     pc2_path = cfg.pc2_dir
     model_ref = cfg.model_ref
-    if cfg.enable_ai_detect_type:
-        steps.append(make_detect_type_pipeline_step(model=model_ref))
     if cfg.enable_pdf_extract:
         steps.append(make_pdf_extract_pipeline_step(model=model_ref))
+    if cfg.enable_ai_detect_type:
+        steps.append(make_detect_type_pipeline_step(model=model_ref))
 
     any_scripted_branch = any(
         (

@@ -1083,6 +1083,7 @@ class StudioController:
         self,
         profile: ModelProfile,
         *,
+        prompt: str | None = None,
         on_done: Callable[[dict[str, Any]], None],
         on_fail: Callable[[Exception], None],
     ) -> None:
@@ -1099,7 +1100,9 @@ class StudioController:
             on_fail(exc)
 
         self.runtime.submit(
-            test_model_profile(profile, config_path=self.config_path),
+            test_model_profile(
+                profile, config_path=self.config_path, prompt=prompt
+            ),
             _ok,
             _err,
         )

@@ -38,6 +38,7 @@ class DearPyGuiStudioApp:
         self.headless = headless
         self._closed = False
         self._fullscreen = False
+        self._zoom: float = 1.0
         self.ctrl = StudioController(
             host=host,
             port=port,
@@ -64,7 +65,10 @@ class DearPyGuiStudioApp:
                 self.primary_window,
                 self.ctrl,
                 self.themes,
-                on_toggle_fullscreen=self.toggle_fullscreen if not headless else None,
+                on_toggle_fullscreen=self.toggle_fullscreen,
+                on_zoom_in=self.zoom_in,
+                on_zoom_out=self.zoom_out,
+                on_zoom_reset=self.reset_zoom,
             )
 
             self.body_group = dpg.add_group(parent=self.primary_window)
@@ -99,8 +103,8 @@ class DearPyGuiStudioApp:
                 border=True,
                 no_scrollbar=True,
                 no_scroll_with_mouse=True,
-            ) as footer:
-                dpg.bind_item_theme(footer, self.themes.card_child)
+            ) as self.footer:
+                dpg.bind_item_theme(self.footer, self.themes.card_child)
                 with dpg.group(horizontal=True):
                     self.progress_bar = dpg.add_progress_bar(
                         default_value=0.0, width=210, height=20, overlay="Ready"
@@ -111,6 +115,7 @@ class DearPyGuiStudioApp:
                     )
 
         self._bind_controller_events()
+        self.set_zoom(getattr(self.ctrl.config, "app_zoom", 1.0), persist=False)
         self.show_stage(self.ctrl.active_stage)
         self.refresh_all(force=True)
 
@@ -118,7 +123,7 @@ class DearPyGuiStudioApp:
         self.ctrl.subscribe("stage", lambda stage: self.show_stage(stage))
         self.ctrl.subscribe("system_subtab", lambda subtab: self._on_system_subtab(str(subtab)))
         self.ctrl.subscribe("status", lambda _p: self._on_status_changed())
-        self.ctrl.subscribe("connection", lambda _c: self.header.refresh())
+        self.ctrl.subscribe("connection", lambda _c: self._on_connection_changed())
         self.ctrl.subscribe("grabbed_url", lambda u: self.import_view.set_grabbed_url(str(u)))
         self.ctrl.subscribe("contest", lambda _c: self._refresh_contest_views())
         self.ctrl.subscribe("flows_rebuilt", lambda _f: self._refresh_contest_views())
@@ -133,11 +138,16 @@ class DearPyGuiStudioApp:
 
     def _on_status_changed(self) -> None:
         self.header.refresh()
+        self.import_view.refresh_busy_state()
         dpg.configure_item(
             self.progress_bar,
             default_value=max(0.0, min(1.0, self.ctrl.progress)),
             overlay=self.ctrl.busy_text[:28],
         )
+
+    def _on_connection_changed(self) -> None:
+        self.header.refresh()
+        self.system_view.refresh()
 
     def _refresh_contest_views(self) -> None:
         self.import_view.refresh()
@@ -149,7 +159,7 @@ class DearPyGuiStudioApp:
 
     def _on_config_changed(self) -> None:
         self.header.refresh()
-        self.import_view.sync_config()
+        self.system_view.sync_config()
         self.system_view.refresh()
 
     def _on_toast(self, payload: dict[str, Any]) -> None:
@@ -198,12 +208,48 @@ class DearPyGuiStudioApp:
         self.export_view.refresh(force=force)
         self.system_view.refresh(force=force)
 
+    @property
+    def zoom_scale(self) -> float:
+        return self._zoom
+
+    def set_zoom(self, scale: float, *, persist: bool = True) -> float:
+        clamped = round(min(1.5, max(0.75, float(scale))), 2)
+        self._zoom = clamped
+        with contextlib.suppress(Exception):
+            dpg.set_global_font_scale(clamped)
+        dpg.configure_item(self.stage_host, height=-max(46, round(52 * clamped)))
+        dpg.configure_item(self.footer, height=max(40, round(46 * clamped)))
+        dpg.configure_item(
+            self.progress_bar,
+            width=max(160, round(210 * clamped)),
+            height=max(16, round(20 * clamped)),
+        )
+        self.header.set_zoom_scale(clamped)
+        self.import_view.apply_zoom(clamped)
+        self.workbench_view.apply_zoom(clamped)
+        self.export_view.apply_zoom(clamped)
+        self.system_view.apply_zoom(clamped)
+        if persist and abs(self.ctrl.config.app_zoom - clamped) >= 0.005:
+            self.ctrl.config.app_zoom = clamped
+            self.ctrl.persist_config()
+        return clamped
+
+    def zoom_in(self) -> float:
+        return self.set_zoom(self._zoom + 0.10)
+
+    def zoom_out(self) -> float:
+        return self.set_zoom(self._zoom - 0.10)
+
+    def reset_zoom(self) -> float:
+        return self.set_zoom(1.0)
+
     def toggle_fullscreen(self) -> None:
         if self.headless:
             return
         self._fullscreen = not self._fullscreen
         with contextlib.suppress(Exception):
             dpg.toggle_viewport_fullscreen()
+        self.header.set_fullscreen_state(self._fullscreen)
 
     def pump(self) -> None:
         """Process queued background tasks and refresh live status (handy in headless tests)."""
@@ -226,6 +272,63 @@ class DearPyGuiStudioApp:
         if _ACTIVE_DPG_APP is self:
             _ACTIVE_DPG_APP = None
 
+    def _on_zoom_shortcut(self, direction: int) -> None:
+        if not (
+            dpg.is_key_down(dpg.mvKey_LControl) or dpg.is_key_down(dpg.mvKey_RControl)
+        ):
+            return
+        if direction > 0:
+            self.zoom_in()
+        elif direction < 0:
+            self.zoom_out()
+        else:
+            self.reset_zoom()
+
+    def _on_ctrl_wheel(self, _sender: int | str, app_data: Any) -> None:
+        if not (
+            dpg.is_key_down(dpg.mvKey_LControl) or dpg.is_key_down(dpg.mvKey_RControl)
+        ):
+            return
+        delta = float(app_data or 0.0)
+        if delta > 0:
+            self.zoom_in()
+        elif delta < 0:
+            self.zoom_out()
+
+    def _on_escape_key(self) -> None:
+        if self.workbench_view.is_graph_fullscreen:
+            self.workbench_view.set_graph_fullscreen(False)
+
+    @staticmethod
+    def _compute_viewport_bounds() -> tuple[int, int, int, int]:
+        """Return `(x, y, width, height)` fitting safely inside the primary work area."""
+        if os.name == "nt":
+            with contextlib.suppress(Exception):
+                import ctypes
+                import ctypes.wintypes
+
+                class _Rect(ctypes.Structure):
+                    _fields_ = [
+                        ("left", ctypes.wintypes.LONG),
+                        ("top", ctypes.wintypes.LONG),
+                        ("right", ctypes.wintypes.LONG),
+                        ("bottom", ctypes.wintypes.LONG),
+                    ]
+
+                rect = _Rect()
+                user32 = getattr(getattr(ctypes, "windll", None), "user32", None)
+                if user32 is not None and user32.SystemParametersInfoW(
+                    0x0030, 0, ctypes.byref(rect), 0
+                ):
+                    work_w = max(800, int(rect.right - rect.left))
+                    work_h = max(560, int(rect.bottom - rect.top))
+                    vp_w = min(1440, max(800, work_w - 40))
+                    vp_h = min(900, max(560, work_h - 48))
+                    vp_x = int(rect.left) + max(0, (work_w - vp_w) // 2)
+                    vp_y = int(rect.top) + max(0, (work_h - vp_h) // 2)
+                    return vp_x, vp_y, vp_w, vp_h
+        return 40, 40, 1360, 840
+
     def run(self) -> int:
         if self.headless:
             return 0
@@ -239,12 +342,15 @@ class DearPyGuiStudioApp:
                         "cf_to_pc2.studio.app"
                     )
 
+        vp_x, vp_y, vp_w, vp_h = self._compute_viewport_bounds()
         dpg.create_viewport(
             title="CF -> PC^2 Studio",
-            width=1440,
-            height=900,
-            min_width=960,
-            min_height=620,
+            x_pos=vp_x,
+            y_pos=vp_y,
+            width=vp_w,
+            height=vp_h,
+            min_width=min(960, vp_w),
+            min_height=min(620, vp_h),
         )
         ico_path = BUNDLE_ROOT / "assets" / "app_icon.ico"
         if os.name == "nt" and ico_path.is_file():
@@ -256,9 +362,27 @@ class DearPyGuiStudioApp:
             dpg.add_key_press_handler(
                 dpg.mvKey_F11, callback=lambda: self.toggle_fullscreen()
             )
+            dpg.add_key_press_handler(
+                dpg.mvKey_Escape, callback=lambda: self._on_escape_key()
+            )
+            for plus_key in (dpg.mvKey_Plus, dpg.mvKey_Add):
+                dpg.add_key_press_handler(
+                    plus_key, callback=lambda: self._on_zoom_shortcut(1)
+                )
+            for minus_key in (dpg.mvKey_Minus, dpg.mvKey_Subtract):
+                dpg.add_key_press_handler(
+                    minus_key, callback=lambda: self._on_zoom_shortcut(-1)
+                )
+            for zero_key in (dpg.mvKey_0, dpg.mvKey_NumPad0):
+                dpg.add_key_press_handler(
+                    zero_key, callback=lambda: self._on_zoom_shortcut(0)
+                )
+            dpg.add_mouse_wheel_handler(callback=self._on_ctrl_wheel)
 
         dpg.setup_dearpygui()
-        dpg.show_viewport(maximized=True)
+        dpg.show_viewport()
+        with contextlib.suppress(Exception):
+            dpg.maximize_viewport()
         dpg.set_primary_window(self.primary_window, True)
         try:
             while dpg.is_dearpygui_running() and not self._closed:

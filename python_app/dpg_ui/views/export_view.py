@@ -31,7 +31,8 @@ class ExportView:
 
         with dpg.group(parent=parent) as self.root, dpg.group(horizontal=True):
             # Left: Problem DB Library
-            with dpg.child_window(width=-555, border=True) as left_card:
+            with dpg.child_window(width=-555, border=True) as self.left_card:
+                left_card = self.left_card
                 dpg.bind_item_theme(left_card, themes.card_child)
                 with dpg.group(horizontal=True):
                     lh = dpg.add_text("3A. Saved Problem Library", color=PALETTE["text"])
@@ -86,7 +87,8 @@ class ExportView:
                 dpg.add_table_column(parent=self.db_table, label="Actions", init_width_or_weight=0.20)
 
             # Right: Multi-Problem Contest Builder & PC^2 Judge
-            with dpg.child_window(width=545, border=True) as right_card:
+            with dpg.child_window(width=545, border=True) as self.right_card:
+                right_card = self.right_card
                 dpg.bind_item_theme(right_card, themes.card_child)
                 rh = dpg.add_text("3B. PC^2 Contest Builder & Export", color=PALETTE["text"])
                 if themes.heading_font is not None:
@@ -94,7 +96,8 @@ class ExportView:
 
                 with dpg.child_window(
                     height=222, border=True, no_scroll_with_mouse=True
-                ) as meta_box:
+                ) as self.meta_box:
+                    meta_box = self.meta_box
                     dpg.bind_item_theme(meta_box, themes.subcard_child)
                     with dpg.table(
                         header_row=False,
@@ -204,6 +207,13 @@ class ExportView:
                     color=PALETTE["muted"],
                     wrap=505,
                 )
+
+    def apply_zoom(self, scale: float) -> None:
+        right_w = max(430, round(545 * scale))
+        dpg.configure_item(self.right_card, width=right_w)
+        dpg.configure_item(self.left_card, width=-(right_w + 10))
+        dpg.configure_item(self.meta_box, height=max(185, round(222 * scale)))
+        dpg.configure_item(self.sel_table, height=-max(76, round(92 * scale)))
 
     def _save_loaded_contest(self) -> None:
         self.ctrl.save_contest_to_db(use_selected_only=False)

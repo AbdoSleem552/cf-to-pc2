@@ -22,8 +22,8 @@ _NODE_COLUMNS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     (
         "AI Preparation & Tests",
         (
-            ("enable_ai_detect_type", "Detect Problem Type (AI)"),
             ("enable_pdf_extract", "Extract PDF Statement (AI)"),
+            ("enable_ai_detect_type", "Detect Problem Type (AI)"),
             ("enable_ai_generate_tests", "Generate Standard Tests (AI)"),
             ("enable_dump_solutions", "Dump CF Solutions (AC/WA/TLE/RE)"),
         ),
@@ -55,6 +55,14 @@ _BACKEND_COLORS: dict[str, tuple[int, int, int, int]] = {
     "genai_live": PALETTE["purple"],
     "genai_standard": PALETTE["accent"],
     "openai_compatible": PALETTE["warn"],
+}
+
+_BACKEND_LABELS: dict[str, str] = {
+    "gemini_web": "Gemini Web",
+    "antigravity": "Antigravity IDE",
+    "genai_live": "Gemini Live WS",
+    "genai_standard": "Interactions API",
+    "openai_compatible": "OpenAI HTTP",
 }
 
 _PROTOCOL_FILTERS: tuple[tuple[str, str], ...] = (
@@ -90,13 +98,20 @@ class SystemView:
         self._filter_btns: dict[str, int | str] = {}
         self._protocol_filter: str = "all"
         self.active_subtab: SystemSubtab = "models"
+        self._zoom_scale: float = 1.0
+        self._test_chat_prof: ModelProfile | None = None
+        self._test_chat_messages: list[dict[str, str]] = []
+        self._test_chat_pending: bool = False
         self._models_sig: tuple[object, ...] = ()
+        self._synced_output_dir: str = self.ctrl.serialize_output_dir()
+        self._synced_pc2_dir: str = self.ctrl.config.pc2_dir
 
         with dpg.group(parent=parent) as self.root:
             # Top Modern Sub-Navigation Pill Strip
             with dpg.child_window(
                 height=52, border=True, no_scrollbar=True, no_scroll_with_mouse=True
-            ) as subnav:
+            ) as self.subnav:
+                subnav = self.subnav
                 dpg.bind_item_theme(subnav, themes.subcard_child)
                 with dpg.group(horizontal=True):
                     for tab_key, label in _SUBTABS:
@@ -120,11 +135,12 @@ class SystemView:
 
                 # Active Model Hero Showcase Card
                 with dpg.child_window(
-                    height=84,
+                    height=86,
                     border=True,
                     no_scrollbar=True,
                     no_scroll_with_mouse=True,
-                ) as hero:
+                ) as self.hero:
+                    hero = self.hero
                     dpg.bind_item_theme(hero, themes.hero_card)
                     with dpg.table(
                         header_row=False,
@@ -134,25 +150,53 @@ class SystemView:
                         borders_innerV=False,
                         borders_outerV=False,
                     ):
-                        dpg.add_table_column(init_width_or_weight=0.72)
-                        dpg.add_table_column(init_width_or_weight=0.28)
+                        dpg.add_table_column(init_width_or_weight=1.0)
+                        dpg.add_table_column(width_fixed=True)
                         with dpg.table_row():
                             with dpg.group():
-                                dpg.add_text("ACTIVE DEFAULT MODEL", color=PALETTE["accent"])
                                 with dpg.group(horizontal=True):
+                                    hdr_badge = dpg.add_text(
+                                        "ACTIVE MODEL", color=PALETTE["accent"]
+                                    )
+                                    if themes.small_font is not None:
+                                        dpg.bind_item_font(hdr_badge, themes.small_font)
+                                    dpg.add_text("|", color=PALETTE["border"])
                                     self.hero_name_txt = dpg.add_text(
                                         "Gemini Web (Browser Tab)", color=PALETTE["text"]
                                     )
                                     if themes.heading_font is not None:
-                                        dpg.bind_item_font(self.hero_name_txt, themes.heading_font)
-                                    dpg.add_spacer(width=10)
-                                    self.hero_proto_txt = dpg.add_text(
-                                        "[gemini_web]", color=PALETTE["teal"]
+                                        dpg.bind_item_font(
+                                            self.hero_name_txt, themes.heading_font
+                                        )
+                                    dpg.add_spacer(width=8)
+                                    self.hero_status_txt = dpg.add_text(
+                                        "READY", color=PALETTE["success"]
                                     )
-                                    dpg.add_spacer(width=10)
+                                    if themes.small_font is not None:
+                                        dpg.bind_item_font(
+                                            self.hero_status_txt, themes.small_font
+                                        )
+
+                                with dpg.group(horizontal=True):
+                                    dpg.add_text("ID:", color=PALETTE["subtle"])
+                                    self.hero_model_id_txt = dpg.add_text(
+                                        "gemini-web", color=PALETTE["text"]
+                                    )
+                                    if themes.mono_font is not None:
+                                        dpg.bind_item_font(
+                                            self.hero_model_id_txt, themes.mono_font
+                                        )
+                                    dpg.add_text("|", color=PALETTE["border"])
+                                    dpg.add_text("Protocol:", color=PALETTE["subtle"])
+                                    self.hero_proto_txt = dpg.add_text(
+                                        "Gemini Web (gemini_web)", color=PALETTE["teal"]
+                                    )
+                                    dpg.add_text("|", color=PALETTE["border"])
+                                    dpg.add_text("Route:", color=PALETTE["subtle"])
                                     self.hero_hint_txt = dpg.add_text(
                                         "Zero-key Chrome session", color=PALETTE["muted"]
                                     )
+
                             with dpg.group(horizontal=True):
                                 test_act_btn = dpg.add_button(
                                     label="Test Active Model",
@@ -168,7 +212,8 @@ class SystemView:
                 # Main Split: Models Catalog (Left) + Studio Editor (Right)
                 with dpg.group(horizontal=True):
                     # Configured Models Card
-                    with dpg.child_window(width=-475, border=True) as list_card:
+                    with dpg.child_window(width=-475, border=True) as self.list_card:
+                        list_card = self.list_card
                         dpg.bind_item_theme(list_card, themes.card_child)
                         with dpg.group(horizontal=True):
                             lh = dpg.add_text("Configured Model Profiles", color=PALETTE["text"])
@@ -210,7 +255,8 @@ class SystemView:
                         dpg.add_table_column(parent=self.models_table, label="Actions", init_width_or_weight=0.20)
 
                     # Add / Edit Model Studio Card
-                    with dpg.child_window(width=465, border=True) as form_card:
+                    with dpg.child_window(width=465, border=True) as self.form_card:
+                        form_card = self.form_card
                         dpg.bind_item_theme(form_card, themes.card_child)
                         with dpg.group(horizontal=True):
                             fh = dpg.add_text("Model Profile Studio", color=PALETTE["text"])
@@ -351,7 +397,8 @@ class SystemView:
                 # Sticky Top Action Header Card
                 with dpg.child_window(
                     height=58, border=True, no_scrollbar=True, no_scroll_with_mouse=True
-                ) as set_hdr:
+                ) as self.set_hdr:
+                    set_hdr = self.set_hdr
                     dpg.bind_item_theme(set_hdr, themes.card_child)
                     with dpg.table(
                         header_row=False,
@@ -361,8 +408,8 @@ class SystemView:
                         borders_innerV=False,
                         borders_outerV=False,
                     ):
-                        dpg.add_table_column(init_width_or_weight=0.70)
-                        dpg.add_table_column(init_width_or_weight=0.30)
+                        dpg.add_table_column(init_width_or_weight=1.0)
+                        dpg.add_table_column(width_fixed=True)
                         with dpg.table_row():
                             with dpg.group(horizontal=True):
                                 sh = dpg.add_text(
@@ -382,9 +429,114 @@ class SystemView:
                                 )
                                 dpg.bind_item_theme(save_all_btn, themes.primary_btn)
 
-                # Scrollable 2-Column Dashboard Grid
+                # Scrollable Settings Dashboard
                 with dpg.child_window(border=False) as set_scroll:
                     dpg.bind_item_theme(set_scroll, themes.transparent_child)
+
+                    # Full-Width Top Card: Workspace Directory & Dump Files
+                    with dpg.child_window(
+                        height=154,
+                        border=True,
+                        no_scrollbar=True,
+                        no_scroll_with_mouse=True,
+                    ) as self.c_ws:
+                        dpg.bind_item_theme(self.c_ws, themes.card_child)
+                        with dpg.group(horizontal=True):
+                            wsh = dpg.add_text(
+                                "Workspace Directory & Dump Files",
+                                color=PALETTE["teal"],
+                            )
+                            if themes.heading_font is not None:
+                                dpg.bind_item_font(wsh, themes.heading_font)
+                            dpg.add_spacer(width=14)
+                            dpg.add_text(
+                                "Folder for downloaded contests and saved file / cache options.",
+                                color=PALETTE["muted"],
+                            )
+
+                        with dpg.table(
+                            header_row=False,
+                            policy=dpg.mvTable_SizingStretchProp,
+                            borders_innerH=False,
+                            borders_outerH=False,
+                            borders_innerV=False,
+                            borders_outerV=False,
+                        ):
+                            dpg.add_table_column(width_fixed=True)
+                            dpg.add_table_column(init_width_or_weight=1.0)
+                            dpg.add_table_column(width_fixed=True)
+                            with dpg.table_row():
+                                dpg.add_text("Workspace Dir:", color=PALETTE["muted"])
+                                self.cfg_output_dir = dpg.add_input_text(
+                                    default_value=self.ctrl.serialize_output_dir(),
+                                    on_enter=True,
+                                    callback=self._apply_output_dir,
+                                    width=-1,
+                                )
+                                with dpg.group(horizontal=True):
+                                    apply_out_btn = dpg.add_button(
+                                        label="Set Dir",
+                                        callback=self._apply_output_dir,
+                                    )
+                                    dpg.bind_item_theme(
+                                        apply_out_btn, themes.secondary_btn
+                                    )
+                                    open_out_btn = dpg.add_button(
+                                        label="Open Folder",
+                                        callback=self._open_configured_output_dir,
+                                    )
+                                    dpg.bind_item_theme(
+                                        open_out_btn, themes.secondary_btn
+                                    )
+
+                        dpg.add_separator()
+                        with dpg.table(
+                            header_row=False,
+                            policy=dpg.mvTable_SizingStretchSame,
+                            borders_innerH=False,
+                            borders_outerH=False,
+                            borders_innerV=False,
+                            borders_outerV=False,
+                        ):
+                            for _ in range(6):
+                                dpg.add_table_column()
+                            with dpg.table_row():
+                                self.opt_html = dpg.add_checkbox(
+                                    label="HTML",
+                                    default_value=self.ctrl.config.save_html,
+                                    user_data="save_html",
+                                    callback=self._on_opt_changed,
+                                )
+                                self.opt_md = dpg.add_checkbox(
+                                    label="Markdown",
+                                    default_value=self.ctrl.config.save_markdown,
+                                    user_data="save_markdown",
+                                    callback=self._on_opt_changed,
+                                )
+                                self.opt_samples = dpg.add_checkbox(
+                                    label="Samples",
+                                    default_value=self.ctrl.config.save_samples,
+                                    user_data="save_samples",
+                                    callback=self._on_opt_changed,
+                                )
+                                self.opt_attach = dpg.add_checkbox(
+                                    label="Attachments",
+                                    default_value=self.ctrl.config.download_attachments,
+                                    user_data="download_attachments",
+                                    callback=self._on_opt_changed,
+                                )
+                                self.opt_img = dpg.add_checkbox(
+                                    label="Images",
+                                    default_value=self.ctrl.config.download_images,
+                                    user_data="download_images",
+                                    callback=self._on_opt_changed,
+                                )
+                                self.opt_cache = dpg.add_checkbox(
+                                    label="Step Cache",
+                                    default_value=self.ctrl.config.use_cache,
+                                    user_data="use_cache",
+                                    callback=self._on_opt_changed,
+                                )
 
                     with dpg.table(
                         header_row=False,
@@ -399,32 +551,148 @@ class SystemView:
                         with dpg.table_row():
                             # LEFT COLUMN CARDS
                             with dpg.group():
-                                # Card 1: AI Credentials & Retry Policy
+                                # Card 1: AI Credentials, Active Model Summary & Retry Policy
                                 with dpg.child_window(
-                                    height=258, border=True
-                                ) as c_ai:
+                                    height=386, border=True
+                                ) as self.c_ai:
+                                    c_ai = self.c_ai
                                     dpg.bind_item_theme(c_ai, themes.card_child)
-                                    h1 = dpg.add_text(
-                                        "AI Credentials & Retry Policy", color=PALETTE["accent"]
-                                    )
-                                    if themes.heading_font is not None:
-                                        dpg.bind_item_font(h1, themes.heading_font)
+                                    with dpg.table(
+                                        header_row=False,
+                                        policy=dpg.mvTable_SizingStretchProp,
+                                        borders_innerH=False,
+                                        borders_outerH=False,
+                                        borders_innerV=False,
+                                        borders_outerV=False,
+                                    ):
+                                        dpg.add_table_column(init_width_or_weight=1.0)
+                                        dpg.add_table_column(width_fixed=True)
+                                        with dpg.table_row():
+                                            h1 = dpg.add_text(
+                                                "AI Credentials & Retry Policy",
+                                                color=PALETTE["accent"],
+                                            )
+                                            if themes.heading_font is not None:
+                                                dpg.bind_item_font(
+                                                    h1, themes.heading_font
+                                                )
+                                            m_btn = dpg.add_button(
+                                                label="Manage Models ->",
+                                                callback=self._open_models_subtab,
+                                            )
+                                            dpg.bind_item_theme(
+                                                m_btn, themes.subtle_btn
+                                            )
+
+                                    # Styled Active Model Showcase Box inside Settings
+                                    with dpg.child_window(
+                                        height=84,
+                                        border=True,
+                                        no_scrollbar=True,
+                                        no_scroll_with_mouse=True,
+                                    ) as self.settings_active_box:
+                                        dpg.bind_item_theme(
+                                            self.settings_active_box, themes.hero_card
+                                        )
+                                        with dpg.table(
+                                            header_row=False,
+                                            policy=dpg.mvTable_SizingStretchProp,
+                                            borders_innerH=False,
+                                            borders_outerH=False,
+                                            borders_innerV=False,
+                                            borders_outerV=False,
+                                        ):
+                                            dpg.add_table_column(init_width_or_weight=1.0)
+                                            dpg.add_table_column(width_fixed=True)
+                                            with dpg.table_row():
+                                                with dpg.group():
+                                                    with dpg.group(horizontal=True):
+                                                        s_badge = dpg.add_text(
+                                                            "ACTIVE MODEL",
+                                                            color=PALETTE["accent"],
+                                                        )
+                                                        if themes.small_font is not None:
+                                                            dpg.bind_item_font(
+                                                                s_badge, themes.small_font
+                                                            )
+                                                        dpg.add_text("|", color=PALETTE["border"])
+                                                        self.settings_active_name_txt = dpg.add_text(
+                                                            "Gemini Web (Browser Tab)",
+                                                            color=PALETTE["text"],
+                                                        )
+                                                        if themes.heading_font is not None:
+                                                            dpg.bind_item_font(
+                                                                self.settings_active_name_txt,
+                                                                themes.heading_font,
+                                                            )
+                                                        dpg.add_spacer(width=6)
+                                                        self.settings_active_status_txt = dpg.add_text(
+                                                            "READY",
+                                                            color=PALETTE["success"],
+                                                        )
+                                                        if themes.small_font is not None:
+                                                            dpg.bind_item_font(
+                                                                self.settings_active_status_txt,
+                                                                themes.small_font,
+                                                            )
+
+                                                    with dpg.group(horizontal=True):
+                                                        dpg.add_text("ID:", color=PALETTE["subtle"])
+                                                        self.settings_active_model_txt = dpg.add_text(
+                                                            "gemini-web",
+                                                            color=PALETTE["text"],
+                                                        )
+                                                        if themes.mono_font is not None:
+                                                            dpg.bind_item_font(
+                                                                self.settings_active_model_txt,
+                                                                themes.mono_font,
+                                                            )
+                                                        dpg.add_text("|", color=PALETTE["border"])
+                                                        dpg.add_text("Protocol:", color=PALETTE["subtle"])
+                                                        self.settings_active_proto_txt = dpg.add_text(
+                                                            "Gemini Web",
+                                                            color=PALETTE["teal"],
+                                                        )
+                                                        dpg.add_text("|", color=PALETTE["border"])
+                                                        self.settings_active_route_txt = dpg.add_text(
+                                                            "Zero-key Chrome session",
+                                                            color=PALETTE["muted"],
+                                                        )
+
+                                                test_set_btn = dpg.add_button(
+                                                    label="Test Chat",
+                                                    callback=self._test_active_model,
+                                                )
+                                                dpg.bind_item_theme(
+                                                    test_set_btn, themes.success_btn
+                                                )
+
                                     dpg.add_text(
                                         "Global Gemini API key (unused for Gemini Web / Antigravity) and retry backoff.",
                                         color=PALETTE["muted"],
                                     )
                                     dpg.add_text("Global Gemini API Key", color=PALETTE["muted"])
-                                    with dpg.group(horizontal=True):
-                                        self.cfg_api_key = dpg.add_input_text(
-                                            default_value=self.ctrl.config.gemini_api_key,
-                                            password=True,
-                                            width=-72,
-                                        )
-                                        dpg.add_checkbox(
-                                            label="Show",
-                                            default_value=False,
-                                            callback=self._on_toggle_global_key_vis,
-                                        )
+                                    with dpg.table(
+                                        header_row=False,
+                                        policy=dpg.mvTable_SizingStretchProp,
+                                        borders_innerH=False,
+                                        borders_outerH=False,
+                                        borders_innerV=False,
+                                        borders_outerV=False,
+                                    ):
+                                        dpg.add_table_column(init_width_or_weight=1.0)
+                                        dpg.add_table_column(width_fixed=True)
+                                        with dpg.table_row():
+                                            self.cfg_api_key = dpg.add_input_text(
+                                                default_value=self.ctrl.config.gemini_api_key,
+                                                password=True,
+                                                width=-1,
+                                            )
+                                            dpg.add_checkbox(
+                                                label="Show",
+                                                default_value=False,
+                                                callback=self._on_toggle_global_key_vis,
+                                            )
 
                                     with dpg.table(
                                         header_row=False,
@@ -466,8 +734,9 @@ class SystemView:
 
                                 # Card 2: Codeforces Solutions Dumper & Anti-Block Rate Limit
                                 with dpg.child_window(
-                                    height=258, border=True
-                                ) as c_cf:
+                                    height=276, border=True
+                                ) as self.c_cf:
+                                    c_cf = self.c_cf
                                     dpg.bind_item_theme(c_cf, themes.card_child)
                                     h2 = dpg.add_text(
                                         "Codeforces Solutions & Anti-Block Pacing",
@@ -544,19 +813,20 @@ class SystemView:
 
                             # RIGHT COLUMN CARDS
                             with dpg.group():
-                                # Card 3: Extension Bridge & Workspace
+                                # Card 3: Chrome Extension Bridge
                                 with dpg.child_window(
-                                    height=258, border=True
-                                ) as c_br:
+                                    height=386, border=True
+                                ) as self.c_br:
+                                    c_br = self.c_br
                                     dpg.bind_item_theme(c_br, themes.card_child)
                                     h3 = dpg.add_text(
-                                        "Chrome Extension Bridge & Workspace",
+                                        "Chrome Extension Bridge",
                                         color=PALETTE["blue"],
                                     )
                                     if themes.heading_font is not None:
                                         dpg.bind_item_font(h3, themes.heading_font)
                                     dpg.add_text(
-                                        "Local WebSocket endpoint and workspace folder where contest dumps are stored.",
+                                        "Local WebSocket server connecting the Chrome extension for authenticated Codeforces fetches.",
                                         color=PALETTE["muted"],
                                     )
                                     with dpg.table(
@@ -585,22 +855,20 @@ class SystemView:
                                                     width=-1,
                                                 )
 
-                                    dpg.add_text("Default Output Directory", color=PALETTE["muted"])
-                                    with dpg.group(horizontal=True):
-                                        self.cfg_output_dir = dpg.add_input_text(
-                                            default_value=self.ctrl.config.output_dir,
-                                            width=-116,
-                                        )
-                                        open_out_btn = dpg.add_button(
-                                            label="Open Folder",
-                                            callback=self._open_configured_output_dir,
-                                        )
-                                        dpg.bind_item_theme(open_out_btn, themes.secondary_btn)
+                                    dpg.add_separator()
+                                    self.bridge_endpoint_txt = dpg.add_text(
+                                        "", color=PALETTE["text"]
+                                    )
+                                    dpg.add_text(
+                                        "Restart the desktop studio if you change Host or Port.",
+                                        color=PALETTE["muted"],
+                                    )
 
                                 # Card 4: PC^2 Judge Engine & Repair Bounds
                                 with dpg.child_window(
-                                    height=258, border=True
-                                ) as c_pc2:
+                                    height=276, border=True
+                                ) as self.c_pc2:
+                                    c_pc2 = self.c_pc2
                                     dpg.bind_item_theme(c_pc2, themes.card_child)
                                     h4 = dpg.add_text(
                                         "PC^2 Judge Engine & Auto-Repair",
@@ -613,16 +881,28 @@ class SystemView:
                                         color=PALETTE["muted"],
                                     )
                                     dpg.add_text("PC^2 Directory", color=PALETTE["muted"])
-                                    with dpg.group(horizontal=True):
-                                        self.cfg_pc2_dir = dpg.add_input_text(
-                                            default_value=self.ctrl.config.pc2_dir,
-                                            width=-92,
-                                        )
-                                        open_pc2_btn = dpg.add_button(
-                                            label="Open Dir",
-                                            callback=self._open_pc2_dir,
-                                        )
-                                        dpg.bind_item_theme(open_pc2_btn, themes.secondary_btn)
+                                    with dpg.table(
+                                        header_row=False,
+                                        policy=dpg.mvTable_SizingStretchProp,
+                                        borders_innerH=False,
+                                        borders_outerH=False,
+                                        borders_innerV=False,
+                                        borders_outerV=False,
+                                    ):
+                                        dpg.add_table_column(init_width_or_weight=1.0)
+                                        dpg.add_table_column(width_fixed=True)
+                                        with dpg.table_row():
+                                            self.cfg_pc2_dir = dpg.add_input_text(
+                                                default_value=self.ctrl.config.pc2_dir,
+                                                width=-1,
+                                            )
+                                            open_pc2_btn = dpg.add_button(
+                                                label="Open Dir",
+                                                callback=self._open_pc2_dir,
+                                            )
+                                            dpg.bind_item_theme(
+                                                open_pc2_btn, themes.secondary_btn
+                                            )
 
                                     with dpg.table(
                                         header_row=False,
@@ -657,7 +937,8 @@ class SystemView:
                     # Full-Width Bottom Card: Categorized Workflow Pipeline Nodes
                     with dpg.child_window(
                         height=282, border=True
-                    ) as c_nodes:
+                    ) as self.c_nodes:
+                        c_nodes = self.c_nodes
                         dpg.bind_item_theme(c_nodes, themes.card_child)
                         with dpg.group(horizontal=True):
                             nh = dpg.add_text(
@@ -706,8 +987,133 @@ class SystemView:
                                             )
                                             self._node_chks[attr] = chk
 
+        # Floating Model Test Chat Window (interactive prompt & response log)
+        with dpg.window(
+            label="Model Test Chat",
+            show=False,
+            modal=False,
+            no_collapse=True,
+            width=640,
+            height=520,
+        ) as self.test_chat_win:
+            dpg.bind_item_theme(self.test_chat_win, themes.popup_window)
+            with dpg.child_window(
+                height=82, border=True, no_scrollbar=True, no_scroll_with_mouse=True
+            ) as self.test_chat_hdr:
+                dpg.bind_item_theme(self.test_chat_hdr, themes.hero_card)
+                with dpg.table(
+                    header_row=False,
+                    policy=dpg.mvTable_SizingStretchProp,
+                    borders_innerH=False,
+                    borders_outerH=False,
+                    borders_innerV=False,
+                    borders_outerV=False,
+                ):
+                    dpg.add_table_column(init_width_or_weight=1.0)
+                    dpg.add_table_column(width_fixed=True)
+                    with dpg.table_row():
+                        with dpg.group():
+                            with dpg.group(horizontal=True):
+                                tc_tag = dpg.add_text("TEST MODEL", color=PALETTE["accent"])
+                                if themes.small_font is not None:
+                                    dpg.bind_item_font(tc_tag, themes.small_font)
+                                dpg.add_text("|", color=PALETTE["border"])
+                                self.test_chat_model_txt = dpg.add_text(
+                                    "Gemini Web", color=PALETTE["text"]
+                                )
+                                if themes.heading_font is not None:
+                                    dpg.bind_item_font(
+                                        self.test_chat_model_txt, themes.heading_font
+                                    )
+                            with dpg.group(horizontal=True):
+                                dpg.add_text("ID:", color=PALETTE["subtle"])
+                                self.test_chat_id_txt = dpg.add_text(
+                                    "gemini-web", color=PALETTE["text"]
+                                )
+                                if themes.mono_font is not None:
+                                    dpg.bind_item_font(
+                                        self.test_chat_id_txt, themes.mono_font
+                                    )
+                                dpg.add_text("|", color=PALETTE["border"])
+                                dpg.add_text("Protocol:", color=PALETTE["subtle"])
+                                self.test_chat_proto_txt = dpg.add_text(
+                                    "gemini_web", color=PALETTE["teal"]
+                                )
+                        self.test_chat_status_txt = dpg.add_text(
+                            "Ready", color=PALETTE["success"]
+                        )
+
+            with dpg.child_window(
+                height=-118, border=True
+            ) as self.test_chat_feed:
+                dpg.bind_item_theme(self.test_chat_feed, themes.card_child)
+
+            self.test_chat_input = dpg.add_input_text(
+                multiline=True,
+                height=58,
+                width=-1,
+                hint="Type a test message to send to this model...",
+            )
+            with dpg.table(
+                header_row=False,
+                policy=dpg.mvTable_SizingStretchProp,
+                borders_innerH=False,
+                borders_outerH=False,
+                borders_innerV=False,
+                borders_outerV=False,
+            ):
+                dpg.add_table_column(init_width_or_weight=1.0)
+                dpg.add_table_column(width_fixed=True)
+                with dpg.table_row():
+                    with dpg.group(horizontal=True):
+                        self.test_chat_send_btn = dpg.add_button(
+                            label="Send Message",
+                            callback=self._on_send_test_chat,
+                        )
+                        dpg.bind_item_theme(
+                            self.test_chat_send_btn, themes.primary_btn
+                        )
+                        self.test_chat_quick_btn = dpg.add_button(
+                            label="Quick Ping",
+                            callback=self._on_quick_ping_test_chat,
+                        )
+                        dpg.bind_item_theme(
+                            self.test_chat_quick_btn, themes.success_btn
+                        )
+                        clr_tc_btn = dpg.add_button(
+                            label="Clear",
+                            callback=self._on_clear_test_chat,
+                        )
+                        dpg.bind_item_theme(clr_tc_btn, themes.secondary_btn)
+                    close_tc_btn = dpg.add_button(
+                        label="Close",
+                        callback=self._close_test_chat,
+                    )
+                    dpg.bind_item_theme(close_tc_btn, themes.subtle_btn)
+
         self.set_subtab(self.ctrl.system_subtab)
         self._update_filter_themes()
+
+    def apply_zoom(self, scale: float) -> None:
+        self._zoom_scale = scale
+        form_w = max(380, round(465 * scale))
+        dpg.configure_item(self.subnav, height=max(44, round(52 * scale)))
+        dpg.configure_item(self.hero, height=max(74, round(86 * scale)))
+        dpg.configure_item(self.form_card, width=form_w)
+        dpg.configure_item(self.list_card, width=-(form_w + 10))
+        dpg.configure_item(self.set_hdr, height=max(48, round(58 * scale)))
+        dpg.configure_item(self.c_ws, height=max(132, round(154 * scale)))
+        dpg.configure_item(self.settings_active_box, height=max(72, round(84 * scale)))
+        for card_id in (self.c_ai, self.c_br):
+            dpg.configure_item(card_id, height=max(330, round(386 * scale)))
+        for card_id in (self.c_cf, self.c_pc2):
+            dpg.configure_item(card_id, height=max(236, round(276 * scale)))
+        dpg.configure_item(self.c_nodes, height=max(236, round(282 * scale)))
+        dpg.configure_item(self.test_chat_hdr, height=max(70, round(82 * scale)))
+        dpg.configure_item(self.test_chat_input, height=max(48, round(58 * scale)))
+        dpg.configure_item(self.test_chat_feed, height=-max(98, round(118 * scale)))
+        if dpg.get_item_configuration(self.test_chat_win).get("show"):
+            self._render_test_chat_feed()
 
     # ── Tab & Filter Handlers ─────────────────────────────────────────────────
 
@@ -760,7 +1166,7 @@ class SystemView:
         if isinstance(user_data, str) and user_data:
             prof = next((m for m in self.ctrl.config.models if m.id == user_data), None)
             if prof is not None:
-                self._run_model_test(prof)
+                self.open_model_test_chat(prof)
 
     def _on_edit_model(
         self, _sender: int | str, _app_data: Any, user_data: Any
@@ -802,10 +1208,54 @@ class SystemView:
         dpg.set_value(self.form_api_key, "")
 
     def _test_active_model(self) -> None:
-        self._run_model_test(self.ctrl.active_profile())
+        self.open_model_test_chat(self.ctrl.active_profile())
 
     def _edit_active_model(self) -> None:
         self.edit_model(self.ctrl.active_profile().id)
+
+    def _open_models_subtab(self) -> None:
+        self.ctrl.open_system_tab("models")
+        self.set_subtab("models")
+
+    def _on_opt_changed(
+        self, _sender: int | str, app_data: Any, user_data: Any
+    ) -> None:
+        if isinstance(user_data, str) and user_data:
+            self.ctrl.set_dump_option(user_data, bool(app_data))
+            dpg.configure_item(
+                self.settings_status,
+                default_value=f"Saved to {self.ctrl.config_path.name}",
+                color=PALETTE["success"],
+            )
+
+    def _apply_output_dir(self) -> None:
+        raw = str(dpg.get_value(self.cfg_output_dir) or "").strip() or "dumps"
+        p = Path(raw)
+        self.ctrl.output_dir = p if p.is_absolute() else (REPO_ROOT / p)
+        self._synced_output_dir = self.ctrl.serialize_output_dir()
+        self.ctrl.persist_config()
+        self.ctrl.rebuild_flows()
+        dpg.set_value(self.cfg_output_dir, self._synced_output_dir)
+        dpg.configure_item(
+            self.settings_status,
+            default_value=f"Workspace dir updated ({self._synced_output_dir})",
+            color=PALETTE["success"],
+        )
+
+    def sync_config(self) -> None:
+        cur_out = self.ctrl.serialize_output_dir()
+        if cur_out != self._synced_output_dir:
+            dpg.set_value(self.cfg_output_dir, cur_out)
+            self._synced_output_dir = cur_out
+        if self.ctrl.config.pc2_dir != self._synced_pc2_dir:
+            dpg.set_value(self.cfg_pc2_dir, self.ctrl.config.pc2_dir)
+            self._synced_pc2_dir = self.ctrl.config.pc2_dir
+        dpg.set_value(self.opt_html, self.ctrl.config.save_html)
+        dpg.set_value(self.opt_md, self.ctrl.config.save_markdown)
+        dpg.set_value(self.opt_samples, self.ctrl.config.save_samples)
+        dpg.set_value(self.opt_attach, self.ctrl.config.download_attachments)
+        dpg.set_value(self.opt_img, self.ctrl.config.download_images)
+        dpg.set_value(self.opt_cache, self.ctrl.config.use_cache)
 
     def _open_configured_output_dir(self) -> None:
         raw = str(dpg.get_value(self.cfg_output_dir) or "dumps").strip() or "dumps"
@@ -906,38 +1356,268 @@ class SystemView:
         dpg.set_value(self.form_base_url, prof.base_url)
         dpg.set_value(self.form_api_key, prof.api_key)
 
-    def _run_model_test(self, prof: ModelProfile) -> None:
+    def _profile_summary(
+        self, prof: ModelProfile
+    ) -> tuple[str, tuple[int, int, int, int], str, tuple[int, int, int, int], str]:
+        """Compute display protocol, color, readiness status, and route hint for a profile."""
+        proto_col = _BACKEND_COLORS.get(prof.backend, PALETTE["muted"])
+        proto_lbl = _BACKEND_LABELS.get(prof.backend, prof.backend)
+        needs_key = prof.backend in {"genai_live", "genai_standard"} and not (
+            prof.api_key.strip() or self.ctrl.config.gemini_api_key.strip()
+        )
+        status_lbl = "KEY NEEDED" if needs_key else "READY"
+        status_col = PALETTE["warn"] if needs_key else PALETTE["success"]
+
+        route_parts: list[str] = []
+        if prof.thinking_level:
+            route_parts.append(f"Thinking {prof.thinking_level}")
+        if prof.api_version:
+            route_parts.append(prof.api_version)
+        if prof.backend == "gemini_web":
+            route_parts.append("Zero-key Chrome session")
+        elif prof.backend == "antigravity":
+            route_parts.append("Local Antigravity agent")
+        elif prof.backend in {"genai_live", "genai_standard"}:
+            route_parts.append("Profile key" if prof.api_key.strip() else "Global key")
+        else:
+            route_parts.append(prof.base_url or "OpenAI-compatible endpoint")
+        return proto_lbl, proto_col, status_lbl, status_col, " · ".join(route_parts)
+
+    def _sync_test_chat_header(self, prof: ModelProfile) -> None:
+        proto_lbl, proto_col, status_lbl, status_col, _route = self._profile_summary(prof)
+        dpg.configure_item(self.test_chat_model_txt, default_value=prof.name)
+        dpg.configure_item(self.test_chat_id_txt, default_value=prof.model_id)
+        dpg.configure_item(
+            self.test_chat_proto_txt,
+            default_value=f"{proto_lbl} ({prof.backend})",
+            color=proto_col,
+        )
+        dpg.configure_item(
+            self.test_chat_status_txt,
+            default_value="Ready" if status_lbl == "READY" else "Key needed",
+            color=status_col,
+        )
+
+    def open_model_test_chat(self, prof: ModelProfile) -> None:
+        """Open the interactive Model Test Chat window for `prof`."""
+        prev = self._test_chat_prof
+        if (
+            prev is None
+            or prev.id != prof.id
+            or prev.backend != prof.backend
+            or prev.model_id != prof.model_id
+        ):
+            self._test_chat_messages.clear()
+        self._test_chat_prof = prof
+        self._sync_test_chat_header(prof)
+        self._render_test_chat_feed()
+
+        if dpg.is_viewport_ok():
+            vw = max(720, int(dpg.get_viewport_client_width() or 1280))
+            vh = max(560, int(dpg.get_viewport_client_height() or 820))
+        else:
+            vw, vh = 1280, 820
+        w = min(vw - 40, max(480, round(640 * self._zoom_scale)))
+        h = min(vh - 40, max(400, round(520 * self._zoom_scale)))
+        pos = [max(16, (vw - w) // 2), max(16, (vh - h) // 2)]
+        dpg.configure_item(
+            self.test_chat_win,
+            show=True,
+            width=w,
+            height=h,
+            pos=pos,
+        )
+        dpg.focus_item(self.test_chat_input)
+
+    def _close_test_chat(self) -> None:
+        dpg.configure_item(self.test_chat_win, show=False)
+
+    def _on_clear_test_chat(self) -> None:
+        self._test_chat_messages.clear()
+        if self._test_chat_prof is not None and not self._test_chat_pending:
+            self._sync_test_chat_header(self._test_chat_prof)
+        self._render_test_chat_feed()
+
+    def _on_send_test_chat(self) -> None:
+        self.send_test_chat_message()
+
+    def _on_quick_ping_test_chat(self) -> None:
+        self.send_test_chat_message(
+            "Hello! Reply concisely to confirm you are working."
+        )
+
+    def _render_test_chat_feed(self) -> None:
+        dpg.delete_item(self.test_chat_feed, children_only=True)
+        wrap_w = max(320, round((640 - 92) * self._zoom_scale))
+        if not self._test_chat_messages:
+            with dpg.group(parent=self.test_chat_feed):
+                dpg.add_spacer(height=16)
+                hint = dpg.add_text(
+                    "Type a test message below and click 'Send Message', or click 'Quick Ping' "
+                    "to test this model and view the response here.",
+                    color=PALETTE["muted"],
+                    wrap=wrap_w,
+                )
+                if self.themes.small_font is not None:
+                    dpg.bind_item_font(hint, self.themes.small_font)
+            return
+
+        for msg in self._test_chat_messages:
+            role = msg.get("role", "model")
+            sender = msg.get("sender", "AI")
+            meta = msg.get("meta", "")
+            text = msg.get("text", "")
+            if role == "user":
+                sender_col = PALETTE["blue"]
+                card_theme = self.themes.subcard_child
+                body_col = PALETTE["text"]
+            elif role == "error":
+                sender_col = PALETTE["error"]
+                card_theme = self.themes.subcard_child
+                body_col = PALETTE["error"]
+            else:
+                sender_col = PALETTE["accent"]
+                card_theme = self.themes.hero_card
+                body_col = PALETTE["text"]
+
+            with dpg.child_window(
+                parent=self.test_chat_feed,
+                auto_resize_y=True,
+                border=True,
+                no_scrollbar=True,
+                no_scroll_with_mouse=True,
+            ) as bubble:
+                dpg.bind_item_theme(bubble, card_theme)
+                with dpg.table(
+                    header_row=False,
+                    policy=dpg.mvTable_SizingStretchProp,
+                    borders_innerH=False,
+                    borders_outerH=False,
+                    borders_innerV=False,
+                    borders_outerV=False,
+                ):
+                    dpg.add_table_column(init_width_or_weight=1.0)
+                    dpg.add_table_column(width_fixed=True)
+                    with dpg.table_row():
+                        lbl = dpg.add_text(sender, color=sender_col)
+                        if self.themes.small_font is not None:
+                            dpg.bind_item_font(lbl, self.themes.small_font)
+                        if meta:
+                            meta_txt = dpg.add_text(meta, color=PALETTE["muted"])
+                            if self.themes.small_font is not None:
+                                dpg.bind_item_font(meta_txt, self.themes.small_font)
+                dpg.add_text(text, color=body_col, wrap=wrap_w)
+
+        if self._test_chat_pending:
+            with dpg.group(parent=self.test_chat_feed, horizontal=True):
+                dpg.add_text("Waiting for model reply...", color=PALETTE["blue"])
+        dpg.set_y_scroll(self.test_chat_feed, 10_000_000)
+
+    def send_test_chat_message(self, prompt_text: str | None = None) -> None:
+        """Send a test prompt through the selected model and stream the result into the chat box."""
+        prof = self._test_chat_prof or self.ctrl.active_profile()
+        if not dpg.get_item_configuration(self.test_chat_win).get("show"):
+            self.open_model_test_chat(prof)
+
+        if self._test_chat_pending or self.ctrl.busy:
+            dpg.configure_item(
+                self.test_chat_status_txt,
+                default_value="Busy - wait for active task",
+                color=PALETTE["warn"],
+            )
+            return
+
+        if prompt_text is None:
+            raw = str(dpg.get_value(self.test_chat_input) or "")
+            msg = raw.strip() or "Hello! Reply concisely to confirm you are online."
+            dpg.set_value(self.test_chat_input, "")
+        else:
+            msg = prompt_text.strip() or "Reply with exactly OK."
+
+        self._run_model_test(prof, prompt=msg)
+
+    def _run_model_test(
+        self, prof: ModelProfile, *, prompt: str | None = None
+    ) -> None:
+        msg = (prompt or "").strip() or "Reply with exactly OK."
+        if not dpg.get_item_configuration(self.test_chat_win).get("show"):
+            self.open_model_test_chat(prof)
+        self._test_chat_prof = prof
+        self._sync_test_chat_header(prof)
+        self._test_chat_messages.append(
+            {"role": "user", "sender": "You", "meta": prof.model_id, "text": msg}
+        )
+        self._test_chat_pending = True
+        dpg.configure_item(
+            self.test_chat_status_txt, default_value="Sending...", color=PALETTE["blue"]
+        )
         dpg.configure_item(
             self.model_feedback,
             default_value=f"Testing {prof.model_id} [{prof.backend}]...",
             color=PALETTE["blue"],
         )
+        self._render_test_chat_feed()
 
         def _ok(res: dict[str, Any]) -> None:
-            reply = str(res.get("reply") or "").replace("\n", " ")[:120]
+            self._test_chat_pending = False
+            full_reply = str(res.get("reply") or "").strip() or "(empty response)"
+            short_reply = full_reply.replace("\n", " ")[:120]
             ms = res.get("elapsed_ms", 0)
+            self._test_chat_messages.append(
+                {
+                    "role": "model",
+                    "sender": prof.name,
+                    "meta": f"{prof.backend} · {ms} ms",
+                    "text": full_reply,
+                }
+            )
             dpg.configure_item(
-                self.model_feedback,
-                default_value=f"OK: {prof.model_id} [{prof.backend}] ({ms} ms): {reply}",
+                self.test_chat_status_txt,
+                default_value=f"OK ({ms} ms)",
                 color=PALETTE["success"],
             )
+            dpg.configure_item(
+                self.model_feedback,
+                default_value=f"OK: {prof.model_id} [{prof.backend}] ({ms} ms): {short_reply}",
+                color=PALETTE["success"],
+            )
+            self._render_test_chat_feed()
 
         def _err(exc: Exception) -> None:
+            self._test_chat_pending = False
+            self._test_chat_messages.append(
+                {
+                    "role": "error",
+                    "sender": "Error",
+                    "meta": f"{prof.model_id} [{prof.backend}]",
+                    "text": str(exc),
+                }
+            )
+            dpg.configure_item(
+                self.test_chat_status_txt,
+                default_value="Failed",
+                color=PALETTE["error"],
+            )
             dpg.configure_item(
                 self.model_feedback,
                 default_value=f"Test failed for {prof.model_id}: {exc}",
                 color=PALETTE["error"],
             )
+            self._render_test_chat_feed()
 
-        self.ctrl.test_model_profile_async(prof, on_done=_ok, on_fail=_err)
+        self.ctrl.test_model_profile_async(
+            prof, prompt=msg, on_done=_ok, on_fail=_err
+        )
 
     def _test_form_model(self) -> None:
         try:
             prof = self._profile_from_form()
         except ValueError as exc:
-            dpg.configure_item(self.model_feedback, default_value=str(exc), color=PALETTE["error"])
+            dpg.configure_item(
+                self.model_feedback, default_value=str(exc), color=PALETTE["error"]
+            )
             return
-        self._run_model_test(prof)
+        self.open_model_test_chat(prof)
 
     def _enable_all_nodes(self) -> None:
         self.ctrl.enable_all_nodes()
@@ -950,7 +1630,16 @@ class SystemView:
         c.bridge_host = str(dpg.get_value(self.cfg_host) or "127.0.0.1").strip()
         c.bridge_port = int(dpg.get_value(self.cfg_port) or 8765)
         raw_out = str(dpg.get_value(self.cfg_output_dir) or "dumps").strip() or "dumps"
-        c.output_dir = raw_out
+        p_out = Path(raw_out)
+        resolved_out = p_out if p_out.is_absolute() else (REPO_ROOT / p_out)
+        dir_changed = resolved_out.resolve() != self.ctrl.output_dir.resolve()
+        self.ctrl.output_dir = resolved_out
+        c.save_html = bool(dpg.get_value(self.opt_html))
+        c.save_markdown = bool(dpg.get_value(self.opt_md))
+        c.save_samples = bool(dpg.get_value(self.opt_samples))
+        c.download_attachments = bool(dpg.get_value(self.opt_attach))
+        c.download_images = bool(dpg.get_value(self.opt_img))
+        c.use_cache = bool(dpg.get_value(self.opt_cache))
         c.ai_max_api_retries = max(0, int(dpg.get_value(self.cfg_api_retries) or 20))
         c.ai_busy_retry_attempts = max(1, int(dpg.get_value(self.cfg_busy_attempts) or 8))
         c.ai_busy_retry_initial_delay_s = max(
@@ -965,14 +1654,19 @@ class SystemView:
         )
         c.solution_languages = str(dpg.get_value(self.cfg_langs) or "").strip()
         c.pc2_dir = str(dpg.get_value(self.cfg_pc2_dir) or "").strip()
+        self._synced_output_dir = self.ctrl.serialize_output_dir()
+        self._synced_pc2_dir = c.pc2_dir
         c.max_ac_for_verify = min(4, max(1, int(dpg.get_value(self.cfg_max_ac) or 4)))
         c.max_repair_cycles = min(5, max(0, int(dpg.get_value(self.cfg_repairs) or 2)))
         self.ctrl.persist_config()
+        if dir_changed:
+            self.ctrl.rebuild_flows()
         dpg.configure_item(
             self.settings_status,
             default_value=f"Saved to {self.ctrl.config_path.name}",
             color=PALETTE["success"],
         )
+        self.refresh(force=True)
 
     def update_catalog(self, items: list[dict[str, Any]]) -> None:
         ids = [str(item["id"]) for item in items if item.get("id")]
@@ -988,27 +1682,42 @@ class SystemView:
     def refresh(self, *, force: bool = False) -> None:
         active = self.ctrl.active_profile()
 
-        # Sync hero card cleanly
-        dpg.configure_item(
-            self.hero_name_txt,
-            default_value=f"{active.name}  ({active.model_id})",
+        # Sync structured Active Model showcase in both AI Models and Settings
+        proto_lbl, proto_col, status_lbl, status_col, route_txt = self._profile_summary(
+            active
         )
-        proto_col = _BACKEND_COLORS.get(active.backend, PALETTE["muted"])
+
+        dpg.configure_item(self.hero_name_txt, default_value=active.name)
+        dpg.configure_item(self.hero_model_id_txt, default_value=active.model_id)
         dpg.configure_item(
             self.hero_proto_txt,
-            default_value=f"[{active.backend}]",
+            default_value=f"{proto_lbl} ({active.backend})",
             color=proto_col,
         )
-        hint_note = (
-            "Zero-key Chrome session"
-            if active.backend == "gemini_web"
-            else "Local Antigravity agent"
-            if active.backend == "antigravity"
-            else "Gemini API key / Vertex"
-            if active.backend in {"genai_live", "genai_standard"}
-            else (active.base_url or "OpenAI-compatible endpoint")
+        dpg.configure_item(
+            self.hero_status_txt, default_value=status_lbl, color=status_col
         )
-        dpg.configure_item(self.hero_hint_txt, default_value=hint_note)
+        dpg.configure_item(self.hero_hint_txt, default_value=route_txt)
+
+        short_route = route_txt if len(route_txt) <= 34 else f"{route_txt[:31]}..."
+        dpg.configure_item(self.settings_active_name_txt, default_value=active.name)
+        dpg.configure_item(
+            self.settings_active_status_txt, default_value=status_lbl, color=status_col
+        )
+        dpg.configure_item(self.settings_active_model_txt, default_value=active.model_id)
+        dpg.configure_item(
+            self.settings_active_proto_txt, default_value=proto_lbl, color=proto_col
+        )
+        dpg.configure_item(self.settings_active_route_txt, default_value=short_route)
+        ext_state = "Connected" if self.ctrl.extension_connected else "Waiting"
+        dpg.configure_item(
+            self.bridge_endpoint_txt,
+            default_value=(
+                f"Live Endpoint: ws://{self.ctrl.runtime.server.host}:"
+                f"{self.ctrl.runtime.server.actual_port}/ws  |  Extension: {ext_state}"
+            ),
+            color=PALETTE["success"] if self.ctrl.extension_connected else PALETTE["muted"],
+        )
 
         sig = (
             active.id,

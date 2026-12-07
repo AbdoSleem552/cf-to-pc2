@@ -1,19 +1,17 @@
-"""Stage 1: Source Intake, Options, Attachments, and Problem Queue."""
+"""Stage 1: Source Intake and Problem Queue."""
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 import dearpygui.dearpygui as dpg
 
-from ...app_state import StudioController, open_path_in_os
-from ...config import REPO_ROOT
+from ...app_state import StudioController
 from ..theme import PALETTE, STATUS_RGBA, ThemeHandles
 
 
 class ImportView:
-    """First workflow stage: connect extension, detect CF contest/problem, choose scope."""
+    """First workflow stage: detect a Codeforces contest/gym/group/problem and select problems."""
 
     def __init__(
         self,
@@ -23,189 +21,205 @@ class ImportView:
     ) -> None:
         self.ctrl = controller
         self.themes = themes
+        self._zoom: float = 1.0
         self._table_rows: list[int | str] = []
         self._rendered_sig: tuple[object, ...] = ()
 
         with dpg.group(parent=parent) as self.root:
-            # Top Intake Card
+            # Top Intake Card (compact, single-line auto-detected URL/ID bar)
             with dpg.child_window(
-                height=176, border=True, no_scrollbar=True, no_scroll_with_mouse=True
-            ) as intake_card:
-                dpg.bind_item_theme(intake_card, themes.card_child)
+                height=104, border=True, no_scrollbar=True, no_scroll_with_mouse=True
+            ) as self.intake_card:
+                dpg.bind_item_theme(self.intake_card, themes.card_child)
                 with dpg.group(horizontal=True):
-                    h = dpg.add_text(
-                        "1. Import Contest, Gym, Group, or Problem", color=PALETTE["text"]
-                    )
+                    h = dpg.add_text("1. Import Codeforces Source", color=PALETTE["text"])
                     if themes.heading_font is not None:
                         dpg.bind_item_font(h, themes.heading_font)
-                    dpg.add_spacer(width=16)
-                    dpg.add_text(
-                        "Step 1: Load Chrome extension   ->   Step 2: Detect source   ->   Step 3: Open Workbench",
-                        color=PALETTE["teal"],
-                    )
-
-                dpg.add_text(
-                    "Load any Codeforces source via ID, URL, or your active Chrome tab, then inspect or run the pipeline.",
-                    color=PALETTE["muted"],
-                )
-
-                with dpg.group(horizontal=True):
-                    self.input_field = dpg.add_input_text(
-                        width=470,
-                        hint="1950, 104857, /group/.../contest/720395, or /contest/1950/problem/A",
-                        on_enter=True,
-                        callback=self._on_detect,
-                    )
-                    self.kind_combo = dpg.add_combo(
-                        items=["Auto", "Contest", "Gym", "Group", "Problemset"],
-                        default_value="Auto",
-                        width=115,
-                    )
-                    self.detect_btn = dpg.add_button(
-                        label="Detect Source",
-                        callback=self._on_detect,
-                    )
-                    dpg.bind_item_theme(self.detect_btn, themes.primary_btn)
-                    self.tab_btn = dpg.add_button(
-                        label="Grab Active Tab",
-                        callback=self.ctrl.grab_active_tab,
-                    )
-                    dpg.bind_item_theme(self.tab_btn, themes.secondary_btn)
-
-                with dpg.group(horizontal=True):
-                    dpg.add_text("Workspace Dir:", color=PALETTE["muted"])
-                    self.output_dir_field = dpg.add_input_text(
-                        width=320,
-                        default_value=self.ctrl.serialize_output_dir(),
-                        on_enter=True,
-                        callback=self._apply_output_dir,
-                    )
-                    apply_dir_btn = dpg.add_button(
-                        label="Set Dir",
-                        callback=self._apply_output_dir,
-                    )
-                    dpg.bind_item_theme(apply_dir_btn, themes.secondary_btn)
-                    open_dir_btn = dpg.add_button(
-                        label="Open Folder",
-                        callback=self._open_output_dir,
-                    )
-                    dpg.bind_item_theme(open_dir_btn, themes.secondary_btn)
-
                     dpg.add_spacer(width=14)
-                    self.opt_html = dpg.add_checkbox(
-                        label="HTML",
-                        default_value=self.ctrl.config.save_html,
-                        user_data="save_html",
-                        callback=self._on_opt_changed,
-                    )
-                    self.opt_md = dpg.add_checkbox(
-                        label="Markdown",
-                        default_value=self.ctrl.config.save_markdown,
-                        user_data="save_markdown",
-                        callback=self._on_opt_changed,
-                    )
-                    self.opt_samples = dpg.add_checkbox(
-                        label="Samples",
-                        default_value=self.ctrl.config.save_samples,
-                        user_data="save_samples",
-                        callback=self._on_opt_changed,
-                    )
-                    self.opt_attach = dpg.add_checkbox(
-                        label="Attachments",
-                        default_value=self.ctrl.config.download_attachments,
-                        user_data="download_attachments",
-                        callback=self._on_opt_changed,
-                    )
-                    self.opt_img = dpg.add_checkbox(
-                        label="Images",
-                        default_value=self.ctrl.config.download_images,
-                        user_data="download_images",
-                        callback=self._on_opt_changed,
-                    )
-                    self.opt_cache = dpg.add_checkbox(
-                        label="Step Cache",
-                        default_value=self.ctrl.config.use_cache,
-                        user_data="use_cache",
-                        callback=self._on_opt_changed,
+                    dpg.add_text(
+                        "Enter a contest, gym, group, or problem URL / ID (detected automatically).",
+                        color=PALETTE["muted"],
                     )
 
-            # Summary + Primary CTA Bar
-            with dpg.child_window(
-                height=92, border=True, no_scrollbar=True, no_scroll_with_mouse=True
-            ) as summary_card:
-                dpg.bind_item_theme(summary_card, themes.card_child)
-                with dpg.group(horizontal=True):
-                    self.contest_title_text = dpg.add_text(
+                with dpg.table(
+                    header_row=False,
+                    policy=dpg.mvTable_SizingStretchProp,
+                    borders_innerH=False,
+                    borders_outerH=False,
+                    borders_innerV=False,
+                    borders_outerV=False,
+                ):
+                    dpg.add_table_column(init_width_or_weight=1.0)
+                    dpg.add_table_column(width_fixed=True)
+                    with dpg.table_row():
+                        self.input_field = dpg.add_input_text(
+                            width=-1,
+                            hint="1950, 104857, /group/.../contest/720395, or /contest/1950/problem/A",
+                            on_enter=True,
+                            callback=self._on_detect,
+                        )
+                        self.detect_btn = dpg.add_button(
+                            label="Detect Source",
+                            callback=self._on_detect,
+                        )
+                        dpg.bind_item_theme(self.detect_btn, themes.primary_btn)
+
+            # Spacious Problem Queue Card (header + contextual actions appear only when relevant)
+            with dpg.child_window(border=True) as self.queue_card:
+                dpg.bind_item_theme(self.queue_card, themes.card_child)
+
+                # Borderless inline contest header (visible once a contest is detected)
+                with dpg.group(show=False) as self.contest_hdr_group:
+                    with dpg.table(
+                        header_row=False,
+                        policy=dpg.mvTable_SizingStretchProp,
+                        borders_innerH=False,
+                        borders_outerH=False,
+                        borders_innerV=False,
+                        borders_outerV=False,
+                    ):
+                        dpg.add_table_column(init_width_or_weight=1.0)
+                        dpg.add_table_column(width_fixed=True)
+                        with dpg.table_row():
+                            with dpg.group(horizontal=True):
+                                self.contest_title_text = dpg.add_text(
+                                    "", color=PALETTE["text"]
+                                )
+                                if themes.heading_font is not None:
+                                    dpg.bind_item_font(
+                                        self.contest_title_text, themes.heading_font
+                                    )
+                                dpg.add_spacer(width=14)
+                                self.contest_meta_text = dpg.add_text(
+                                    "", color=PALETTE["muted"]
+                                )
+                            self.select_all_chk = dpg.add_checkbox(
+                                label="Select All",
+                                default_value=True,
+                                callback=self._on_toggle_select_all,
+                            )
+                    dpg.add_separator()
+
+                # Calm empty state when no contest is loaded
+                with dpg.group() as self.empty_state_group:
+                    dpg.add_spacer(height=16)
+                    empty_h = dpg.add_text(
                         "No contest detected yet.", color=PALETTE["text"]
                     )
-                    dpg.add_spacer(width=16)
-                    self.contest_meta_text = dpg.add_text("", color=PALETTE["muted"])
-
-                with dpg.group(horizontal=True):
-                    sel_all_btn = dpg.add_button(
-                        label="Select All",
-                        callback=self._on_select_all,
+                    if themes.heading_font is not None:
+                        dpg.bind_item_font(empty_h, themes.heading_font)
+                    dpg.add_text(
+                        "Paste a Codeforces contest, gym, group, or problem link above and click Detect Source.\n"
+                        "Workspace folder and dump output options are configured in 5. Settings.",
+                        color=PALETTE["muted"],
                     )
-                    dpg.bind_item_theme(sel_all_btn, themes.secondary_btn)
-                    sel_none_btn = dpg.add_button(
-                        label="Select None",
-                        callback=self._on_select_none,
-                    )
-                    dpg.bind_item_theme(sel_none_btn, themes.secondary_btn)
-                    dpg.add_spacer(width=14)
 
-                    self.workbench_btn = dpg.add_button(
-                        label="Open Workbench ->",
-                        callback=self._open_first_selected,
-                    )
-                    dpg.bind_item_theme(self.workbench_btn, themes.primary_btn)
-
-                    self.dump_btn = dpg.add_button(
-                        label="Dump & Run Pipeline (Selected)",
-                        callback=self.ctrl.dump_selected_contest,
-                    )
-                    dpg.bind_item_theme(self.dump_btn, themes.success_btn)
-
-                    self.save_db_btn = dpg.add_button(
-                        label="Save Selected to DB",
-                        callback=self._on_save_selected_db,
-                    )
-                    dpg.bind_item_theme(self.save_db_btn, themes.secondary_btn)
-
-                    self.stop_btn = dpg.add_button(
-                        label="Stop",
-                        callback=self.ctrl.stop_active_task,
-                    )
-                    dpg.bind_item_theme(self.stop_btn, themes.danger_btn)
-
-            # Problem Queue Table
-            with dpg.child_window(border=True) as queue_card:
-                dpg.bind_item_theme(queue_card, themes.card_child)
                 self.problems_table = dpg.add_table(
                     header_row=True,
                     resizable=True,
                     scrollY=True,
+                    show=False,
+                    height=-1,
                     policy=dpg.mvTable_SizingStretchProp,
                     borders_innerH=True,
                     borders_outerH=True,
                     borders_innerV=True,
                     borders_outerV=True,
                 )
-                dpg.add_table_column(parent=self.problems_table, label="Use", init_width_or_weight=0.06)
-                dpg.add_table_column(parent=self.problems_table, label="#", init_width_or_weight=0.06)
-                dpg.add_table_column(parent=self.problems_table, label="Problem Name", init_width_or_weight=0.38)
-                dpg.add_table_column(parent=self.problems_table, label="Samples", init_width_or_weight=0.09)
-                dpg.add_table_column(parent=self.problems_table, label="Pipeline Status", init_width_or_weight=0.26)
-                dpg.add_table_column(parent=self.problems_table, label="Action", init_width_or_weight=0.15)
+                dpg.add_table_column(
+                    parent=self.problems_table, label="Use", init_width_or_weight=0.06
+                )
+                dpg.add_table_column(
+                    parent=self.problems_table, label="ID", init_width_or_weight=0.06
+                )
+                dpg.add_table_column(
+                    parent=self.problems_table,
+                    label="Problem Name",
+                    init_width_or_weight=0.38,
+                )
+                dpg.add_table_column(
+                    parent=self.problems_table, label="Samples", init_width_or_weight=0.09
+                )
+                dpg.add_table_column(
+                    parent=self.problems_table,
+                    label="Pipeline Status",
+                    init_width_or_weight=0.26,
+                )
+                dpg.add_table_column(
+                    parent=self.problems_table, label="Action", init_width_or_weight=0.15
+                )
 
-    def _on_opt_changed(
-        self, _sender: int | str, app_data: Any, user_data: Any
-    ) -> None:
-        if isinstance(user_data, str) and user_data:
-            self.ctrl.set_dump_option(user_data, bool(app_data))
+                # Contextual Bottom Bar (only shown after problems are selected or while busy)
+                with dpg.group(show=False) as self.actions_bar:
+                    dpg.add_separator()
+                    with dpg.table(
+                        header_row=False,
+                        policy=dpg.mvTable_SizingStretchProp,
+                        borders_innerH=False,
+                        borders_outerH=False,
+                        borders_innerV=False,
+                        borders_outerV=False,
+                    ):
+                        dpg.add_table_column(init_width_or_weight=1.0)
+                        dpg.add_table_column(width_fixed=True)
+                        with dpg.table_row():
+                            with dpg.group(horizontal=True):
+                                self.selected_count_text = dpg.add_text(
+                                    "", color=PALETTE["accent"]
+                                )
+                                dpg.add_spacer(width=8)
+                                self.sel_none_btn = dpg.add_button(
+                                    label="Clear",
+                                    callback=self._on_select_none,
+                                )
+                                dpg.bind_item_theme(
+                                    self.sel_none_btn, themes.subtle_btn
+                                )
+                            with dpg.group(horizontal=True):
+                                self.workbench_btn = dpg.add_button(
+                                    label="Open Workbench ->",
+                                    callback=self._open_first_selected,
+                                )
+                                dpg.bind_item_theme(
+                                    self.workbench_btn, themes.primary_btn
+                                )
 
-    def _on_select_all(self) -> None:
-        self.ctrl.select_all_problems(True)
+                                self.dump_btn = dpg.add_button(
+                                    label="Dump & Run Pipeline",
+                                    callback=self.ctrl.dump_selected_contest,
+                                )
+                                dpg.bind_item_theme(self.dump_btn, themes.success_btn)
+
+                                self.save_db_btn = dpg.add_button(
+                                    label="Save Selected to DB",
+                                    callback=self._on_save_selected_db,
+                                )
+                                dpg.bind_item_theme(
+                                    self.save_db_btn, themes.secondary_btn
+                                )
+
+                                self.stop_btn = dpg.add_button(
+                                    label="Stop",
+                                    show=False,
+                                    callback=self.ctrl.stop_active_task,
+                                )
+                                dpg.bind_item_theme(self.stop_btn, themes.danger_btn)
+
+    def _actions_bar_offset(self) -> int:
+        return max(46, round(54 * self._zoom))
+
+    def apply_zoom(self, scale: float) -> None:
+        self._zoom = scale
+        dpg.configure_item(self.intake_card, height=max(88, round(104 * scale)))
+        if self.ctrl.current_contest is not None:
+            show_actions = bool(self.ctrl.selected_indices) or self.ctrl.busy
+            dpg.configure_item(
+                self.problems_table,
+                height=-self._actions_bar_offset() if show_actions else -1,
+            )
+
+    def _on_toggle_select_all(self, _sender: int | str, app_data: Any) -> None:
+        self.ctrl.select_all_problems(bool(app_data))
 
     def _on_select_none(self) -> None:
         self.ctrl.select_all_problems(False)
@@ -227,19 +241,7 @@ class ImportView:
 
     def _on_detect(self) -> None:
         raw = str(dpg.get_value(self.input_field) or "")
-        kind = str(dpg.get_value(self.kind_combo) or "Auto")
-        self.ctrl.detect_contest(raw, kind=kind)
-
-    def _apply_output_dir(self) -> None:
-        raw = str(dpg.get_value(self.output_dir_field) or "").strip() or "dumps"
-        p = Path(raw)
-        self.ctrl.output_dir = p if p.is_absolute() else (REPO_ROOT / p)
-        self.ctrl.persist_config()
-        self.ctrl.rebuild_flows()
-
-    def _open_output_dir(self) -> None:
-        self.ctrl.output_dir.mkdir(parents=True, exist_ok=True)
-        open_path_in_os(self.ctrl.output_dir)
+        self.ctrl.detect_contest(raw, kind="Auto")
 
     def _open_first_selected(self) -> None:
         contest = self.ctrl.current_contest
@@ -248,29 +250,40 @@ class ImportView:
             return
         idx = self.ctrl.active_problem_index
         if not idx or idx not in {p.index for p in contest.problems}:
-            selected = [p.index for p in contest.problems if p.index in self.ctrl.selected_indices]
+            selected = [
+                p.index for p in contest.problems if p.index in self.ctrl.selected_indices
+            ]
             idx = selected[0] if selected else contest.problems[0].index
         self.ctrl.open_problem_in_workbench(idx)
 
     def set_grabbed_url(self, url: str) -> None:
         dpg.set_value(self.input_field, url)
-        dpg.set_value(self.kind_combo, "Auto")
 
-    def sync_config(self) -> None:
-        dpg.set_value(self.output_dir_field, self.ctrl.serialize_output_dir())
-        dpg.set_value(self.opt_html, self.ctrl.config.save_html)
-        dpg.set_value(self.opt_md, self.ctrl.config.save_markdown)
-        dpg.set_value(self.opt_samples, self.ctrl.config.save_samples)
-        dpg.set_value(self.opt_attach, self.ctrl.config.download_attachments)
-        dpg.set_value(self.opt_img, self.ctrl.config.download_images)
-        dpg.set_value(self.opt_cache, self.ctrl.config.use_cache)
+    def refresh_busy_state(self) -> None:
+        """Keep the contextual action bar & Stop button synced when background tasks start/finish."""
+        contest = self.ctrl.current_contest
+        if contest is None:
+            dpg.configure_item(self.actions_bar, show=False)
+            return
+        sel_count = len(self.ctrl.selected_indices)
+        show_actions = sel_count > 0 or self.ctrl.busy
+        dpg.configure_item(self.actions_bar, show=show_actions)
+        dpg.configure_item(
+            self.problems_table,
+            height=-self._actions_bar_offset() if show_actions else -1,
+        )
+        dpg.configure_item(self.stop_btn, show=self.ctrl.busy)
+        if not sel_count and self.ctrl.busy:
+            dpg.configure_item(self.selected_count_text, default_value="Running task...")
 
     def refresh(self, *, force: bool = False) -> None:
         contest = self.ctrl.current_contest
         if contest is None:
-            dpg.configure_item(
-                self.contest_title_text, default_value="No contest detected yet."
-            )
+            dpg.configure_item(self.contest_hdr_group, show=False)
+            dpg.configure_item(self.problems_table, show=False)
+            dpg.configure_item(self.actions_bar, show=False)
+            dpg.configure_item(self.empty_state_group, show=True)
+            dpg.configure_item(self.contest_title_text, default_value="")
             dpg.configure_item(self.contest_meta_text, default_value="")
             if self._rendered_sig != ("empty",):
                 for row in self._table_rows:
@@ -279,6 +292,46 @@ class ImportView:
                 self._table_rows.clear()
                 self._rendered_sig = ("empty",)
             return
+
+        sel_count = len(self.ctrl.selected_indices)
+        total_count = len(contest.problems)
+        all_selected = total_count > 0 and sel_count == total_count
+        show_actions = sel_count > 0 or self.ctrl.busy
+
+        dpg.configure_item(self.empty_state_group, show=False)
+        dpg.configure_item(self.contest_hdr_group, show=True)
+        dpg.configure_item(self.actions_bar, show=show_actions)
+        dpg.configure_item(
+            self.problems_table,
+            show=True,
+            height=-self._actions_bar_offset() if show_actions else -1,
+        )
+
+        dpg.configure_item(
+            self.contest_title_text,
+            default_value=f"{contest.title} ({contest.kind} #{contest.contest_id})",
+        )
+        dpg.configure_item(
+            self.contest_meta_text,
+            default_value=(
+                f"{sel_count}/{total_count} selected"
+                f"  |  Attachments: {len(contest.attachments)}"
+            ),
+        )
+        dpg.set_value(self.select_all_chk, all_selected)
+        dpg.configure_item(
+            self.selected_count_text,
+            default_value=f"{sel_count} selected" if sel_count else "Running task...",
+        )
+        dpg.configure_item(self.sel_none_btn, show=sel_count > 0)
+        dpg.configure_item(self.workbench_btn, show=sel_count > 0)
+        dpg.configure_item(
+            self.dump_btn,
+            show=sel_count > 0,
+            label=f"Dump & Run ({sel_count})" if sel_count else "Dump & Run Pipeline",
+        )
+        dpg.configure_item(self.save_db_btn, show=sel_count > 0)
+        dpg.configure_item(self.stop_btn, show=self.ctrl.busy)
 
         flow_sigs: list[tuple[str, str, str]] = []
         for p in contest.problems:
@@ -293,17 +346,6 @@ class ImportView:
             contest.title,
             tuple(sorted(self.ctrl.selected_indices)),
             tuple(flow_sigs),
-        )
-        dpg.configure_item(
-            self.contest_title_text,
-            default_value=f"{contest.title} ({contest.kind} #{contest.contest_id})",
-        )
-        dpg.configure_item(
-            self.contest_meta_text,
-            default_value=(
-                f"{len(self.ctrl.selected_indices)}/{len(contest.problems)} selected"
-                f"  |  Attachments: {len(contest.attachments)}"
-            ),
         )
         if not force and sig == self._rendered_sig:
             return

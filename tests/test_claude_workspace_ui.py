@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import gc
 import json
+import time
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import dearpygui.dearpygui as dpg
@@ -14,7 +16,12 @@ from ai_bridge import (
 )
 from python_app.ai_agent import chat_with_ai_about_problem
 from python_app.cf_parser import DetectedAttachment, DetectedContest, DetectedProblem
-from python_app.config import PIPELINE_NODE_CONFIG_FIELDS, load_config
+from python_app.config import (
+    PIPELINE_NODE_CONFIG_FIELDS,
+    AppConfig,
+    load_config,
+    save_config,
+)
 from python_app.dpg_ui import AgentChatPanel, build_studio_themes
 from python_app.dumper import ProblemFlowState, StepRecord
 
@@ -510,3 +517,448 @@ def test_agent_chat_send_shows_user_sent_and_details_toggles(
             app.close()
             app = None
         gc.collect()
+
+
+def test_pipeline_graph_fullscreen_focus_links_and_viewport_bounds(
+    tmp_path: Path,
+) -> None:
+    import dearpygui.dearpygui as dpg
+
+    from python_app.dpg_ui import DearPyGuiStudioApp
+
+    app: DearPyGuiStudioApp | None = DearPyGuiStudioApp(
+        host="127.0.0.1",
+        port=0,
+        default_output_dir=tmp_path,
+        config_path=tmp_path / "config.json",
+        headless=True,
+    )
+    try:
+        vx, vy, vw, vh = app._compute_viewport_bounds()
+        assert vx >= 0 and vy >= 0
+        assert vw >= 800 and vh >= 560
+
+        app.ctrl.apply_detected_contest(
+            DetectedContest(
+                contest_id=403,
+                kind="contest",
+                title="Graph Mode Round",
+                url="https://codeforces.com/contest/403",
+                base_path="/contest/403",
+                problems=[
+                    DetectedProblem(
+                        index="A",
+                        name="Delta",
+                        url="https://codeforces.com/contest/403/problem/A",
+                        statement_text="Solve Delta",
+                    )
+                ],
+            )
+        )
+        app.ctrl.open_problem_in_workbench("A")
+        wb = app.workbench_view
+        graph = wb.graph
+
+        # Real flow edges render Bezier links (uses source/target keys)
+        assert len(graph._link_ids) > 0
+        # Default "Active Branch Only" shows standard nodes while hiding unused lanes
+        assert dpg.is_item_shown(graph.node_map()["generate_tests"]) is True
+        assert dpg.is_item_shown(graph.node_map()["interactive_setup"]) is False
+
+        # Toggling to All 5 Branches reveals all lanes cleanly
+        graph._toggle_active_only()
+        assert graph._active_only is False
+        assert dpg.is_item_shown(graph.node_map()["interactive_setup"]) is True
+
+        # Selected Step card is removed cleanly; graph toolbar lives right-aligned on subtab row
+        assert not hasattr(wb, "step_card")
+        subtab_children = dpg.get_item_children(wb.subtab_controls_slot, 1) or []
+        assert graph.controls_group in subtab_children
+
+        # Switching to Statement hides graph controls slot; switching back restores it
+        wb.select_subtab("statement")
+        assert bool(dpg.get_item_configuration(wb.subtab_controls_slot)["show"]) is False
+        wb.select_subtab("pipeline")
+        assert bool(dpg.get_item_configuration(wb.subtab_controls_slot)["show"]) is True
+
+        # Full-screen graph hides rails/ledger/chat and moves graph controls to fullscreen bar
+        wb.toggle_graph_fullscreen()
+        assert wb.is_graph_fullscreen is True
+        assert bool(dpg.get_item_configuration(wb.left_rail)["show"]) is False
+        assert bool(dpg.get_item_configuration(wb.chat_container)["show"]) is False
+        assert bool(dpg.get_item_configuration(wb.fs_bar)["show"]) is True
+        assert dpg.get_item_configuration(graph.canvas_viewport)["height"] == -1
+        fs_children = dpg.get_item_children(wb.fs_controls_slot, 1) or []
+        assert graph.controls_group in fs_children
+
+        # Escape restores 3-pane workbench and returns graph controls onto subtab row
+        app._on_escape_key()
+        assert wb.is_graph_fullscreen is False
+        assert bool(dpg.get_item_configuration(wb.left_rail)["show"]) is True
+        assert bool(dpg.get_item_configuration(wb.fs_bar)["show"]) is False
+        assert dpg.get_item_configuration(graph.canvas_viewport)["height"] == 415
+        assert graph.controls_group in (
+            dpg.get_item_children(wb.subtab_controls_slot, 1) or []
+        )
+
+        # Dock Agent Chat left <-> right and collapse/expand bottom Steps drawer
+        assert wb._chat_side == "right"
+        wb.toggle_chat_side()
+        assert wb._chat_side == "left"
+        children_order = dpg.get_item_children(wb.workspace_row, 1) or []
+        assert children_order.index(wb.chat_container) < children_order.index(wb.center_pane)
+        wb.toggle_chat_side()
+        assert wb._chat_side == "right"
+
+        assert wb._steps_expanded is True
+        wb.toggle_steps_drawer()
+        assert wb._steps_expanded is False
+        assert bool(dpg.get_item_configuration(wb.steps_table)["show"]) is False
+        wb.toggle_steps_drawer()
+        assert wb._steps_expanded is True
+        assert bool(dpg.get_item_configuration(wb.steps_table)["show"]) is True
+
+        # Panning moves canvas grid + nodes together while preserving individual entity coords,
+        # hit-testing separates entity drags from empty-grid grab pans with zero box selection
+        assert graph._any_node_hovered_or_active() is False
+        graph._poll_mouse_pan()
+        assert graph._panning_active is False
+        assert graph._lmb_mode == "none"
+
+        orig_pos = graph.get_node_pos("detect_type")
+        orig_scroll = graph.scroll_offset
+        graph.set_node_pos("detect_type", orig_pos[0] + 55.0, orig_pos[1] + 20.0)
+        assert graph.get_node_pos("detect_type") == pytest.approx(
+            (orig_pos[0] + 55.0, orig_pos[1] + 20.0)
+        )
+        graph._pan_by(40.0, 25.0)
+        assert graph.scroll_offset == pytest.approx((orig_scroll[0] + 40.0, orig_scroll[1] + 25.0))
+        # Canvas screen position shifts by pan delta when both grid and nodes pan together
+        assert graph.get_node_pos("detect_type") == pytest.approx(
+            (orig_pos[0] + 95.0, orig_pos[1] + 45.0)
+        )
+
+        def _fire_btn(btn_id: int | str) -> None:
+            dpg.run_callbacks(
+                [[dpg.get_item_callback(btn_id), btn_id, None, dpg.get_item_user_data(btn_id)]]
+            )
+
+        _fire_btn(graph.reset_btn)
+        assert graph.scroll_offset == pytest.approx(orig_scroll)
+        assert graph.get_node_pos("detect_type") == pytest.approx(orig_pos)
+
+        # Clicking graph fullscreen icon button switches in and out of full-screen cleanly
+        _fire_btn(graph.fullscreen_btn)
+        assert wb.is_graph_fullscreen is True
+        _fire_btn(graph.fullscreen_btn)
+        assert wb.is_graph_fullscreen is False
+
+        # Vector graph zoom in / out / reset scales nodes & positions cleanly without integer drift
+        assert graph.graph_zoom == pytest.approx(1.0)
+        moved_before_zoom = (orig_pos[0] + 60.0, orig_pos[1] + 30.0)
+        graph.set_node_pos("detect_type", moved_before_zoom[0], moved_before_zoom[1])
+        _fire_btn(graph.zoom_out_btn)
+        assert graph.graph_zoom == pytest.approx(0.85)
+        assert dpg.get_item_configuration(graph.zoom_pct_btn)["label"] == "85%"
+        scaled_pos = graph.get_node_pos("detect_type")
+        assert scaled_pos != moved_before_zoom
+        _fire_btn(graph.zoom_in_btn)
+        assert graph.graph_zoom == pytest.approx(1.0)
+        assert graph.get_node_pos("detect_type") == pytest.approx(moved_before_zoom)
+        graph.set_graph_zoom(0.2)
+        assert graph.graph_zoom == pytest.approx(0.50)
+        graph.set_graph_zoom(3.0)
+        assert graph.graph_zoom == pytest.approx(1.50)
+        _fire_btn(graph.zoom_pct_btn)
+        assert graph.graph_zoom == pytest.approx(1.0)
+        # Hit testing locates individual node under pointer cleanly and misses empty grid
+        fs_sx, fs_sy = graph.get_node_pos("fetch_statement")
+        rx, ry, _rw, _rh = graph._canvas_bounds()
+        assert graph._node_at_mouse(rx + fs_sx + 10.0, ry + fs_sy + 10.0) == "fetch_statement"
+        assert graph._node_at_mouse(rx + 2.0, ry + 2.0) is None
+
+        # Right-click / step context menu dispatches Run Step & Start Pipeline From Here cleanly
+        single_calls: list[tuple[str, str]] = []
+        graph_calls: list[tuple[str, str | None]] = []
+        app.ctrl.run_single_step = lambda idx, key: single_calls.append((idx, key)) or True  # type: ignore[method-assign]
+        app.ctrl.run_problem_graph = lambda idx, force_from_key=None: graph_calls.append((idx, force_from_key)) or True  # type: ignore[method-assign]
+        graph.open_step_context_menu("detect_type", pos=(120.0, 140.0))
+        assert bool(dpg.get_item_configuration(graph.step_menu)["show"]) is True
+        assert "detect_type" in str(dpg.get_value(graph.menu_title_txt))
+        _fire_btn(graph.menu_run_btn)
+        assert single_calls == [("A", "detect_type")]
+        assert bool(dpg.get_item_configuration(graph.step_menu)["show"]) is False
+        graph.open_step_context_menu("generate_tests", pos=(160.0, 180.0))
+        _fire_btn(graph.menu_start_from_btn)
+        assert graph_calls == [("A", "generate_tests")]
+        assert bool(dpg.get_item_configuration(graph.step_menu)["show"]) is False
+        _fire_btn(graph.reset_btn)
+
+        # Overall app zoom in / out / reset controls scale layout & persist to config.json
+        assert app.zoom_scale == pytest.approx(1.0)
+        assert app.header.zoom_in_btn is not None
+        assert app.header.zoom_out_btn is not None
+        assert app.header.zoom_pct_btn is not None
+        _fire_btn(app.header.zoom_in_btn)
+        assert app.zoom_scale == pytest.approx(1.1)
+        assert dpg.get_item_configuration(app.header.zoom_pct_btn)["label"] == "110%"
+        _fire_btn(app.header.zoom_out_btn)
+        _fire_btn(app.header.zoom_out_btn)
+        assert app.zoom_scale == pytest.approx(0.9)
+        assert dpg.get_item_configuration(app.header.zoom_pct_btn)["label"] == "90%"
+        _fire_btn(app.header.zoom_pct_btn)
+        assert app.zoom_scale == pytest.approx(1.0)
+        app.set_zoom(2.0)
+        assert app.zoom_scale == pytest.approx(1.5)
+        app.set_zoom(0.2)
+        assert app.zoom_scale == pytest.approx(0.75)
+        app.set_zoom(1.2)
+    finally:
+        if app is not None:
+            app.close()
+            app = None
+        gc.collect()
+
+    reopened_zoom = DearPyGuiStudioApp(
+        host="127.0.0.1",
+        port=0,
+        default_output_dir=tmp_path,
+        config_path=tmp_path / "config.json",
+        headless=True,
+    )
+    try:
+        assert reopened_zoom.zoom_scale == pytest.approx(1.2)
+    finally:
+        reopened_zoom.close()
+        gc.collect()
+
+
+def test_import_clean_flow_settings_workspace_and_active_model_format(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import dearpygui.dearpygui as dpg
+
+    from python_app.dpg_ui import DearPyGuiStudioApp
+
+    def _fire(item_id: int | str, app_data: object = None) -> None:
+        dpg.run_callbacks(
+            [[dpg.get_item_callback(item_id), item_id, app_data, dpg.get_item_user_data(item_id)]]
+        )
+
+    cfg_path = tmp_path / "config.json"
+    app: DearPyGuiStudioApp | None = DearPyGuiStudioApp(
+        host="127.0.0.1",
+        port=0,
+        default_output_dir=tmp_path,
+        config_path=cfg_path,
+        headless=True,
+    )
+    try:
+        iv = app.import_view
+        sv = app.system_view
+
+        # Import page should stay minimal: no Active Tab, kind dropdown, workdir, or dump checkboxes
+        for removed_attr in (
+            "tab_btn",
+            "kind_combo",
+            "output_dir_field",
+            "opt_html",
+            "opt_md",
+            "opt_cache",
+            "summary_card",
+        ):
+            assert not hasattr(iv, removed_attr)
+
+        # Before contest load: empty state shown, no cluttered action bar or table
+        assert bool(dpg.get_item_configuration(iv.empty_state_group)["show"]) is True
+        assert bool(dpg.get_item_configuration(iv.actions_bar)["show"]) is False
+        assert bool(dpg.get_item_configuration(iv.contest_hdr_group)["show"]) is False
+        assert bool(dpg.get_item_configuration(iv.problems_table)["show"]) is False
+
+        # Auto-detection trigger from Import search input sends kind="Auto"
+        detected_calls: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            app.ctrl,
+            "detect_contest",
+            lambda raw, kind="Auto": detected_calls.append((raw, kind)),
+        )
+        dpg.set_value(iv.input_field, "https://codeforces.com/group/abc123/contest/720395")
+        _fire(iv.detect_btn)
+        assert detected_calls == [
+            ("https://codeforces.com/group/abc123/contest/720395", "Auto")
+        ]
+
+        # After loading contest problems: header & contextual actions appear
+        contest = DetectedContest(
+            contest_id=720395,
+            kind="group",
+            title="Group Practice",
+            url="https://codeforces.com/group/abc123/contest/720395",
+            base_path="/group/abc123/contest/720395",
+            problems=[
+                DetectedProblem(
+                    index="A",
+                    name="Alpha",
+                    url="https://codeforces.com/group/abc123/contest/720395/problem/A",
+                    statement_text="Alpha statement",
+                ),
+                DetectedProblem(
+                    index="B",
+                    name="Beta",
+                    url="https://codeforces.com/group/abc123/contest/720395/problem/B",
+                    statement_text="Beta statement",
+                ),
+            ],
+        )
+        app.ctrl.apply_detected_contest(contest)
+        assert bool(dpg.get_item_configuration(iv.empty_state_group)["show"]) is False
+        assert bool(dpg.get_item_configuration(iv.contest_hdr_group)["show"]) is True
+        assert bool(dpg.get_item_configuration(iv.actions_bar)["show"]) is True
+        assert dpg.get_item_configuration(iv.dump_btn)["label"] == "Dump & Run (2)"
+
+        # Clearing selection hides the contextual action strip cleanly
+        _fire(iv.sel_none_btn)
+        assert len(app.ctrl.selected_indices) == 0
+        assert bool(dpg.get_item_configuration(iv.actions_bar)["show"]) is False
+        assert bool(dpg.get_value(iv.select_all_chk)) is False
+
+        # Selecting one problem reveals options scoped to that selection
+        app.ctrl.toggle_problem_selected("B", True)
+        assert bool(dpg.get_item_configuration(iv.actions_bar)["show"]) is True
+        assert dpg.get_item_configuration(iv.dump_btn)["label"] == "Dump & Run (1)"
+
+        # Toggling Select All checkbox selects all then deselects all cleanly
+        _fire(iv.select_all_chk, True)
+        assert app.ctrl.selected_indices == {"A", "B"}
+        assert bool(dpg.get_value(iv.select_all_chk)) is True
+
+        # Workspace dir & dump options live in Settings and persist cleanly to config.json
+        _fire(app.header.nav_buttons["settings"])
+        assert app.ctrl.active_stage == "system"
+        assert app.system_view.active_subtab == "settings"
+
+        custom_ws = tmp_path / "custom_dumps"
+        dpg.set_value(sv.cfg_output_dir, str(custom_ws))
+        _fire(sv.opt_html, False)
+        _fire(sv.opt_img, True)
+        sv.save_settings_from_inputs()
+        assert app.ctrl.output_dir.resolve() == custom_ws.resolve()
+        assert app.ctrl.config.save_html is False
+        assert app.ctrl.config.download_images is True
+
+        saved_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert Path(saved_cfg["output_dir"]).resolve() == custom_ws.resolve()
+        assert saved_cfg["save_html"] is False
+        assert saved_cfg["download_images"] is True
+
+        # Active Model card in both AI Models and Settings shows structured fields
+        app.ctrl.select_model_profile("gemini-4-live")
+        sv.refresh(force=True)
+        hero_name = str(dpg.get_value(sv.hero_name_txt))
+        assert "(" not in hero_name or hero_name.count("(") == 0 or "gemini-4-live" not in hero_name
+        assert str(dpg.get_value(sv.hero_model_id_txt)) == "gemini-4-live"
+        assert "genai_live" in str(dpg.get_value(sv.hero_proto_txt))
+        assert "KEY" in str(dpg.get_value(sv.hero_status_txt))
+        assert str(dpg.get_value(sv.settings_active_name_txt)) == hero_name
+        assert "KEY" in str(dpg.get_value(sv.settings_active_status_txt))
+        assert "gemini-4-live" in str(dpg.get_value(sv.settings_active_model_txt))
+        assert "Live" in str(dpg.get_value(sv.settings_active_proto_txt))
+    finally:
+        if app is not None:
+            app.close()
+            app = None
+        gc.collect()
+
+
+def test_model_test_chat_sends_custom_message_and_renders_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from python_app.dpg_ui import DearPyGuiStudioApp
+
+    cfg_path = tmp_path / "config.json"
+    save_config(AppConfig(gemini_api_key=""), cfg_path)
+    app: DearPyGuiStudioApp | None = DearPyGuiStudioApp(
+        host="127.0.0.1",
+        port=0,
+        default_output_dir=tmp_path,
+        config_path=cfg_path,
+        headless=True,
+    )
+    sent_prompts: list[str | None] = []
+
+    async def _fake_test_profile(
+        profile: Any,
+        *,
+        api_key: str | None = None,
+        config_path: Path | None = None,
+        timeout_s: float = 35.0,
+        prompt: str | None = None,
+    ) -> dict[str, Any]:
+        del api_key, config_path, timeout_s
+        sent_prompts.append(prompt)
+        if prompt and "fail" in prompt.lower():
+            raise RuntimeError("Simulated backend timeout")
+        return {
+            "ok": True,
+            "backend": profile.backend,
+            "is_live": False,
+            "model_id": profile.model_id,
+            "prompt": prompt or "",
+            "reply": (
+                f"Reply from {profile.model_id}: "
+                + ("Line1\nLine2 with full non-truncated detail.")
+            ),
+            "elapsed_ms": 42,
+        }
+
+    monkeypatch.setattr("python_app.app_state.test_model_profile", _fake_test_profile)
+    try:
+        app.show_stage("system")
+        sv = app.system_view
+        active = app.ctrl.active_profile()
+
+        # Clicking Test opens the Model Test Chat window
+        sv._on_test_model(0, None, active.id)
+        assert bool(dpg.get_item_configuration(sv.test_chat_win)["show"]) is True
+        assert str(dpg.get_value(sv.test_chat_id_txt)) == active.model_id
+
+        # Typing a message and clicking Send appends user + full model reply bubbles
+        dpg.set_value(sv.test_chat_input, "Explain DP in one line")
+        sv.send_test_chat_message()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            app.pump()
+            if len(sv._test_chat_messages) >= 2:
+                break
+            time.sleep(0.02)
+
+        assert sent_prompts == ["Explain DP in one line"]
+        assert len(sv._test_chat_messages) == 2
+        assert sv._test_chat_messages[0]["role"] == "user"
+        assert sv._test_chat_messages[0]["text"] == "Explain DP in one line"
+        assert sv._test_chat_messages[1]["role"] == "model"
+        assert "Line2 with full non-truncated detail." in sv._test_chat_messages[1]["text"]
+        assert "42 ms" in sv._test_chat_messages[1]["meta"]
+        assert "OK" in str(dpg.get_value(sv.test_chat_status_txt))
+        assert len(dpg.get_item_children(sv.test_chat_feed, 1) or []) == 2
+
+        # Sending a failing prompt renders an error bubble without closing the chat
+        sv.send_test_chat_message("Please fail now")
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            app.pump()
+            if len(sv._test_chat_messages) >= 4:
+                break
+            time.sleep(0.02)
+
+        assert sv._test_chat_messages[2]["role"] == "user"
+        assert sv._test_chat_messages[3]["role"] == "error"
+        assert "Simulated backend timeout" in sv._test_chat_messages[3]["text"]
+        assert "Failed" in str(dpg.get_value(sv.test_chat_status_txt))
+    finally:
+        if app is not None:
+            app.close()
+            app = None
+        gc.collect()
+

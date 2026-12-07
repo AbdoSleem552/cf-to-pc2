@@ -39,8 +39,8 @@ def resolve_python_executable() -> str:
 _PLACEHOLDER_KEYS = {"", "YOUR_API_KEY", "YOUR_GEMINI_API_KEY", "PASTE_API_KEY_HERE"}
 
 PIPELINE_NODE_CONFIG_FIELDS: tuple[str, ...] = (
-    "enable_ai_detect_type",
     "enable_pdf_extract",
+    "enable_ai_detect_type",
     "enable_ai_generate_tests",
     "enable_dump_solutions",
     "enable_run_ac_pc2",
@@ -182,6 +182,7 @@ class AppConfig:
     bridge_port: int = 8765
     output_dir: str = "dumps"
     problem_db_dir: str = "problems_db"
+    app_zoom: float = 1.0
     save_html: bool = True
     save_markdown: bool = True
     save_samples: bool = True
@@ -249,6 +250,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         bridge_port=int(raw.get("bridge_port") or 8765),
         output_dir=str(raw.get("output_dir") or "dumps").strip(),
         problem_db_dir=str(raw.get("problem_db_dir") or "problems_db").strip(),
+        app_zoom=min(1.5, max(0.75, float(raw.get("app_zoom", 1.0)))),
         save_html=_parse_bool(raw.get("save_html"), True),
         save_markdown=_parse_bool(raw.get("save_markdown"), True),
         save_samples=_parse_bool(raw.get("save_samples"), True),

@@ -32,31 +32,68 @@ class AgentChatPanel:
         *,
         on_send: Callable[[str, set[str]], Any] | None = None,
         on_clear: Callable[[], None] | None = None,
+        on_dock_toggle: Callable[[], None] | None = None,
+        on_collapse: Callable[[], None] | None = None,
     ) -> None:
         self.themes = themes
         self._on_send = on_send
         self._on_clear = on_clear
+        self._on_dock_toggle = on_dock_toggle
+        self._on_collapse = on_collapse
         self._rendered_sig: tuple[object, ...] = ()
         self._last_flow_id: int = 0
         self._last_msg_count: int = 0
         self._last_tail_len: int = 0
         self._expanded_indices: set[int] = set()
         self._scroll_frames: int = 0
+        self._zoom_scale: float = 1.0
 
         with dpg.child_window(
             parent=parent, border=True, no_scrollbar=True, no_scroll_with_mouse=True
         ) as self.root:
             dpg.bind_item_theme(self.root, themes.card_child)
-            with dpg.group(horizontal=True):
-                title = dpg.add_text("Agent Trace & Chat", color=PALETTE["text"])
-                if themes.heading_font is not None:
-                    dpg.bind_item_font(title, themes.heading_font)
-                dpg.add_spacer(width=18)
-                clr_btn = dpg.add_button(
-                    label="Clear",
-                    callback=self._handle_clear,
-                )
-                dpg.bind_item_theme(clr_btn, themes.secondary_btn)
+            with dpg.table(
+                header_row=False,
+                policy=dpg.mvTable_SizingStretchProp,
+                borders_innerH=False,
+                borders_outerH=False,
+                borders_innerV=False,
+                borders_outerV=False,
+            ):
+                dpg.add_table_column(init_width_or_weight=1.0)
+                dpg.add_table_column(width_fixed=True)
+                with dpg.table_row():
+                    title = dpg.add_text("Agent Trace & Chat", color=PALETTE["text"])
+                    if themes.heading_font is not None:
+                        dpg.bind_item_font(title, themes.heading_font)
+                    with dpg.group(horizontal=True):
+                        self.dock_btn: int | str | None = None
+                        self.collapse_btn: int | str | None = None
+                        if on_dock_toggle is not None:
+                            self.dock_btn = dpg.add_image_button(
+                                themes.icons["dock_left"],
+                                width=18,
+                                height=18,
+                                callback=self._handle_dock_toggle,
+                            )
+                            dpg.bind_item_theme(self.dock_btn, themes.icon_btn)
+                            with dpg.tooltip(self.dock_btn):
+                                dpg.add_text("Move Agent Chat Left / Right")
+                        if on_collapse is not None:
+                            self.collapse_btn = dpg.add_image_button(
+                                themes.icons["chevron_right"],
+                                width=18,
+                                height=18,
+                                callback=self._handle_collapse,
+                            )
+                            dpg.bind_item_theme(self.collapse_btn, themes.icon_btn)
+                            with dpg.tooltip(self.collapse_btn):
+                                dpg.add_text("Hide Agent Chat")
+                        clr_btn = dpg.add_button(
+                            label="Clear",
+                            callback=self._handle_clear,
+                        )
+                        dpg.bind_item_theme(clr_btn, themes.secondary_btn)
 
             with dpg.group(horizontal=True):
                 dpg.add_text("Show:", color=PALETTE["muted"])
@@ -103,10 +140,41 @@ class AgentChatPanel:
 
         self._last_flow: ProblemFlowState | None = None
 
+    def apply_zoom(self, scale: float) -> None:
+        self._zoom_scale = scale
+        dpg.configure_item(self.feed, height=-max(90, round(108 * scale)))
+        dpg.configure_item(self.input_box, height=max(44, round(54 * scale)))
+        if self._last_flow is not None:
+            self.render_flow(self._last_flow, force=True)
+
     def _handle_clear(self) -> None:
         self._expanded_indices.clear()
         if self._on_clear is not None:
             self._on_clear()
+
+    def _handle_dock_toggle(self) -> None:
+        if self._on_dock_toggle is not None:
+            self._on_dock_toggle()
+
+    def _handle_collapse(self) -> None:
+        if self._on_collapse is not None:
+            self._on_collapse()
+
+    def set_dock_side(self, side: str) -> None:
+        if self.dock_btn is not None and dpg.does_item_exist(self.dock_btn):
+            dpg.configure_item(
+                self.dock_btn,
+                texture_tag=self.themes.icons[
+                    "dock_right" if side == "left" else "dock_left"
+                ],
+            )
+        if self.collapse_btn is not None and dpg.does_item_exist(self.collapse_btn):
+            dpg.configure_item(
+                self.collapse_btn,
+                texture_tag=self.themes.icons[
+                    "chevron_left" if side == "left" else "chevron_right"
+                ],
+            )
 
     def _on_toggle_card_details(
         self, _sender: int | str, _app_data: Any, user_data: Any
@@ -237,9 +305,10 @@ class AgentChatPanel:
 
             # Use a natural-height group inside self.feed so every message bubble sizes
             # cleanly to its content instead of expanding to 100% of feed height.
+            wrap_w = max(240, round(335 * self._zoom_scale))
             with dpg.group(parent=self.feed):
                 dpg.add_text(header, color=role_col)
-                dpg.add_text(body_text, wrap=335, color=PALETTE["text"])
+                dpg.add_text(body_text, wrap=wrap_w, color=PALETTE["text"])
                 if details and not show_details:
                     dt_btn = dpg.add_button(
                         label="Hide Details" if idx in self._expanded_indices else "Show Details",

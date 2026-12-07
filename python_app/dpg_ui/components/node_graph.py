@@ -1,56 +1,71 @@
-"""Interactive Dear PyGui node-editor workflow graph across all 5 problem branches."""
+"""Interactive vector canvas workflow graph with zero-marquee pan, entity drag & zoom."""
 
 from __future__ import annotations
 
+import contextlib
+import math
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 import dearpygui.dearpygui as dpg
 
-from ...dumper import ProblemFlowState, StepRecord
+from ...dumper import ProblemFlowState, StepRecord, resolve_active_branch
 from ..theme import PALETTE, STATUS_RGBA, ThemeHandles
 
-_NODE_POSITIONS: dict[str, tuple[float, float]] = {
-    # Prepare row (top)
-    "fetch_statement": (16, 16),
-    "save_files": (186, 16),
-    "save_samples": (356, 16),
-    "download_images": (526, 16),
-    "detect_type": (696, 16),
-    "pdf_extract": (866, 16),
-    # Standard branch row
-    "generate_tests": (16, 134),
-    "dump_solutions": (186, 134),
-    "run_ac_pc2": (356, 134),
-    "verify_outputs": (526, 134),
-    "check_wa": (696, 134),
-    "check_tle": (866, 134),
-    "check_re": (1036, 134),
-    # Scripted branch rows
-    "checker_setup": (186, 250),
-    "checker_test_ac": (356, 250),
-    "checker_test_wrong": (526, 250),
-    "interactive_setup": (186, 360),
-    "interactive_test_ac": (356, 360),
-    "interactive_test_wrong": (526, 360),
-    "comm_setup": (186, 470),
-    "comm_test_ac": (356, 470),
-    "comm_test_wrong": (526, 470),
-    "output_only_setup": (186, 580),
-    "output_only_test_ac": (356, 580),
-    "output_only_test_wrong": (526, 580),
-    "finish": (1206, 250),
+_TRUNK_KEYS: tuple[str, ...] = (
+    "fetch_statement",
+    "save_files",
+    "save_samples",
+    "download_images",
+    "pdf_extract",
+    "detect_type",
+)
+
+_LANE_KEYS: dict[str, tuple[str, ...]] = {
+    "standard": (
+        "dump_solutions",
+        "generate_tests",
+        "run_ac_pc2",
+        "verify_outputs",
+        "check_wa",
+        "check_tle",
+        "check_re",
+    ),
+    "custom_checker": (
+        "dump_solutions",
+        "checker_setup",
+        "checker_test_ac",
+        "checker_test_wrong",
+    ),
+    "interactive": (
+        "dump_solutions",
+        "interactive_setup",
+        "interactive_test_ac",
+        "interactive_test_wrong",
+    ),
+    "communication": (
+        "dump_solutions",
+        "comm_setup",
+        "comm_test_ac",
+        "comm_test_wrong",
+    ),
+    "output_only": (
+        "dump_solutions",
+        "output_only_setup",
+        "output_only_test_ac",
+        "output_only_test_wrong",
+    ),
 }
 
 _SHORT_TITLES: dict[str, str] = {
-    "fetch_statement": "Fetch Statement",
-    "save_files": "Save Problem",
-    "save_samples": "Save Samples",
-    "download_images": "Images",
-    "detect_type": "Detect Type (AI)",
-    "pdf_extract": "PDF Extract (AI)",
-    "generate_tests": "Gen Tests (AI)",
+    "fetch_statement": "1. Statement",
+    "save_files": "2. Save Files",
+    "save_samples": "3. Samples",
+    "download_images": "4. Images",
+    "pdf_extract": "5. Extract PDF",
+    "detect_type": "6. Detect Type",
     "dump_solutions": "Dump Solutions",
+    "generate_tests": "Gen Tests (AI)",
     "run_ac_pc2": "Run AC (PC^2)",
     "verify_outputs": "Verify Outputs",
     "check_wa": "Check WA",
@@ -71,9 +86,39 @@ _SHORT_TITLES: dict[str, str] = {
     "finish": "Complete",
 }
 
+_STATUS_LABEL: dict[str, str] = {
+    "pending": "Pending",
+    "queued": "Queued",
+    "running": "Running",
+    "done": "Done",
+    "skipped": "Skipped",
+    "failed": "Failed",
+}
+
+_HEADER_FILL: dict[str, tuple[int, int, int, int]] = {
+    "pending": (44, 44, 40, 255),
+    "queued": (44, 44, 40, 255),
+    "running": (150, 74, 48, 255),
+    "done": (22, 86, 62, 255),
+    "skipped": (38, 38, 35, 255),
+    "failed": (122, 38, 42, 255),
+}
+
+LmbMode = Literal["none", "entity", "pan", "ignore"]
+
 
 class WorkflowNodeGraph:
-    """Interactive Dear PyGui `node_editor` synced to a problem's `ProblemFlowState`."""
+    """Interactive vector canvas graph: empty grab pans grid, node grab moves entity, zero marquee."""
+
+    _CARD_W: float = 146.0
+    _CARD_H: float = 60.0
+    _PITCH_X: float = 186.0
+    _PITCH_Y: float = 94.0
+    _ORIGIN_X: float = 28.0
+    _ORIGIN_Y: float = 24.0
+    _DEFAULT_PAN: tuple[float, float] = (14.0, 14.0)
+    _MIN_ZOOM: float = 0.50
+    _MAX_ZOOM: float = 1.50
 
     def __init__(
         self,
@@ -81,186 +126,993 @@ class WorkflowNodeGraph:
         themes: ThemeHandles,
         *,
         on_select_step: Callable[[str], None] | None = None,
+        on_toggle_fullscreen: Callable[[], None] | None = None,
+        on_run_step: Callable[[str], Any] | None = None,
+        on_start_from_step: Callable[[str], Any] | None = None,
+        on_stop_run: Callable[[], Any] | None = None,
+        can_start_from_step: Callable[[str], bool] | None = None,
+        is_busy: Callable[[], bool] | None = None,
+        controls_parent: int | str | None = None,
         height: int = 340,
     ) -> None:
         self.themes = themes
         self._on_select_step = on_select_step
+        self._on_toggle_fullscreen = on_toggle_fullscreen
+        self._on_run_step = on_run_step
+        self._on_start_from_step = on_start_from_step
+        self._on_stop_run = on_stop_run
+        self._can_start_from_step = can_start_from_step
+        self._is_busy = is_busy
         self._flow: ProblemFlowState | None = None
         self._selected_key: str = "detect_type"
+        self._menu_step_key: str = "detect_type"
+        self._hovered_key: str | None = None
+        self._active_only: bool = True
+        self._is_fullscreen: bool = False
+        self._active_branch: str = "standard"
 
         self._node_ids: dict[str, int | str] = {}
-        self._in_attrs: dict[str, int | str] = {}
-        self._out_attrs: dict[str, int | str] = {}
-        self._status_btns: dict[str, int | str] = {}
+        self._logical_pos: dict[str, tuple[float, float]] = {}
+        self._step_map: dict[str, StepRecord] = {}
+        self._visible_edges: list[tuple[str, str, str]] = []
         self._link_ids: list[int | str] = []
         self._rendered_keys: tuple[str, ...] = ()
+        self._edge_sig: tuple[tuple[str, str, str], ...] = ()
+        self._visible_keys: set[str] = set()
 
-        with dpg.group(parent=parent):
-            with dpg.group(horizontal=True):
+        self._graph_zoom: float = 1.0
+        self._pan_x: float = self._DEFAULT_PAN[0]
+        self._pan_y: float = self._DEFAULT_PAN[1]
+        self._viewport_size: tuple[float, float] = (820.0, float(height))
+        self._dirty_canvas: bool = True
+
+        self._panning_active: bool = False
+        self._lmb_was_down: bool = False
+        self._lmb_mode: LmbMode = "none"
+        self._dragged_key: str | None = None
+        self._rmb_was_down: bool = False
+        self._rmb_hit_key: str | None = None
+        self._rmb_dragged: bool = False
+        self._rmb_start_pos: tuple[float, float] = (0.0, 0.0)
+        self._last_mouse_pos: tuple[float, float] = (0.0, 0.0)
+
+        with dpg.group(parent=parent) as self.root:
+            if controls_parent is None:
+                with dpg.table(
+                    header_row=False,
+                    policy=dpg.mvTable_SizingStretchProp,
+                    borders_innerH=False,
+                    borders_outerH=False,
+                    borders_innerV=False,
+                    borders_outerV=False,
+                ):
+                    dpg.add_table_column(init_width_or_weight=1.0)
+                    dpg.add_table_column(width_fixed=True)
+                    with dpg.table_row():
+                        self.summary_text = dpg.add_text("", color=PALETTE["warn"])
+                        ctrl_slot: int | str = dpg.add_group(horizontal=True)
+            else:
                 self.summary_text = dpg.add_text(
-                    "Pipeline Graph — click any node to inspect, run, or start from that step",
-                    color=PALETTE["muted"],
+                    "", parent=controls_parent, color=PALETTE["warn"]
                 )
-            self.editor = dpg.add_node_editor(
+                ctrl_slot = controls_parent
+
+            with dpg.group(parent=ctrl_slot, horizontal=True) as self.controls_group:
+                self.focus_btn = dpg.add_button(
+                    label="Active Branch",
+                    callback=self._toggle_active_only,
+                )
+                dpg.bind_item_theme(self.focus_btn, themes.subtab_active)
+
+                self.zoom_out_btn = dpg.add_image_button(
+                    themes.icons["zoom_out"],
+                    width=14,
+                    height=14,
+                    callback=self.graph_zoom_out,
+                )
+                dpg.bind_item_theme(self.zoom_out_btn, themes.compact_icon_btn)
+                with dpg.tooltip(self.zoom_out_btn):
+                    dpg.add_text("Zoom Out Graph Nodes (Alt+Wheel)")
+
+                self.zoom_pct_btn = dpg.add_button(
+                    label="100%",
+                    callback=self.reset_graph_zoom,
+                )
+                dpg.bind_item_theme(self.zoom_pct_btn, themes.subtle_btn)
+                with dpg.tooltip(self.zoom_pct_btn):
+                    dpg.add_text("Reset Graph Zoom to 100%")
+
+                self.zoom_in_btn = dpg.add_image_button(
+                    themes.icons["zoom_in"],
+                    width=14,
+                    height=14,
+                    callback=self.graph_zoom_in,
+                )
+                dpg.bind_item_theme(self.zoom_in_btn, themes.compact_icon_btn)
+                with dpg.tooltip(self.zoom_in_btn):
+                    dpg.add_text("Zoom In Graph Nodes (Alt+Wheel)")
+
+                self.reset_btn = dpg.add_image_button(
+                    themes.icons["reset"],
+                    width=14,
+                    height=14,
+                    callback=self.reset_layout,
+                )
+                dpg.bind_item_theme(self.reset_btn, themes.compact_icon_btn)
+                with dpg.tooltip(self.reset_btn):
+                    dpg.add_text(
+                        "Reset Layout (Drag grid: pan | Drag node: move | Right-click node: actions)"
+                    )
+
+                self.fullscreen_btn = dpg.add_image_button(
+                    themes.icons["fullscreen"],
+                    width=14,
+                    height=14,
+                    callback=self._handle_toggle_fullscreen,
+                )
+                dpg.bind_item_theme(
+                    self.fullscreen_btn, themes.compact_icon_btn
+                )
+                with dpg.tooltip(self.fullscreen_btn):
+                    dpg.add_text("Full Screen Graph (Esc to exit)")
+
+            with dpg.child_window(
+                width=-1,
                 height=height,
-                minimap=True,
-                minimap_location=dpg.mvNodeMiniMap_Location_BottomRight,
+                border=False,
+                no_scrollbar=True,
+                no_scroll_with_mouse=True,
+            ) as self.canvas_viewport:
+                dpg.bind_item_theme(self.canvas_viewport, themes.transparent_child)
+                self.editor = dpg.add_drawlist(width=820, height=max(160, height))
+                self.grid_layer = dpg.add_draw_layer(parent=self.editor)
+                self.links_layer = dpg.add_draw_layer(parent=self.editor)
+
+        # Floating context menu shown when right-clicking / double-clicking any step node
+        self.step_menu = dpg.add_window(
+            popup=True,
+            no_title_bar=True,
+            no_move=True,
+            no_resize=True,
+            autosize=True,
+            show=False,
+        )
+        dpg.bind_item_theme(self.step_menu, themes.popup_window)
+        self.menu_title_txt = dpg.add_text(
+            "Selected Step", parent=self.step_menu, color=PALETTE["text"]
+        )
+        if themes.heading_font is not None:
+            dpg.bind_item_font(self.menu_title_txt, themes.heading_font)
+        self.menu_status_txt = dpg.add_text(
+            "pending", parent=self.step_menu, color=PALETTE["muted"]
+        )
+        dpg.add_separator(parent=self.step_menu)
+        self.menu_run_btn = dpg.add_button(
+            label="Run This Step Only",
+            width=215,
+            parent=self.step_menu,
+            callback=self._on_menu_run_step,
+        )
+        dpg.bind_item_theme(self.menu_run_btn, themes.secondary_btn)
+        self.menu_start_from_btn = dpg.add_button(
+            label="Start Pipeline From Here ->",
+            width=215,
+            parent=self.step_menu,
+            callback=self._on_menu_start_from_step,
+        )
+        dpg.bind_item_theme(self.menu_start_from_btn, themes.primary_btn)
+        self.menu_stop_btn = dpg.add_button(
+            label="Stop Active Run",
+            width=215,
+            show=False,
+            parent=self.step_menu,
+            callback=self._on_menu_stop_run,
+        )
+        dpg.bind_item_theme(self.menu_stop_btn, themes.danger_btn)
+
+        with dpg.handler_registry():
+            dpg.add_mouse_wheel_handler(callback=self._on_mouse_wheel)
+
+    @property
+    def scroll_offset(self) -> tuple[float, float]:
+        return (self._pan_x, self._pan_y)
+
+    @property
+    def graph_zoom(self) -> float:
+        return self._graph_zoom
+
+    def set_height(self, height: int) -> None:
+        if dpg.does_item_exist(self.canvas_viewport):
+            dpg.configure_item(self.canvas_viewport, height=height)
+            if height > 20 and dpg.does_item_exist(self.editor):
+                dpg.configure_item(self.editor, height=height)
+                self._viewport_size = (self._viewport_size[0], float(height))
+            self._sync_editor_size()
+            self._dirty_canvas = True
+            self._redraw_canvas()
+
+    def _sync_editor_size(self) -> bool:
+        if not dpg.does_item_exist(self.canvas_viewport) or not dpg.does_item_exist(self.editor):
+            return False
+        with contextlib.suppress(Exception):
+            vw_raw, vh_raw = dpg.get_item_rect_size(self.canvas_viewport)
+            if vw_raw and vh_raw and vw_raw > 10 and vh_raw > 10:
+                tw = max(100, int(vw_raw))
+                th = max(100, int(vh_raw))
+                if (
+                    abs(float(tw) - self._viewport_size[0]) > 1.0
+                    or abs(float(th) - self._viewport_size[1]) > 1.0
+                ):
+                    self._viewport_size = (float(tw), float(th))
+                    dpg.configure_item(self.editor, width=tw, height=th)
+                    self._dirty_canvas = True
+                    return True
+        return False
+
+    def get_node_pos(self, step_key: str) -> tuple[float, float]:
+        """Return screen coordinates `(x, y)` of the node's top-left corner."""
+        wx, wy = self._logical_pos.get(step_key, (0.0, 0.0))
+        return (self._pan_x + wx * self._graph_zoom, self._pan_y + wy * self._graph_zoom)
+
+    def set_node_pos(self, step_key: str, sx: float, sy: float) -> None:
+        """Move an individual node via screen coordinates `(sx, sy)` and redraw cleanly."""
+        z = max(0.01, self._graph_zoom)
+        self._logical_pos[step_key] = ((sx - self._pan_x) / z, (sy - self._pan_y) / z)
+        self._dirty_canvas = True
+        self._sync_editor_size()
+        self._redraw_canvas()
+
+    def _toggle_active_only(self) -> None:
+        self._active_only = not self._active_only
+        dpg.configure_item(
+            self.focus_btn,
+            label="Active Branch" if self._active_only else "All 5 Branches",
+        )
+        dpg.bind_item_theme(
+            self.focus_btn,
+            self.themes.subtab_active if self._active_only else self.themes.secondary_btn,
+        )
+        if self._flow is not None:
+            self.render_flow(self._flow, selected_key=self._selected_key, force_layout=True)
+
+    def _handle_toggle_fullscreen(self) -> None:
+        if self._on_toggle_fullscreen is not None:
+            self._on_toggle_fullscreen()
+
+    def set_fullscreen_state(self, is_full: bool, *, editor_height: int) -> None:
+        self._is_fullscreen = is_full
+        self.set_height(editor_height)
+        icon_key = "exit_fullscreen" if is_full else "fullscreen"
+        dpg.configure_item(self.fullscreen_btn, texture_tag=self.themes.icons[icon_key])
+        dpg.bind_item_theme(
+            self.fullscreen_btn,
+            self.themes.compact_icon_btn_active
+            if is_full
+            else self.themes.compact_icon_btn,
+        )
+        if self._flow is not None:
+            self.reset_layout()
+
+    def set_graph_zoom(
+        self,
+        scale: float,
+        *,
+        anchor_screen: tuple[float, float] | None = None,
+    ) -> float:
+        old_z = self._graph_zoom
+        new_z = round(min(self._MAX_ZOOM, max(self._MIN_ZOOM, float(scale))), 2)
+        if anchor_screen is None:
+            anchor_screen = (
+                self._viewport_size[0] * 0.5,
+                self._viewport_size[1] * 0.5,
             )
+        ax, ay = anchor_screen
+        if old_z > 0.01:
+            world_ax = (ax - self._pan_x) / old_z
+            world_ay = (ay - self._pan_y) / old_z
+            self._pan_x = ax - world_ax * new_z
+            self._pan_y = ay - world_ay * new_z
+        self._graph_zoom = new_z
+        if dpg.does_item_exist(self.zoom_pct_btn):
+            dpg.configure_item(self.zoom_pct_btn, label=f"{round(new_z * 100)}%")
+        self._dirty_canvas = True
+        self._sync_editor_size()
+        self._redraw_canvas()
+        return new_z
+
+    def graph_zoom_in(self) -> float:
+        return self.set_graph_zoom(self._graph_zoom + 0.15)
+
+    def graph_zoom_out(self) -> float:
+        return self.set_graph_zoom(self._graph_zoom - 0.15)
+
+    def reset_graph_zoom(self) -> float:
+        return self.set_graph_zoom(1.0)
+
+    def reset_layout(self) -> None:
+        self._pan_x, self._pan_y = self._DEFAULT_PAN
+        if self._flow is not None:
+            self._logical_pos = self._compute_layout(self._flow.steps)
+        self._dirty_canvas = True
+        self._sync_editor_size()
+        self._redraw_canvas()
+
+    def _pan_by(self, dx: float, dy: float) -> None:
+        if abs(dx) < 0.01 and abs(dy) < 0.01:
+            return
+        self._pan_x += dx
+        self._pan_y += dy
+        self._dirty_canvas = True
+        self._sync_editor_size()
+        self._redraw_canvas()
+
+    def _canvas_bounds(self) -> tuple[float, float, float, float]:
+        if not dpg.does_item_exist(self.editor):
+            return (0.0, 0.0, self._viewport_size[0], self._viewport_size[1])
+        with contextlib.suppress(Exception):
+            rmin = dpg.get_item_rect_min(self.editor)
+            rsize = dpg.get_item_rect_size(self.editor)
+            if rmin and rsize and rsize[0] > 4 and rsize[1] > 4:
+                return (float(rmin[0]), float(rmin[1]), float(rsize[0]), float(rsize[1]))
+        return (0.0, 0.0, self._viewport_size[0], self._viewport_size[1])
+
+    def _is_in_canvas(self, mx: float, my: float) -> bool:
+        if not dpg.does_item_exist(self.editor):
+            return False
+        hovered = bool(
+            dpg.is_item_hovered(self.editor) or dpg.is_item_hovered(self.canvas_viewport)
+        )
+        rx, ry, rw, rh = self._canvas_bounds()
+        return hovered or (rx <= mx <= rx + rw and ry <= my <= ry + rh)
+
+    def _node_at_mouse(self, mx: float, my: float) -> str | None:
+        """Return step key under global mouse position `(mx, my)`, or None for empty canvas."""
+        rx, ry, rw, rh = self._canvas_bounds()
+        lx = mx - rx
+        ly = my - ry
+        if lx < 0.0 or ly < 0.0 or lx > rw or ly > rh:
+            return None
+        z = self._graph_zoom
+        cw = self._CARD_W * z
+        ch = self._CARD_H * z
+        ordered = [k for k in self._rendered_keys if k in self._visible_keys]
+        if self._selected_key in ordered:
+            ordered.remove(self._selected_key)
+            ordered.append(self._selected_key)
+        for key in reversed(ordered):
+            sx, sy = self.get_node_pos(key)
+            if (sx - 4.0) <= lx <= (sx + cw + 4.0) and (sy - 4.0) <= ly <= (sy + ch + 4.0):
+                return key
+        return None
+
+    def _any_node_hovered_or_active(self) -> bool:
+        return self._hovered_key is not None or self._dragged_key is not None
+
+    def _on_mouse_wheel(self, _sender: int | str, app_data: Any) -> None:
+        if not dpg.does_item_exist(self.editor):
+            return
+        try:
+            mx, my = dpg.get_mouse_pos(local=False)
+        except Exception:  # noqa: BLE001
+            return
+        if not (
+            dpg.is_item_hovered(self.editor)
+            or dpg.is_item_hovered(self.canvas_viewport)
+        ):
+            return
+        if dpg.is_key_down(dpg.mvKey_LControl) or dpg.is_key_down(dpg.mvKey_RControl):
+            return
+        delta = float(app_data or 0.0)
+        if delta == 0.0:
+            return
+        rx, ry, _rw, _rh = self._canvas_bounds()
+        if dpg.is_key_down(dpg.mvKey_LAlt) or dpg.is_key_down(dpg.mvKey_RAlt):
+            step = 0.15 if delta > 0 else -0.15
+            self.set_graph_zoom(
+                self._graph_zoom + step,
+                anchor_screen=(float(mx) - rx, float(my) - ry),
+            )
+            return
+        shift_held = bool(
+            dpg.is_key_down(dpg.mvKey_LShift) or dpg.is_key_down(dpg.mvKey_RShift)
+        )
+        if shift_held:
+            self._pan_by(delta * 56.0, 0.0)
+        else:
+            self._pan_by(0.0, delta * 48.0)
+
+    def _select_step_key(self, key: str) -> None:
+        if key == self._selected_key:
+            return
+        self._selected_key = key
+        if self._on_select_step is not None:
+            self._on_select_step(key)
+        self._dirty_canvas = True
+        self._sync_editor_size()
+        self._redraw_canvas()
+
+    def open_step_context_menu(
+        self, step_key: str, *, pos: tuple[float, float] | None = None
+    ) -> None:
+        """Open the step action context popup for `step_key` near `pos`."""
+        self._menu_step_key = step_key
+        step = self._step_map.get(step_key)
+        title = step.label if step is not None else _SHORT_TITLES.get(step_key, step_key)
+        status = step.status.upper() if step is not None else "PENDING"
+        col = STATUS_RGBA.get(step.status, PALETTE["muted"]) if step is not None else PALETTE["muted"]
+        dpg.configure_item(self.menu_title_txt, default_value=f"{title}  ({step_key})")
+        dpg.configure_item(self.menu_status_txt, default_value=f"Status: {status}", color=col)
+        can_start = (
+            bool(self._can_start_from_step(step_key))
+            if self._can_start_from_step is not None
+            else True
+        )
+        busy = bool(self._is_busy()) if self._is_busy is not None else False
+        dpg.configure_item(self.menu_start_from_btn, enabled=can_start)
+        dpg.configure_item(self.menu_stop_btn, show=busy)
+        if pos is not None:
+            dpg.set_item_pos(
+                self.step_menu, [max(8, round(pos[0] + 6)), max(8, round(pos[1] + 6))]
+            )
+        dpg.configure_item(self.step_menu, show=True)
+
+    def _on_menu_run_step(self) -> None:
+        dpg.configure_item(self.step_menu, show=False)
+        if self._on_run_step is not None:
+            self._on_run_step(self._menu_step_key)
+
+    def _on_menu_start_from_step(self) -> None:
+        dpg.configure_item(self.step_menu, show=False)
+        if self._on_start_from_step is not None:
+            self._on_start_from_step(self._menu_step_key)
+
+    def _on_menu_stop_run(self) -> None:
+        dpg.configure_item(self.step_menu, show=False)
+        if self._on_stop_run is not None:
+            self._on_stop_run()
+
+    def _poll_mouse_pan(self) -> None:
+        if not dpg.does_item_exist(self.editor):
+            return
+        if self._sync_editor_size():
+            self._redraw_canvas()
+        if dpg.does_item_exist(self.step_menu) and dpg.is_item_shown(self.step_menu):
+            return
+        rx, ry, rw, rh = self._canvas_bounds()
+
+        try:
+            rmb = dpg.is_mouse_button_down(dpg.mvMouseButton_Right)
+            mmb = dpg.is_mouse_button_down(dpg.mvMouseButton_Middle)
+            lmb = dpg.is_mouse_button_down(dpg.mvMouseButton_Left)
+            lmb_dbl = dpg.is_mouse_button_double_clicked(dpg.mvMouseButton_Left)
+            space_held = dpg.is_key_down(dpg.mvKey_Spacebar)
+            mx, my = dpg.get_mouse_pos(local=False)
+            hovered_canvas = bool(
+                dpg.is_item_hovered(self.editor)
+                or dpg.is_item_hovered(self.canvas_viewport)
+            )
+        except Exception:  # noqa: BLE001
+            return
+
+        if not self._lmb_was_down and not rmb and not mmb:
+            new_hover = self._node_at_mouse(float(mx), float(my)) if hovered_canvas else None
+            if new_hover != self._hovered_key:
+                self._hovered_key = new_hover
+                self._dirty_canvas = True
+                self._redraw_canvas()
+
+        # Track Right-Click vs Right-Drag cleanly: short RMB click on a node opens actions popup
+        if rmb and not self._rmb_was_down:
+            self._rmb_was_down = True
+            self._rmb_dragged = False
+            self._rmb_start_pos = (float(mx), float(my))
+            self._rmb_hit_key = (
+                self._node_at_mouse(float(mx), float(my))
+                if hovered_canvas and (rx <= mx <= rx + rw and ry <= my <= ry + rh)
+                else None
+            )
+            if self._rmb_hit_key is not None:
+                self._select_step_key(self._rmb_hit_key)
+
+        if (
+            rmb
+            and self._rmb_was_down
+            and math.hypot(
+                float(mx) - self._rmb_start_pos[0],
+                float(my) - self._rmb_start_pos[1],
+            )
+            >= 5.0
+        ):
+            self._rmb_dragged = True
+
+        if not rmb and self._rmb_was_down:
+            hit_rmb = self._rmb_hit_key
+            was_drag = self._rmb_dragged
+            self._rmb_was_down = False
+            self._rmb_hit_key = None
+            self._rmb_dragged = False
+            if not was_drag and hit_rmb is not None:
+                self._panning_active = False
+                self.open_step_context_menu(hit_rmb, pos=(float(mx), float(my)))
+                return
+
+        if lmb_dbl and hovered_canvas:
+            dbl_hit = self._node_at_mouse(float(mx), float(my))
+            if dbl_hit is not None:
+                self._lmb_mode = "ignore"
+                self._lmb_was_down = True
+                self._dragged_key = None
+                self._select_step_key(dbl_hit)
+                self.open_step_context_menu(dbl_hit, pos=(float(mx), float(my)))
+                return
+
+        if not lmb and self._lmb_was_down:
+            self._lmb_mode = "none"
+            self._lmb_was_down = False
+            self._dragged_key = None
+            if not (rmb or mmb):
+                self._panning_active = False
+
+        if lmb and not self._lmb_was_down:
+            self._lmb_was_down = True
+            in_bounds = hovered_canvas and (rx <= mx <= rx + rw and ry <= my <= ry + rh)
+            if in_bounds:
+                hit = self._node_at_mouse(float(mx), float(my))
+                if hit is not None and not space_held:
+                    self._lmb_mode = "entity"
+                    self._dragged_key = hit
+                    self._last_mouse_pos = (float(mx), float(my))
+                    self._select_step_key(hit)
+                else:
+                    self._lmb_mode = "pan"
+                    self._panning_active = True
+                    self._last_mouse_pos = (float(mx), float(my))
+            else:
+                self._lmb_mode = "ignore"
+            return
+
+        if lmb and self._lmb_mode == "entity" and self._dragged_key is not None:
+            dx = float(mx) - self._last_mouse_pos[0]
+            dy = float(my) - self._last_mouse_pos[1]
+            self._last_mouse_pos = (float(mx), float(my))
+            if abs(dx) >= 0.01 or abs(dy) >= 0.01:
+                z = max(0.01, self._graph_zoom)
+                wx, wy = self._logical_pos.get(self._dragged_key, (0.0, 0.0))
+                self._logical_pos[self._dragged_key] = (wx + dx / z, wy + dy / z)
+                self._dirty_canvas = True
+                self._redraw_canvas()
+            return
+
+        want_pan = (self._lmb_mode == "pan" and lmb) or (rmb and self._rmb_dragged) or mmb
+        if not self._panning_active:
+            if want_pan and hovered_canvas:
+                self._panning_active = True
+                self._last_mouse_pos = (float(mx), float(my))
+            return
+
+        if not want_pan:
+            self._panning_active = False
+            return
+
+        dx = float(mx) - self._last_mouse_pos[0]
+        dy = float(my) - self._last_mouse_pos[1]
+        self._last_mouse_pos = (float(mx), float(my))
+        self._pan_by(dx, dy)
 
     def _clear_editor(self) -> None:
-        for link_id in self._link_ids:
-            if dpg.does_item_exist(link_id):
-                dpg.delete_item(link_id)
-        for node_id in self._node_ids.values():
-            if dpg.does_item_exist(node_id):
-                dpg.delete_item(node_id)
+        for node_layer in self._node_ids.values():
+            if dpg.does_item_exist(node_layer):
+                dpg.delete_item(node_layer)
+        if dpg.does_item_exist(self.links_layer):
+            dpg.delete_item(self.links_layer, children_only=True)
+        if dpg.does_item_exist(self.grid_layer):
+            dpg.delete_item(self.grid_layer, children_only=True)
         self._link_ids.clear()
         self._node_ids.clear()
-        self._in_attrs.clear()
-        self._out_attrs.clear()
-        self._status_btns.clear()
+        self._logical_pos.clear()
+        self._step_map.clear()
+        self._visible_edges.clear()
         self._rendered_keys = ()
+        self._edge_sig = ()
+
+    def _resolve_branch(self, flow: ProblemFlowState) -> str:
+        if flow.output_dir is not None and flow.output_dir.is_dir():
+            return resolve_active_branch(flow.output_dir)
+        for st in flow.steps:
+            if st.status in {"running", "done", "failed"}:
+                for b_name in ("interactive", "custom_checker", "communication", "output_only"):
+                    if st.key in _LANE_KEYS[b_name] and st.key != "dump_solutions":
+                        return b_name
+        return "standard"
+
+    def _compute_visible_keys(self, steps: list[StepRecord], branch: str) -> set[str]:
+        all_keys = {s.key for s in steps}
+        if not self._active_only:
+            return all_keys
+        wanted = set(_TRUNK_KEYS) | set(_LANE_KEYS.get(branch, _LANE_KEYS["standard"])) | {"finish"}
+        for st in steps:
+            if st.status in {"running", "done", "failed"}:
+                wanted.add(st.key)
+        return all_keys & wanted
 
     def _compute_layout(self, steps: list[StepRecord]) -> dict[str, tuple[float, float]]:
         pos: dict[str, tuple[float, float]] = {}
-        # Compact vertical rows to only branches present in `steps`
-        present = {s.key for s in steps}
-        row_y = 14.0
-        for row_keys in (
-            ("fetch_statement", "save_files", "save_samples", "download_images", "detect_type", "pdf_extract"),
-            ("dump_solutions", "generate_tests", "run_ac_pc2", "verify_outputs", "check_wa", "check_tle", "check_re"),
-            ("checker_setup", "checker_test_ac", "checker_test_wrong"),
-            ("interactive_setup", "interactive_test_ac", "interactive_test_wrong"),
-            ("comm_setup", "comm_test_ac", "comm_test_wrong"),
-            ("output_only_setup", "output_only_test_ac", "output_only_test_wrong"),
-        ):
-            visible = [k for k in row_keys if k in present]
-            if not visible:
+        visible = self._visible_keys or {s.key for s in steps}
+        row_y = self._ORIGIN_Y
+
+        lane_rows: list[tuple[str, ...]] = [
+            _TRUNK_KEYS,
+            _LANE_KEYS["standard"],
+            tuple(k for k in _LANE_KEYS["custom_checker"] if k != "dump_solutions"),
+            tuple(k for k in _LANE_KEYS["interactive"] if k != "dump_solutions"),
+            tuple(k for k in _LANE_KEYS["communication"] if k != "dump_solutions"),
+            tuple(k for k in _LANE_KEYS["output_only"] if k != "dump_solutions"),
+        ]
+        max_x = self._ORIGIN_X
+        branch_row_y = self._ORIGIN_Y + self._PITCH_Y
+        for row_idx, row_keys in enumerate(lane_rows):
+            row_vis = [k for k in row_keys if k in visible]
+            if not row_vis:
                 continue
-            for idx, key in enumerate(visible):
-                pos[key] = (14.0 + idx * 154.0, row_y)
-            row_y += 98.0
+            if row_idx > 0 and row_y < branch_row_y + self._PITCH_Y:
+                branch_row_y = row_y
+            for idx, key in enumerate(row_vis):
+                x = self._ORIGIN_X + idx * self._PITCH_X
+                pos[key] = (x, row_y)
+                max_x = max(max_x, x)
+            row_y += self._PITCH_Y
+
+        hidden = [s.key for s in steps if s.key not in visible]
+        for h_idx, h_key in enumerate(hidden):
+            pos[h_key] = (
+                self._ORIGIN_X + (h_idx % 6) * self._PITCH_X,
+                row_y + 44.0,
+            )
 
         for step in steps:
             if step.key not in pos:
                 if step.key == "finish":
-                    pos["finish"] = (14.0 + 3 * 154.0, max(112.0, row_y - 98.0))
+                    fin_y = (
+                        branch_row_y
+                        if self._active_only
+                        else (self._ORIGIN_Y + self._PITCH_Y)
+                    )
+                    pos["finish"] = (max_x + self._PITCH_X, fin_y)
                 else:
-                    pos[step.key] = _NODE_POSITIONS.get(step.key, (14.0, row_y))
+                    pos[step.key] = (self._ORIGIN_X, row_y)
         return pos
 
-    def _on_node_btn_click(
-        self, _sender: int | str, _app_data: Any, user_data: Any
+    @staticmethod
+    def _extract_edge_fields(edge: Any) -> tuple[str, str, str]:
+        if isinstance(edge, dict):
+            src = str(edge.get("source") or edge.get("src") or "")
+            dst = str(edge.get("target") or edge.get("dst") or "")
+            kind = str(edge.get("kind") or "next")
+        else:
+            src = str(getattr(edge, "source", "") or getattr(edge, "src", "") or "")
+            dst = str(getattr(edge, "target", "") or getattr(edge, "dst", "") or "")
+            kind = str(getattr(edge, "kind", "next") or "next")
+        return src, dst, kind
+
+    def _redraw_grid(self, vw: float, vh: float) -> None:
+        if not dpg.does_item_exist(self.grid_layer):
+            return
+        dpg.delete_item(self.grid_layer, children_only=True)
+        dpg.draw_rectangle(
+            [0.0, 0.0],
+            [vw, vh],
+            color=PALETTE["border"],
+            fill=(19, 19, 17, 255),
+            rounding=8.0,
+            thickness=1.0,
+            parent=self.grid_layer,
+        )
+        z = self._graph_zoom
+        step = max(12.0, 26.0 * z)
+        start_ix = math.floor(-self._pan_x / step)
+        ix = start_ix
+        while True:
+            x = self._pan_x + ix * step
+            if x > vw:
+                break
+            if x >= -1.0:
+                col = (40, 40, 35, 255) if (ix % 4 == 0) else (28, 28, 25, 255)
+                dpg.draw_line([x, 0.0], [x, vh], color=col, thickness=1.0, parent=self.grid_layer)
+            ix += 1
+
+        start_iy = math.floor(-self._pan_y / step)
+        iy = start_iy
+        while True:
+            y = self._pan_y + iy * step
+            if y > vh:
+                break
+            if y >= -1.0:
+                col = (40, 40, 35, 255) if (iy % 4 == 0) else (28, 28, 25, 255)
+                dpg.draw_line([0.0, y], [vw, y], color=col, thickness=1.0, parent=self.grid_layer)
+            iy += 1
+
+    def _redraw_links(self) -> None:
+        if not dpg.does_item_exist(self.links_layer):
+            return
+        dpg.delete_item(self.links_layer, children_only=True)
+        self._link_ids.clear()
+        z = self._graph_zoom
+        cw = self._CARD_W * z
+        ch = self._CARD_H * z
+        thick = max(1.2, 2.1 * z)
+        arrow_len = max(4.5, 6.5 * z)
+
+        for src, dst, kind in self._visible_edges:
+            if src not in self._visible_keys or dst not in self._visible_keys:
+                continue
+            x1_0, y1_0 = self.get_node_pos(src)
+            x2_0, y2_0 = self.get_node_pos(dst)
+            p_start = [x1_0 + cw, y1_0 + ch * 0.52]
+            p_end = [x2_0, y2_0 + ch * 0.52]
+            col = (
+                (232, 134, 102, 235)
+                if kind == "cycle"
+                else (45, 212, 191, 235)
+                if kind == "branch"
+                else (126, 122, 112, 210)
+            )
+            dx = p_end[0] - p_start[0]
+            if kind == "cycle" or dx < -18.0 * z:
+                # Route repair feedback loops cleanly under intermediate nodes
+                arc_h = max(36.0, 52.0 * z)
+                c1 = [p_start[0] + max(28.0 * z, abs(dx) * 0.15), max(p_start[1], p_end[1]) + arc_h]
+                c2 = [p_end[0] - max(28.0 * z, abs(dx) * 0.15), max(p_start[1], p_end[1]) + arc_h]
+            else:
+                handle = max(24.0 * z, abs(dx) * 0.45)
+                c1 = [p_start[0] + handle, p_start[1]]
+                c2 = [p_end[0] - handle, p_end[1]]
+
+            bid = dpg.draw_bezier_cubic(
+                p_start, c1, c2, p_end, color=col, thickness=thick, parent=self.links_layer
+            )
+            self._link_ids.append(bid)
+
+            # Arrowhead pointing cleanly along final tangent into target input pin
+            tx = p_end[0] - c2[0]
+            ty = p_end[1] - c2[1]
+            tlen = math.hypot(tx, ty) or 1.0
+            ux, uy = tx / tlen, ty / tlen
+            px, py = -uy, ux
+            tip = [p_end[0] - ux * 2.0 * z, p_end[1] - uy * 2.0 * z]
+            b1 = [
+                tip[0] - ux * arrow_len + px * (arrow_len * 0.55),
+                tip[1] - uy * arrow_len + py * (arrow_len * 0.55),
+            ]
+            b2 = [
+                tip[0] - ux * arrow_len - px * (arrow_len * 0.55),
+                tip[1] - uy * arrow_len - py * (arrow_len * 0.55),
+            ]
+            dpg.draw_triangle(tip, b1, b2, color=col, fill=col, parent=self.links_layer)
+
+    def _pick_crisp_font(self, target_px: float) -> tuple[float, int | str | None]:
+        """Select the nearest 1:1 rasterized font to eliminate bilinear downscale blur."""
+        fonts = self.themes.graph_fonts or {}
+        if not fonts:
+            return round(max(8.0, target_px)), None
+        best_sz = min(fonts.keys(), key=lambda sz: abs(sz - target_px))
+        return float(best_sz), fonts[best_sz]
+
+    def _redraw_node(self, step: StepRecord) -> None:
+        layer_id = self._node_ids.get(step.key)
+        if layer_id is None or not dpg.does_item_exist(layer_id):
+            return
+        dpg.delete_item(layer_id, children_only=True)
+        if step.key not in self._visible_keys:
+            return
+
+        z = self._graph_zoom
+        cw = self._CARD_W * z
+        ch = self._CARD_H * z
+        hdr_h = float(max(16, round(25.0 * z)))
+        rad = max(3.5, 6.5 * z)
+        sx, sy = self.get_node_pos(step.key)
+        sx_i, sy_i = float(round(sx)), float(round(sy))
+        is_sel = step.key == self._selected_key
+        is_hov = step.key == self._hovered_key and not is_sel
+
+        # Subtle drop shadow
+        dpg.draw_rectangle(
+            [sx + 2.0 * z, sy + 2.5 * z],
+            [sx + cw + 2.0 * z, sy + ch + 2.5 * z],
+            color=(0, 0, 0, 0),
+            fill=(8, 8, 7, 120),
+            rounding=rad,
+            parent=layer_id,
+        )
+
+        # Card background & header band
+        body_fill = (43, 36, 32, 255) if is_sel else (34, 34, 30, 255) if is_hov else (27, 27, 24, 255)
+        dpg.draw_rectangle(
+            [sx, sy],
+            [sx + cw, sy + ch],
+            color=(0, 0, 0, 0),
+            fill=body_fill,
+            rounding=rad,
+            parent=layer_id,
+        )
+        hdr_fill = _HEADER_FILL.get(step.status, _HEADER_FILL["pending"])
+        dpg.draw_rectangle(
+            [sx, sy],
+            [sx + cw, sy + hdr_h],
+            color=(0, 0, 0, 0),
+            fill=hdr_fill,
+            rounding=rad,
+            parent=layer_id,
+        )
+        dpg.draw_rectangle(
+            [sx, sy + hdr_h * 0.5],
+            [sx + cw, sy + hdr_h],
+            color=(0, 0, 0, 0),
+            fill=hdr_fill,
+            rounding=0.0,
+            parent=layer_id,
+        )
+
+        # Card outline
+        border_col = (
+            PALETTE["accent_hover"]
+            if is_sel
+            else PALETTE["teal"]
+            if is_hov
+            else PALETTE["border"]
+        )
+        border_thick = max(1.0, (2.2 if is_sel else 1.5 if is_hov else 1.1) * z)
+        dpg.draw_rectangle(
+            [sx, sy],
+            [sx + cw, sy + ch],
+            color=border_col,
+            thickness=border_thick,
+            rounding=rad,
+            parent=layer_id,
+        )
+
+        # Input & output pins
+        pin_r = max(2.0, 3.2 * z)
+        pin_col = PALETTE["accent_hover"] if is_sel else PALETTE["accent"]
+        dpg.draw_circle([sx, sy + ch * 0.52], pin_r, color=pin_col, fill=pin_col, parent=layer_id)
+        dpg.draw_circle(
+            [sx + cw, sy + ch * 0.52],
+            pin_r,
+            color=PALETTE["teal"],
+            fill=PALETTE["teal"],
+            parent=layer_id,
+        )
+
+        # Crisp 1:1 native-size title & status text snapped to integer pixels
+        pad_x = max(6.0, round(9.0 * z))
+        title_px, title_font = self._pick_crisp_font(16.0 * z)
+        sub_px, sub_font = self._pick_crisp_font(14.0 * z)
+        title = _SHORT_TITLES.get(step.key, step.label)
+        max_chars = max(9, int((cw - pad_x * 1.5) / max(5.0, title_px * 0.50)))
+        if len(title) > max_chars:
+            title = title[: max(1, max_chars - 2)] + ".."
+        title_tid = dpg.draw_text(
+            [round(sx_i + pad_x), round(sy_i + max(2.0, (hdr_h - title_px) * 0.45))],
+            title,
+            color=PALETTE["text"],
+            size=title_px,
+            parent=layer_id,
+        )
+        if title_font is not None:
+            with contextlib.suppress(Exception):
+                dpg.bind_item_font(title_tid, title_font)
+
+        dot_r = max(2.4, 3.5 * z)
+        st_col = STATUS_RGBA.get(step.status, PALETTE["muted"])
+        row_mid_y = sy_i + hdr_h + (ch - hdr_h) * 0.5
+        dpg.draw_circle(
+            [round(sx_i + pad_x + dot_r), round(row_mid_y)],
+            dot_r,
+            color=st_col,
+            fill=st_col,
+            parent=layer_id,
+        )
+        st_text = _STATUS_LABEL.get(step.status, step.status.title())
+        if step.visits > 1:
+            st_text = f"{st_text} x{step.visits}"
+        st_tid = dpg.draw_text(
+            [round(sx_i + pad_x + dot_r * 2.5 + 4.0 * z), round(row_mid_y - sub_px * 0.52)],
+            st_text,
+            color=PALETTE["accent"] if is_sel else st_col,
+            size=sub_px,
+            parent=layer_id,
+        )
+        if sub_font is not None:
+            with contextlib.suppress(Exception):
+                dpg.bind_item_font(st_tid, sub_font)
+
+    def _redraw_canvas(self) -> None:
+        if not self._dirty_canvas or not dpg.does_item_exist(self.editor):
+            return
+        self._dirty_canvas = False
+        _rx, _ry, bounds_w, bounds_h = self._canvas_bounds()
+        vw = max(bounds_w, self._viewport_size[0])
+        vh = max(bounds_h, self._viewport_size[1])
+        self._redraw_grid(vw, vh)
+        self._redraw_links()
+        for key in self._rendered_keys:
+            step = self._step_map.get(key)
+            if step is not None:
+                self._redraw_node(step)
+
+    def render_flow(
+        self,
+        flow: ProblemFlowState,
+        *,
+        selected_key: str | None = None,
+        force_layout: bool = False,
     ) -> None:
-        if isinstance(user_data, str) and user_data:
-            self._handle_click(user_data)
-
-    def _handle_click(self, step_key: str) -> None:
-        self._selected_key = step_key
-        if self._on_select_step is not None:
-            self._on_select_step(step_key)
-
-    def render_flow(self, flow: ProblemFlowState, *, selected_key: str | None = None) -> None:
         self._flow = flow
         if selected_key:
             self._selected_key = selected_key
 
+        self._active_branch = self._resolve_branch(flow)
+        new_visible = self._compute_visible_keys(flow.steps, self._active_branch)
+        vis_changed = new_visible != self._visible_keys
+        self._visible_keys = new_visible
+        self._step_map = {s.key: s for s in flow.steps}
+
         keys = tuple(s.key for s in flow.steps)
         if keys != self._rendered_keys:
             self._clear_editor()
+            self._pan_x, self._pan_y = self._DEFAULT_PAN
             positions = self._compute_layout(flow.steps)
+            self._logical_pos = dict(positions)
+            self._step_map = {s.key: s for s in flow.steps}
             for step in flow.steps:
-                title = _SHORT_TITLES.get(step.key, step.label)
-                node_id = dpg.add_node(
+                layer = dpg.add_draw_layer(
                     parent=self.editor,
-                    label=title,
-                    pos=list(positions.get(step.key, (18.0, 16.0))),
-                    user_data=step.key,
+                    show=step.key in self._visible_keys,
                 )
-                in_attr = dpg.add_node_attribute(
-                    parent=node_id, attribute_type=dpg.mvNode_Attr_Input
-                )
-                out_attr = dpg.add_node_attribute(
-                    parent=node_id, attribute_type=dpg.mvNode_Attr_Output
-                )
-                btn = dpg.add_button(
-                    parent=out_attr,
-                    label=f"[{step.status.upper()}]",
-                    width=122,
-                    user_data=step.key,
-                    callback=self._on_node_btn_click,
-                )
-                self._node_ids[step.key] = node_id
-                self._in_attrs[step.key] = in_attr
-                self._out_attrs[step.key] = out_attr
-                self._status_btns[step.key] = btn
-
+                self._node_ids[step.key] = layer
             self._rendered_keys = keys
+            force_layout = True
 
-        # Rebuild edges
-        for link_id in self._link_ids:
-            if dpg.does_item_exist(link_id):
-                dpg.delete_item(link_id)
-        self._link_ids.clear()
+        if vis_changed or force_layout:
+            if vis_changed:
+                positions = self._compute_layout(flow.steps)
+                self._logical_pos.update(positions)
+            for key, layer_id in self._node_ids.items():
+                if dpg.does_item_exist(layer_id):
+                    dpg.configure_item(layer_id, show=key in self._visible_keys)
 
         if flow.edges:
-            for edge in flow.edges:
-                src = str(edge.get("src") if isinstance(edge, dict) else getattr(edge, "src", "") or "")
-                dst = str(edge.get("dst") if isinstance(edge, dict) else getattr(edge, "dst", "") or "")
-                if src in self._out_attrs and dst in self._in_attrs:
-                    lid = dpg.add_node_link(
-                        self._out_attrs[src], self._in_attrs[dst], parent=self.editor
-                    )
-                    self._link_ids.append(lid)
+            parsed_edges = [self._extract_edge_fields(e) for e in flow.edges]
         else:
-            for a, b in zip(flow.steps, flow.steps[1:]):
-                if a.key in self._out_attrs and b.key in self._in_attrs:
-                    lid = dpg.add_node_link(
-                        self._out_attrs[a.key], self._in_attrs[b.key], parent=self.editor
-                    )
-                    self._link_ids.append(lid)
+            parsed_edges = [
+                (a.key, b.key, "next") for a, b in zip(flow.steps, flow.steps[1:])
+            ]
+        visible_edges = [
+            (src, dst, kind)
+            for src, dst, kind in parsed_edges
+            if src in self._visible_keys
+            and dst in self._visible_keys
+            and src in self._node_ids
+            and dst in self._node_ids
+        ]
+        edge_sig = tuple(visible_edges)
+        if edge_sig != self._edge_sig or force_layout:
+            self._visible_edges = visible_edges
+            self._edge_sig = edge_sig
 
-        # Update node visuals & status labels
-        for step in flow.steps:
-            node_id = self._node_ids.get(step.key)
-            btn_id = self._status_btns.get(step.key)
-            if node_id is None or btn_id is None:
-                continue
-            theme = self.themes.node_themes.get(
-                step.status, self.themes.node_themes["pending"]
-            )
-            dpg.bind_item_theme(node_id, theme)
-            detail_preview = step.detail.replace("\n", " ")[:18] if step.detail else step.status
-            marker = "> " if step.key == self._selected_key else ""
-            dpg.configure_item(btn_id, label=f"{marker}{detail_preview}"[:22])
-
-        cycle_suffix = f" | Repair cycles: {flow.cycle_count}" if flow.cycle_count else ""
-        status_col = STATUS_RGBA.get(flow.overall_status, PALETTE["muted"])
+        summary_str = f"Repair cycles: {flow.cycle_count}" if flow.cycle_count else ""
         dpg.configure_item(
             self.summary_text,
-            default_value=(
-                f"Branch: {flow.current_step_label}{cycle_suffix}"
-                f"  |  Selected node: {_SHORT_TITLES.get(self._selected_key, self._selected_key)}"
-            ),
-            color=status_col,
+            default_value=summary_str,
+            color=PALETTE["warn"] if flow.cycle_count else PALETTE["muted"],
         )
+        self._dirty_canvas = True
+        self._sync_editor_size()
+        self._redraw_canvas()
 
     def poll_node_selection(self) -> None:
-        """Sync native DPG node clicks into step selection."""
-        if not dpg.does_item_exist(self.editor):
-            return
-        try:
-            selected = dpg.get_selected_nodes(self.editor)
-        except Exception:  # noqa: BLE001
-            return
-        if selected:
-            key = dpg.get_item_user_data(selected[0])
-            if isinstance(key, str) and key and key != self._selected_key:
-                self._selected_key = key
-                if self._on_select_step is not None:
-                    self._on_select_step(key)
-                if self._flow is not None:
-                    self.render_flow(self._flow, selected_key=key)
+        """Process vector canvas hover, grab-to-pan, and individual entity dragging."""
+        self._poll_mouse_pan()
 
     def node_map(self) -> dict[str, Any]:
         return dict(self._node_ids)

@@ -818,8 +818,8 @@ def test_gui_branched_canvas_and_interactive_toggle(tmp_path: Path) -> None:
         assert app.ctrl.config.enable_interactive_pipeline is True
         default_keys = [s.key for s in build_pipeline_steps(app.ctrl.pipeline_run_config())]
         assert default_keys == [
-            "detect_type",
             "pdf_extract",
+            "detect_type",
             "dump_solutions",
             "generate_tests",
             "run_ac_pc2",

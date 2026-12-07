@@ -244,7 +244,15 @@ async def detect_problem_type_with_ai(
     )
     result = extract_json_object(raw_output)
     if save_json:
-        (problem_dir / "problem_type.json").write_text(
+        pt_path = problem_dir / "problem_type.json"
+        if pt_path.is_file():
+            try:
+                prev_pt = json.loads(pt_path.read_text(encoding="utf-8"))
+                if isinstance(prev_pt, dict) and prev_pt.get("extracted_from_pdf"):
+                    result.setdefault("extracted_from_pdf", True)
+            except (OSError, json.JSONDecodeError):
+                pass
+        pt_path.write_text(
             json.dumps(result, indent=2, ensure_ascii=False),
             encoding="utf-8",
         )

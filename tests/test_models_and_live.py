@@ -690,8 +690,16 @@ async def test_gemini_web_backend_generates_via_bridge_without_api_key(
             assert res["backend"] == "gemini_web"
             assert res["is_live"] is False
             assert res["reply"] == "Part1 Part2"
+            assert res["prompt"] == "Reply with exactly OK."
             assert "System instructions:" in captured["prompt"]
             assert "Reply with exactly OK." in captured["prompt"]
+
+            res_custom = await probe_model_profile(
+                profile, config_path=cfg_path, prompt="Explain Fenwick tree briefly"
+            )
+            assert res_custom["ok"] is True
+            assert res_custom["prompt"] == "Explain Fenwick tree briefly"
+            assert "Explain Fenwick tree briefly" in captured["prompt"]
         finally:
             await ws.close()
             worker_task.cancel()

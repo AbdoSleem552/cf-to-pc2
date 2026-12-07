@@ -136,16 +136,24 @@ async def test_model_profile(
     api_key: str | None = None,
     config_path: Path | None = None,
     timeout_s: float = 35.0,
+    prompt: str | None = None,
 ) -> dict[str, Any]:
-    """Run a lightweight connectivity check against a `ModelProfile` using its adapter."""
+    """Run a lightweight connectivity or custom-message probe against a `ModelProfile`."""
     resolved_key = resolve_model_api_key(
         profile, explicit_key=api_key, config_path=config_path
     )
     backend = get_backend(profile.backend)
+    custom_msg = (prompt or "").strip()
+    sys_msg = (
+        "You are a helpful assistant. Reply clearly and concisely."
+        if custom_msg
+        else "You are a concise assistant. Reply with OK."
+    )
+    user_msg = custom_msg or "Reply with exactly OK."
     req = ModelRequest(
-        prompt_name="connectivity_test",
-        system_instructions="You are a concise assistant. Reply with OK.",
-        user_message="Reply with exactly OK.",
+        prompt_name="model_test_chat" if custom_msg else "connectivity_test",
+        system_instructions=sys_msg,
+        user_message=user_msg,
         profile=profile,
         api_key=resolved_key,
         max_api_retries=1,
@@ -158,6 +166,7 @@ async def test_model_profile(
         "backend": backend.name,
         "is_live": backend.is_live,
         "model_id": profile.model_id,
+        "prompt": user_msg,
         "reply": reply.strip(),
         "elapsed_ms": elapsed_ms,
     }
