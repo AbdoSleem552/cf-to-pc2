@@ -17,6 +17,7 @@ from .base import (
 from .models import ModelProfile
 from .protocols import (
     AntigravityBackend,
+    AntigravityCLIBackend,
     GeminiLiveBackend,
     GeminiStandardBackend,
     GeminiWebBackend,
@@ -74,7 +75,7 @@ def resolve_model_api_key(
         return explicit_key.strip()
     if profile.api_key:
         return profile.api_key
-    if profile.backend == "gemini_web":
+    if profile.backend in {"gemini_web", "antigravity_cli"}:
         return ""
     if profile.backend in {"antigravity", "genai_live", "genai_standard"}:
         return resolve_gemini_api_key(config_path=config_path)
@@ -174,6 +175,7 @@ async def test_model_profile(
 
 __all__ = [
     "AntigravityBackend",
+    "AntigravityCLIBackend",
     "GeminiLiveBackend",
     "GeminiStandardBackend",
     "GeminiWebBackend",

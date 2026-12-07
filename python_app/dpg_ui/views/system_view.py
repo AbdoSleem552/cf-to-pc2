@@ -51,6 +51,7 @@ _NODE_COLUMNS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
 
 _BACKEND_COLORS: dict[str, tuple[int, int, int, int]] = {
     "gemini_web": PALETTE["teal"],
+    "antigravity_cli": PALETTE["success"],
     "antigravity": PALETTE["blue"],
     "genai_live": PALETTE["purple"],
     "genai_standard": PALETTE["accent"],
@@ -59,6 +60,7 @@ _BACKEND_COLORS: dict[str, tuple[int, int, int, int]] = {
 
 _BACKEND_LABELS: dict[str, str] = {
     "gemini_web": "Gemini Web",
+    "antigravity_cli": "Antigravity CLI",
     "antigravity": "Antigravity IDE",
     "genai_live": "Gemini Live WS",
     "genai_standard": "Interactions API",
@@ -68,6 +70,7 @@ _BACKEND_LABELS: dict[str, str] = {
 _PROTOCOL_FILTERS: tuple[tuple[str, str], ...] = (
     ("all", "All"),
     ("gemini_web", "Gemini Web"),
+    ("antigravity_cli", "Agy CLI"),
     ("antigravity", "Antigravity"),
     ("genai_live", "Live WS"),
     ("genai_standard", "Interactions"),
@@ -1288,6 +1291,10 @@ class SystemView:
                 dpg.set_value(self.form_base_url, "https://api.openai.com/v1")
         elif backend == "gemini_web" and not str(dpg.get_value(self.form_model_id) or "").strip():
             dpg.set_value(self.form_model_id, "gemini-web")
+        elif backend == "antigravity_cli":
+            cur_id = str(dpg.get_value(self.form_model_id) or "").strip()
+            if not cur_id or cur_id == "gemini-web":
+                dpg.set_value(self.form_model_id, "gemini-4-hydrogen-medium")
 
     def _load_catalog_selection(self) -> None:
         model_id = str(dpg.get_value(self.catalog_combo) or "").strip()
@@ -1375,6 +1382,8 @@ class SystemView:
             route_parts.append(prof.api_version)
         if prof.backend == "gemini_web":
             route_parts.append("Zero-key Chrome session")
+        elif prof.backend == "antigravity_cli":
+            route_parts.append("Local agy CLI (zero-key)")
         elif prof.backend == "antigravity":
             route_parts.append("Local Antigravity agent")
         elif prof.backend in {"genai_live", "genai_standard"}:

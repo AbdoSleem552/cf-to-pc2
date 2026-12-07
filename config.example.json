@@ -48,6 +48,39 @@
       "enabled": true
     },
     {
+      "id": "agy-gemini-4-hydrogen-high",
+      "name": "Gemini 4 Hydrogen High (Agy CLI)",
+      "backend": "antigravity_cli",
+      "model_id": "gemini-4-hydrogen-high",
+      "api_version": "",
+      "thinking_level": "",
+      "base_url": "",
+      "api_key": "",
+      "enabled": true
+    },
+    {
+      "id": "agy-gemini-4-hydrogen-medium",
+      "name": "Gemini 4 Hydrogen Medium (Agy CLI)",
+      "backend": "antigravity_cli",
+      "model_id": "gemini-4-hydrogen-medium",
+      "api_version": "",
+      "thinking_level": "",
+      "base_url": "",
+      "api_key": "",
+      "enabled": true
+    },
+    {
+      "id": "agy-gemini-4-hydrogen-low",
+      "name": "Gemini 4 Hydrogen Low (Agy CLI)",
+      "backend": "antigravity_cli",
+      "model_id": "gemini-4-hydrogen-low",
+      "api_version": "",
+      "thinking_level": "",
+      "base_url": "",
+      "api_key": "",
+      "enabled": true
+    },
+    {
       "id": "gemini-4-hydrogen",
       "name": "Gemini 4 Hydrogen (Agent)",
       "backend": "antigravity",

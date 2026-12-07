@@ -155,6 +155,24 @@ def default_model_profiles() -> list[ModelProfile]:
             backend="gemini_web",
             model_id="gemini-web",
         ),
+        ModelProfile(
+            id="agy-gemini-4-hydrogen-high",
+            name="Gemini 4 Hydrogen High (Agy CLI)",
+            backend="antigravity_cli",
+            model_id="gemini-4-hydrogen-high",
+        ),
+        ModelProfile(
+            id="agy-gemini-4-hydrogen-medium",
+            name="Gemini 4 Hydrogen Medium (Agy CLI)",
+            backend="antigravity_cli",
+            model_id="gemini-4-hydrogen-medium",
+        ),
+        ModelProfile(
+            id="agy-gemini-4-hydrogen-low",
+            name="Gemini 4 Hydrogen Low (Agy CLI)",
+            backend="antigravity_cli",
+            model_id="gemini-4-hydrogen-low",
+        ),
     ]
 
 
@@ -371,7 +389,7 @@ def resolve_model_api_key(
     if profile.api_key and profile.api_key not in _PLACEHOLDER_KEYS:
         return profile.api_key
 
-    if profile.backend == "gemini_web":
+    if profile.backend in {"gemini_web", "antigravity_cli"}:
         return ""
     if profile.backend in {"antigravity", "genai_live", "genai_standard"}:
         return resolve_gemini_api_key(config_path=config_path)

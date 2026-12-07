@@ -863,6 +863,13 @@ def test_import_clean_flow_settings_workspace_and_active_model_format(
         assert "KEY" in str(dpg.get_value(sv.settings_active_status_txt))
         assert "gemini-4-live" in str(dpg.get_value(sv.settings_active_model_txt))
         assert "Live" in str(dpg.get_value(sv.settings_active_proto_txt))
+
+        # Antigravity CLI profiles require no API key and render READY + CLI route
+        app.ctrl.select_model_profile("agy-gemini-4-hydrogen-medium")
+        sv.refresh(force=True)
+        assert str(dpg.get_value(sv.hero_status_txt)) == "READY"
+        assert "agy" in str(dpg.get_value(sv.hero_hint_txt)).lower()
+        assert str(dpg.get_value(sv.settings_active_status_txt)) == "READY"
     finally:
         if app is not None:
             app.close()

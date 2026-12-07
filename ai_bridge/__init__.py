@@ -1,5 +1,6 @@
 from .backends import (
     AntigravityBackend,
+    AntigravityCLIBackend,
     GeminiLiveBackend,
     GeminiStandardBackend,
     GeminiWebBackend,
@@ -51,6 +52,10 @@ from .prompts import (
     collect_escaping_solutions_from_disk,
     collect_wrong_feedback_from_disk,
 )
+from .protocols.antigravity_cli import (
+    extract_text_from_stream_event,
+    find_agy_executable,
+)
 from .protocols.gemini_web import get_bridge_server, set_bridge_server
 
 __all__ = [
@@ -60,6 +65,7 @@ __all__ = [
     "THINKING_LEVELS",
     "TRANSIENT_BUSY_MARKERS",
     "AntigravityBackend",
+    "AntigravityCLIBackend",
     "ChatEventCallback",
     "GeminiLiveBackend",
     "GeminiStandardBackend",
@@ -83,7 +89,9 @@ __all__ = [
     "extract_json_object",
     "extract_local_pdf_text",
     "extract_python_code",
+    "extract_text_from_stream_event",
     "extract_two_python_scripts",
+    "find_agy_executable",
     "get_backend",
     "get_bridge_server",
     "infer_backend_for_model",

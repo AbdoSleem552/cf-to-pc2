@@ -13,6 +13,7 @@ from aiohttp import web
 from ai_bridge.backends import (
     ModelBackend,
     ModelRequest,
+    get_backend,
     is_live_interaction_done,
     list_google_models,
     register_backend,
@@ -756,3 +757,122 @@ def test_outer_ai_bridge_and_services_decoupling(tmp_path: Path) -> None:
     spec = build_single_step_spec("detect_type", contest=contest, index="A", cfg=run_cfg)
     assert spec is not None
     assert spec.step_label == "Detect Type (AI)"
+
+
+@pytest.mark.asyncio
+async def test_antigravity_cli_backend_streams_events_and_requires_no_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import sys
+
+    from ai_bridge import extract_text_from_stream_event, find_agy_executable
+
+    assert extract_text_from_stream_event(
+        {"event": "step_update", "step_update": {"text_delta": "Hello "}}
+    ) == ("Hello ", False)
+    assert extract_text_from_stream_event(
+        {"event": "result", "result": {"response": "Hello World"}}
+    ) == ("Hello World", True)
+    assert extract_text_from_stream_event({"event": "other"}) == ("", False)
+
+    # Verify fallback binary discovery under mocked Path.home()/.gemini/bin
+    fake_home = tmp_path / "home"
+    bin_dir = fake_home / ".gemini" / "bin"
+    bin_dir.mkdir(parents=True)
+    exe_name = "agy.exe" if sys.platform == "win32" else "agy"
+    fake_agy = bin_dir / exe_name
+    fake_agy.write_text("", encoding="utf-8")
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    assert Path(find_agy_executable()) == fake_agy
+
+    # Verify streaming subprocess integration with a fake asyncio subprocess
+    captured_cmds: list[list[str]] = []
+
+    class _FakeStream:
+        def __init__(self, lines: list[bytes]) -> None:
+            self._lines = list(lines)
+
+        async def readline(self) -> bytes:
+            if not self._lines:
+                return b""
+            return self._lines.pop(0)
+
+        async def read(self) -> bytes:
+            return b"".join(self._lines)
+
+    class _FakeProc:
+        def __init__(self, lines: list[bytes], rc: int = 0, err: bytes = b"") -> None:
+            self.stdout = _FakeStream(lines)
+            self.stderr = _FakeStream([err] if err else [])
+            self._rc = rc
+            self.returncode: int | None = None
+
+        async def wait(self) -> int:
+            self.returncode = self._rc
+            return self._rc
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    async def _fake_exec(*cmd: str, **_kwargs: Any) -> _FakeProc:
+        captured_cmds.append(list(cmd))
+        lines = [
+            (json.dumps({"event": "step_update", "step_update": {"thought_delta": "Thinking..."}}) + "\n").encode(),
+            (json.dumps({"event": "step_update", "step_update": {"text_delta": "Part A "}}) + "\n").encode(),
+            (json.dumps({"event": "step_update", "step_update": {"text_delta": "Part B"}}) + "\n").encode(),
+            (json.dumps({"event": "result", "result": {"response": "Part A Part B"}}) + "\n").encode(),
+        ]
+        return _FakeProc(lines, rc=0)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+
+    cfg_path = tmp_path / "config.json"
+    save_config(AppConfig(gemini_api_key=""), cfg_path)
+    profile = ModelProfile(
+        id="agy-gemini-4-hydrogen-medium",
+        name="Gemini 4 Hydrogen Medium (Agy CLI)",
+        backend="antigravity_cli",
+        model_id="gemini-4-hydrogen-medium",
+        thinking_level="HIGH",
+    )
+    tokens: list[str] = []
+    thoughts: list[str] = []
+    res = await probe_model_profile(
+        profile, config_path=cfg_path, prompt="What is 2+2?"
+    )
+    assert res["ok"] is True
+    assert res["backend"] == "antigravity_cli"
+    assert res["is_live"] is False
+    assert res["reply"] == "Part A Part B"
+    assert captured_cmds
+    cmd0 = captured_cmds[0]
+    assert cmd0[0] == str(fake_agy)
+    assert "--output-format" in cmd0 and "stream-json" in cmd0
+    assert "--model" in cmd0 and "gemini-4-hydrogen-medium" in cmd0
+    assert "--effort" in cmd0 and "high" in cmd0
+    assert any("What is 2+2?" in arg for arg in cmd0)
+
+    # Also test direct generate() streaming callbacks & failure propagation
+    backend = get_backend("antigravity_cli")
+    req = ModelRequest(
+        prompt_name="cli_stream",
+        system_instructions="Be concise.",
+        user_message="Ping",
+        profile=profile,
+        on_token=tokens.append,
+        on_chat_event=lambda role, text, _app: thoughts.append(text) if role == "thought" else None,
+    )
+    out = await backend.generate(req)
+    assert out == "Part A Part B"
+    assert tokens == ["Part A ", "Part B"]
+    assert thoughts == ["Thinking..."]
+
+    async def _fail_exec(*_cmd: str, **_kwargs: Any) -> _FakeProc:
+        return _FakeProc([], rc=2, err=b"agy session expired")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fail_exec)
+    with pytest.raises(RuntimeError, match="agy session expired"):
+        await backend.generate(req)

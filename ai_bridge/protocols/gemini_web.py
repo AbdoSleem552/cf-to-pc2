@@ -2,7 +2,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..base import ModelBackend, ModelRequest, emit_text_chunk
+from ..base import (
+    ModelBackend,
+    ModelRequest,
+    combine_system_and_user_prompt,
+    emit_text_chunk,
+)
 
 _BRIDGE_SERVER: Any = None
 
@@ -20,11 +25,7 @@ def get_bridge_server() -> Any:
 
 def build_gemini_web_prompt(system_instructions: str, user_message: str) -> str:
     """Combine system instructions and user message into a single Gemini Web prompt."""
-    sys_text = system_instructions.strip()
-    usr_text = user_message.strip()
-    if sys_text and usr_text:
-        return f"System instructions:\n{sys_text}\n\n---\n\nUser request:\n{usr_text}"
-    return sys_text or usr_text
+    return combine_system_and_user_prompt(system_instructions, user_message)
 
 
 class GeminiWebBackend(ModelBackend):

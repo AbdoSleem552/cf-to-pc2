@@ -5,6 +5,7 @@ from typing import Any
 
 BACKEND_LABELS: dict[str, str] = {
     "antigravity": "Antigravity Agent (Workspace Tools)",
+    "antigravity_cli": "Antigravity CLI (Local agy No-Key)",
     "genai_live": "Google Gemini Live (v1beta WebSocket)",
     "genai_standard": "Google Gemini Interactions API (Streaming)",
     "gemini_web": "Gemini Web (Browser Extension Tab)",

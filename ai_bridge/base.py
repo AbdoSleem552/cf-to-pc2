@@ -45,6 +45,15 @@ def emit_thought_chunk(req: ModelRequest, text: str) -> None:
         req.on_chat_event("thought", text, True)
 
 
+def combine_system_and_user_prompt(system_instructions: str, user_message: str) -> str:
+    """Format system instructions and a user message into a single standalone prompt."""
+    sys_text = system_instructions.strip()
+    usr_text = user_message.strip()
+    if sys_text and usr_text:
+        return f"System instructions:\n{sys_text}\n\n---\n\nUser request:\n{usr_text}"
+    return sys_text or usr_text
+
+
 class ModelBackend(ABC):
     """Unified global interface implemented by every live and non-live AI protocol."""
 
