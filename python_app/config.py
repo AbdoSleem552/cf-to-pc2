@@ -8,6 +8,14 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from ai_bridge.backends import register_key_resolvers
+from ai_bridge.models import (
+    BACKEND_LABELS,
+    THINKING_LEVELS,
+    ModelProfile,
+    infer_backend_for_model,
+)
+
 IS_FROZEN = bool(getattr(sys, "frozen", False))
 BUNDLE_ROOT = (
     Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
@@ -29,16 +37,6 @@ def resolve_python_executable() -> str:
     return shutil.which("python") or shutil.which("python3") or sys.executable
 
 _PLACEHOLDER_KEYS = {"", "YOUR_API_KEY", "YOUR_GEMINI_API_KEY", "PASTE_API_KEY_HERE"}
-
-BACKEND_LABELS: dict[str, str] = {
-    "antigravity": "Antigravity Agent (Workspace Tools)",
-    "genai_live": "Google Gemini Live (v1beta WebSocket)",
-    "genai_standard": "Google Gemini Interactions API (Streaming)",
-    "gemini_web": "Gemini Web (Browser Extension Tab)",
-    "openai_compatible": "OpenAI-Compatible HTTP (External / Local)",
-}
-
-THINKING_LEVELS: tuple[str, ...] = ("", "MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH")
 
 PIPELINE_NODE_CONFIG_FIELDS: tuple[str, ...] = (
     "enable_ai_detect_type",
@@ -80,51 +78,6 @@ def _parse_bool(val: Any, default: bool = True) -> bool:
         if norm in {"false", "0", "no", "off"}:
             return False
     return default
-
-
-@dataclass
-class ModelProfile:
-    """Configured AI model entry specifying which separated backend protocol handles it."""
-
-    id: str
-    name: str
-    backend: str = "antigravity"
-    model_id: str = "gemini-4-hydrogen"
-    api_version: str = ""
-    thinking_level: str = ""
-    base_url: str = ""
-    api_key: str = ""
-    enabled: bool = True
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-    @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> ModelProfile:
-        model_id = str(raw.get("model_id") or raw.get("id") or "gemini-4-hydrogen").strip()
-        pid = str(raw.get("id") or model_id).strip()
-        name = str(raw.get("name") or pid).strip()
-        backend = str(raw.get("backend") or "antigravity").strip()
-        return cls(
-            id=pid,
-            name=name,
-            backend=backend,
-            model_id=model_id,
-            api_version=str(raw.get("api_version") or "").strip(),
-            thinking_level=str(raw.get("thinking_level") or "").strip().upper(),
-            base_url=str(raw.get("base_url") or "").strip(),
-            api_key=str(raw.get("api_key") or "").strip(),
-            enabled=_parse_bool(raw.get("enabled"), True),
-        )
-
-
-def infer_backend_for_model(model_id: str) -> tuple[str, str, str]:
-    """Return `(backend, api_version, thinking_level)` default for an uncatalogued model ID."""
-    clean = model_id.strip().lower()
-    if "live" in clean:
-        default_think = "MINIMAL" if "gemini-4-live" in clean else ("LOW" if "extended-thinking" in clean else "")
-        return ("genai_live", "v1beta", default_think)
-    return ("antigravity", "", "")
 
 
 def default_model_profiles() -> list[ModelProfile]:
@@ -376,7 +329,7 @@ def resolve_active_model_profile(
     target = (
         explicit_model.strip()
         if explicit_model and explicit_model.strip()
-        else env_model or cfg.active_model_profile or cfg.gemini_model or "gemini-4-live"
+        else env_model or cfg.active_model_profile or cfg.gemini_model or "gemini-web"
     )
 
     matched: ModelProfile | None = None
@@ -469,3 +422,33 @@ def resolve_gemini_model(
     return resolve_active_model_profile(
         explicit_model=explicit_model, config_path=config_path
     ).model_id
+
+
+register_key_resolvers(
+    gemini_resolver=resolve_gemini_api_key,
+    model_resolver=resolve_model_api_key,
+)
+
+__all__ = [
+    "BACKEND_LABELS",
+    "BUNDLE_ROOT",
+    "CONFIG_PATH",
+    "DUMP_OPTION_CONFIG_FIELDS",
+    "IS_FROZEN",
+    "PIPELINE_NODE_CONFIG_FIELDS",
+    "REPO_ROOT",
+    "THINKING_LEVELS",
+    "AppConfig",
+    "ModelProfile",
+    "default_model_profiles",
+    "infer_backend_for_model",
+    "load_config",
+    "remove_model_profile",
+    "resolve_active_model_profile",
+    "resolve_gemini_api_key",
+    "resolve_gemini_model",
+    "resolve_model_api_key",
+    "resolve_python_executable",
+    "save_config",
+    "upsert_model_profile",
+]

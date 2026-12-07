@@ -4,6 +4,8 @@ import ast
 import asyncio
 import json
 import re
+import shutil
+import sys
 import zlib
 from pathlib import Path
 from typing import Any
@@ -231,6 +233,12 @@ def extract_local_pdf_text(pdf_path: Path, *, max_chars: int = 24000) -> str:
     return text or f"[No extractable plain text in {pdf_path.name} ({len(raw_bytes)} bytes)]"
 
 
+def _resolve_python_executable() -> str:
+    if not getattr(sys, "frozen", False):
+        return sys.executable
+    return shutil.which("python") or shutil.which("python3") or sys.executable
+
+
 async def run_python_generator_file(
     generator_path: Path,
     inputs_dir: Path,
@@ -253,10 +261,8 @@ async def run_python_generator_file(
     if on_chat_event is not None:
         on_chat_event("tool", f"Running {generator_path.name} -> {inputs_dir}", False)
 
-    from ..config import resolve_python_executable
-
     proc = await asyncio.create_subprocess_exec(
-        resolve_python_executable(),
+        _resolve_python_executable(),
         str(generator_path),
         str(inputs_dir),
         cwd=str(cwd),

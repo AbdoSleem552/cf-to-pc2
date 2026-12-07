@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import re
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
-from ..config import BUNDLE_ROOT
-
-PROMPTS_DIR = BUNDLE_ROOT / "prompts"
+_BUNDLE_ROOT = (
+    Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+    if bool(getattr(sys, "frozen", False))
+    else Path(__file__).resolve().parent.parent
+)
+PROMPTS_DIR = _BUNDLE_ROOT / "prompts"
 
 ChatEventCallback = Callable[[str, str, bool], None]  # (role, text, append_to_last)
 

@@ -9,7 +9,7 @@ CF → PC² Studio pairs a Chromium Manifest V3 extension (`extension/`) with a 
 ## Highlights
 
 - **Zero-Key Default AI (`gemini_web`):** Uses **Gemini Web (Browser Tab)** as the default model—automatically opening or reusing a `gemini.google.com` tab through the Chrome extension, pasting prompts reliably even when backgrounded, and streaming complete responses back.
-- **Modular AI Protocol Layer (`python_app/ai/protocols/`):** Unified `ModelBackend` interface supporting both live and non-live protocols:
+- **Modular AI Protocol Layer (`ai_bridge/protocols/`):** Standalone outer AI package with unified `ModelBackend` interface supporting both live and non-live protocols:
   - `gemini_web` — Gemini Web via Chrome Extension (default, no API key required)
   - `genai_live` — Google Gemini Live (`v1beta` bidirectional WebSocket)
   - `genai_standard` — Google Gemini Interactions API (streaming)
@@ -67,24 +67,29 @@ cf-to-pc2/
 │   ├── gemini_content.js         # Gemini Web DOM automation & streaming reader
 │   ├── request_utils.js          # URL validation, payload encoding, fetch wrapper
 │   └── popup.html / .css / .js
+├── ai_bridge/                    # Standalone AI protocol & prompt package
+│   ├── models.py                 # ModelProfile, BACKEND_LABELS, THINKING_LEVELS
+│   ├── base.py                   # Global ModelBackend interface & registry
+│   ├── backends.py               # Protocol facade, Google catalog & profile tester
+│   ├── client.py                 # Prompt loader & quota/busy error classifiers
+│   ├── prompts.py                # Problem & suite prompt builders
+│   ├── code_extract.py           # JSON/Python extractors & local PDF parser
+│   └── protocols/                # Separated protocols (gemini_web, genai_live, genai_standard, antigravity, openai_compatible)
+├── pc2_bridge/                   # Standalone PC^2 CDP builder & judge runner
+│   ├── cdp.py                    # Single & multi-problem CDP builder
+│   ├── validator.py              # CLICS special-judge, comm & interactive runner
+│   ├── runner.py                 # Sequential PC^2 execution engine
+│   └── __main__.py               # CLI (`python -m pc2_bridge`)
 ├── python_app/                   # Desktop GUI, bridge server & workflow engine
-│   ├── ai/
-│   │   ├── base.py               # Global ModelBackend interface & registry
-│   │   ├── backends.py           # Facade, Google model catalog & profile tester
-│   │   └── protocols/            # Separated protocol modules (gemini_web, genai_live, genai_standard, antigravity, openai_compatible)
+│   ├── services/                 # Backend pipeline & contest controllers (UI-free)
 │   ├── cf/                       # Codeforces URL, HTML & status parsers
 │   ├── pipeline/                 # DAG models, disk cache & cyclic branched runner
 │   ├── verifier/                 # Output comparator (standard / EPS) & verdict checks
 │   ├── ui/                       # Single-window dark studio pages & graph canvas
 │   ├── server.py                 # CodeforcesBridgeServer (async WebSocket + HTTP)
 │   ├── client.py                 # CodeforcesBridgeClient (sync HTTP client)
-│   ├── config.py                 # AppConfig & ModelProfile persistence
+│   ├── config.py                 # AppConfig & config.json persistence
 │   └── main.py                   # GUI & CLI entrypoint
-├── pc2_bridge/                   # Standalone PC^2 CDP builder & judge runner
-│   ├── cdp.py                    # Single & multi-problem CDP builder
-│   ├── validator.py              # CLICS special-judge, comm & interactive runner
-│   ├── runner.py                 # Sequential PC^2 execution engine
-│   └── __main__.py               # CLI (`python -m pc2_bridge`)
 ├── prompts/                      # System prompt templates for problem types & repair
 ├── tests/                        # Pytest & Node.js extension test suites
 ├── .github/workflows/build.yml   # Windows + Linux + extension.zip CI/CD release

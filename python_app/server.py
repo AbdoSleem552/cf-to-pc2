@@ -10,6 +10,8 @@ from typing import Any, Self
 
 from aiohttp import ContentTypeError, WSMsgType, web
 
+from ai_bridge.protocols.gemini_web import set_bridge_server
+
 from .models import (
     BridgeError,
     ExtensionNotConnectedError,
@@ -27,6 +29,7 @@ def set_active_bridge_server(server: CodeforcesBridgeServer | None) -> None:
     """Register or clear the process-wide active `CodeforcesBridgeServer`."""
     global _ACTIVE_BRIDGE_SERVER
     _ACTIVE_BRIDGE_SERVER = server
+    set_bridge_server(server)
 
 
 def get_active_bridge_server() -> CodeforcesBridgeServer | None:

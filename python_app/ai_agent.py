@@ -1,4 +1,4 @@
-"""AI prompt orchestration and workflow step factories backed by `python_app.ai`."""
+"""AI prompt orchestration and workflow step factories backed by outer `ai_bridge`."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .ai import (
+from ai_bridge import (
     PROMPTS_DIR,
     ChatEventCallback,
     ModelRequest,
@@ -39,6 +39,7 @@ from .ai import (
     run_python_generator_file,
     test_model_profile,
 )
+
 from .config import (
     load_config,
     resolve_active_model_profile,

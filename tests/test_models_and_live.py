@@ -10,14 +10,14 @@ from typing import Any, Self
 import pytest
 from aiohttp import web
 
-from python_app.ai.backends import (
+from ai_bridge.backends import (
     ModelBackend,
     ModelRequest,
     is_live_interaction_done,
     list_google_models,
     register_backend,
 )
-from python_app.ai.backends import (
+from ai_bridge.backends import (
     test_model_profile as probe_model_profile,
 )
 from python_app.ai_agent import run_prompt_with_agent
@@ -89,7 +89,7 @@ async def test_gemini_live_backend_streaming_and_completion(
     cfg = AppConfig(gemini_api_key="live-test-key", gemini_model="gemini-4-live")
     save_config(cfg, cfg_path)
     monkeypatch.setattr("python_app.config.CONFIG_PATH", cfg_path)
-    monkeypatch.setattr("python_app.ai.backends.resolve_gemini_api_key", lambda k=None, config_path=None: "live-test-key")
+    monkeypatch.setattr("ai_bridge.backends.resolve_gemini_api_key", lambda k=None, config_path=None: "live-test-key")
 
     captured: dict[str, Any] = {}
 
@@ -230,7 +230,7 @@ async def test_gemini_live_strips_preamble_and_continues_truncated_json(
     save_config(cfg, cfg_path)
     monkeypatch.setattr("python_app.config.CONFIG_PATH", cfg_path)
     monkeypatch.setattr(
-        "python_app.ai.backends.resolve_gemini_api_key",
+        "ai_bridge.backends.resolve_gemini_api_key",
         lambda k=None, config_path=None: "live-test-key",
     )
 
@@ -344,7 +344,7 @@ async def test_gemini_standard_backend_streaming(
     save_config(AppConfig(gemini_api_key="std-test-key"), cfg_path)
     monkeypatch.setattr("python_app.config.CONFIG_PATH", cfg_path)
     monkeypatch.setattr(
-        "python_app.ai.backends.resolve_gemini_api_key",
+        "ai_bridge.backends.resolve_gemini_api_key",
         lambda k=None, config_path=None: "std-test-key",
     )
 
@@ -476,7 +476,7 @@ async def test_openai_compatible_and_custom_backend_extensibility(tmp_path: Path
     finally:
         await runner.cleanup()
 
-    from python_app.ai.base import list_backends
+    from ai_bridge.base import list_backends
 
     live_names = {b.name for b in list_backends(live=True)}
     std_names = {b.name for b in list_backends(live=False)}
@@ -703,3 +703,54 @@ async def test_gemini_web_backend_generates_via_bridge_without_api_key(
             worker_task.cancel()
             await asyncio.gather(worker_task, return_exceptions=True)
             await session.close()
+
+
+def test_outer_ai_bridge_and_services_decoupling(tmp_path: Path) -> None:
+    import ast
+
+    ai_root = Path(__file__).resolve().parent.parent / "ai_bridge"
+    for py_file in ai_root.rglob("*.py"):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                assert not node.module.startswith("python_app"), f"{py_file} imports {node.module}"
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith("python_app"), f"{py_file} imports {alias.name}"
+
+    from python_app.dumper import DetectedContest
+    from python_app.server import CodeforcesBridgeServer
+    from python_app.services import (
+        PipelineRunConfig,
+        build_fallback_pipeline_steps,
+        build_pipeline_steps,
+        build_single_step_spec,
+    )
+    from python_app.solutions_dumper import SolutionDumpConfig, SolutionFetcher
+
+    server = CodeforcesBridgeServer(host="127.0.0.1", port=0)
+    run_cfg = PipelineRunConfig(
+        model_ref="gemini-web",
+        pc2_dir=None,
+        max_ac=2,
+        solution_config=SolutionDumpConfig(),
+        solution_fetcher=SolutionFetcher(server),
+        bridge_server=server,
+    )
+    steps = build_pipeline_steps(run_cfg)
+    assert any(s.key == "detect_type" for s in steps)
+    assert any(s.key == "finish" for s in steps)
+
+    fallback = build_fallback_pipeline_steps(run_cfg, tmp_path)
+    assert any(s.key == "interactive_setup" for s in fallback)
+
+    contest = DetectedContest(
+        contest_id=100,
+        kind="contest",
+        title="Test",
+        url="https://codeforces.com/contest/100",
+        base_path="/contest/100",
+    )
+    spec = build_single_step_spec("detect_type", contest=contest, index="A", cfg=run_cfg)
+    assert spec is not None
+    assert spec.step_label == "Detect Type (AI)"

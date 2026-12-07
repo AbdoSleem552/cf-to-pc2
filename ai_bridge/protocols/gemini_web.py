@@ -1,7 +1,21 @@
 from __future__ import annotations
 
-from ...server import get_active_bridge_server
+from typing import Any
+
 from ..base import ModelBackend, ModelRequest, emit_text_chunk
+
+_BRIDGE_SERVER: Any = None
+
+
+def set_bridge_server(server: Any) -> None:
+    """Register or clear the active browser bridge server used by `GeminiWebBackend`."""
+    global _BRIDGE_SERVER
+    _BRIDGE_SERVER = server
+
+
+def get_bridge_server() -> Any:
+    """Return the currently registered browser bridge server, if any."""
+    return _BRIDGE_SERVER
 
 
 def build_gemini_web_prompt(system_instructions: str, user_message: str) -> str:
@@ -27,7 +41,7 @@ class GeminiWebBackend(ModelBackend):
     supports_streaming = True
 
     async def generate(self, req: ModelRequest) -> str:
-        server = req.bridge_server or get_active_bridge_server()
+        server = req.bridge_server or get_bridge_server()
         if server is None or not getattr(server, "is_connected", False):
             raise RuntimeError(
                 "Gemini Web backend requires the Chrome extension to be connected "

@@ -6,8 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..config import ModelProfile
 from .client import ChatEventCallback
+from .models import ModelProfile
 
 
 @dataclass(slots=True)

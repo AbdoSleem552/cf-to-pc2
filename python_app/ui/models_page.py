@@ -5,7 +5,8 @@ from collections.abc import Callable
 from tkinter import ttk
 from typing import Any
 
-from ..ai.backends import list_backends, list_google_models, test_model_profile
+from ai_bridge.backends import list_backends, list_google_models, test_model_profile
+
 from ..config import (
     BACKEND_LABELS,
     CONFIG_PATH,

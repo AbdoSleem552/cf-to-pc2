@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from ..config import ModelProfile, resolve_gemini_api_key, resolve_model_api_key
 from .base import (
     ModelBackend,
     ModelRequest,
@@ -13,6 +14,7 @@ from .base import (
     list_backends,
     register_backend,
 )
+from .models import ModelProfile
 from .protocols import (
     AntigravityBackend,
     GeminiLiveBackend,
@@ -22,6 +24,61 @@ from .protocols import (
     is_live_interaction_done,
     register_builtin_protocols,
 )
+
+_GeminiKeyResolver = Callable[..., str]
+_ModelKeyResolver = Callable[..., str]
+
+_CUSTOM_GEMINI_KEY_RESOLVER: _GeminiKeyResolver | None = None
+_CUSTOM_MODEL_KEY_RESOLVER: _ModelKeyResolver | None = None
+
+
+def register_key_resolvers(
+    *,
+    gemini_resolver: _GeminiKeyResolver | None = None,
+    model_resolver: _ModelKeyResolver | None = None,
+) -> None:
+    """Allow host applications (e.g. config.json loader) to plug in API key resolution."""
+    global _CUSTOM_GEMINI_KEY_RESOLVER, _CUSTOM_MODEL_KEY_RESOLVER
+    if gemini_resolver is not None:
+        _CUSTOM_GEMINI_KEY_RESOLVER = gemini_resolver
+    if model_resolver is not None:
+        _CUSTOM_MODEL_KEY_RESOLVER = model_resolver
+
+
+def resolve_gemini_api_key(
+    explicit_key: str | None = None,
+    config_path: Path | None = None,
+) -> str:
+    """Resolve Gemini API key via registered host resolver or `$GEMINI_API_KEY`."""
+    if _CUSTOM_GEMINI_KEY_RESOLVER is not None:
+        return _CUSTOM_GEMINI_KEY_RESOLVER(explicit_key, config_path=config_path)
+    if explicit_key and explicit_key.strip():
+        return explicit_key.strip()
+    env_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    raise RuntimeError("Missing Gemini API key.")
+
+
+def resolve_model_api_key(
+    profile: ModelProfile,
+    explicit_key: str | None = None,
+    config_path: Path | None = None,
+) -> str:
+    """Resolve API key for a `ModelProfile` via host resolver or environment fallback."""
+    if _CUSTOM_MODEL_KEY_RESOLVER is not None:
+        return _CUSTOM_MODEL_KEY_RESOLVER(
+            profile, explicit_key=explicit_key, config_path=config_path
+        )
+    if explicit_key and explicit_key.strip():
+        return explicit_key.strip()
+    if profile.api_key:
+        return profile.api_key
+    if profile.backend == "gemini_web":
+        return ""
+    if profile.backend in {"antigravity", "genai_live", "genai_standard"}:
+        return resolve_gemini_api_key(config_path=config_path)
+    return os.environ.get("OPENAI_API_KEY", "").strip()
 
 
 async def list_google_models(
@@ -120,5 +177,8 @@ __all__ = [
     "list_google_models",
     "register_backend",
     "register_builtin_protocols",
+    "register_key_resolvers",
+    "resolve_gemini_api_key",
+    "resolve_model_api_key",
     "test_model_profile",
 ]

@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
-import json
 import os
 import time
 import tkinter as tk
@@ -13,25 +11,8 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, Literal
 
-from .ai_agent import (
-    chat_with_ai_about_problem,
-    detect_problem_type_with_ai,
-    extract_pdf_statement_with_ai,
-    generate_communication_suite_with_ai,
-    generate_custom_checker_suite_with_ai,
-    generate_interactive_suite_with_ai,
-    generate_output_only_suite_with_ai,
-    generate_standard_tests_with_ai,
-    make_checker_setup_pipeline_step,
-    make_comm_setup_pipeline_step,
-    make_detect_type_pipeline_step,
-    make_generate_tests_pipeline_step,
-    make_interactive_setup_pipeline_step,
-    make_output_only_setup_pipeline_step,
-    make_pdf_extract_pipeline_step,
-    update_generator_with_ai,
-)
-from .cf_parser import DetectedContest, DetectedProblem, ParsedTarget
+from .ai_agent import chat_with_ai_about_problem
+from .cf_parser import DetectedContest, DetectedProblem
 from .config import (
     BUNDLE_ROOT,
     CONFIG_PATH,
@@ -52,40 +33,17 @@ from .dumper import (
     save_problem_step_cache,
 )
 from .models import ExtensionNotConnectedError
-from .output_verifier import (
-    BUCKET_CHECK_SPECS,
-    check_solutions_in_pc2_for_problem,
-    format_bucket_check_detail,
-    make_check_bucket_pipeline_step,
-    make_checker_test_ac_pipeline_step,
-    make_checker_test_wrong_pipeline_step,
-    make_comm_test_ac_pipeline_step,
-    make_comm_test_wrong_pipeline_step,
-    make_finish_pipeline_step,
-    make_interactive_test_ac_pipeline_step,
-    make_interactive_test_wrong_pipeline_step,
-    make_output_only_test_ac_pipeline_step,
-    make_output_only_test_wrong_pipeline_step,
-    make_run_ac_pc2_pipeline_step,
-    make_verify_outputs_pipeline_step,
-    run_ac_solutions_in_pc2_for_problem,
-    test_communication_ac_for_problem,
-    test_communication_wrong_for_problem,
-    test_custom_checker_ac_for_problem,
-    test_custom_checker_wrong_for_problem,
-    test_interactive_ac_for_problem,
-    test_interactive_wrong_for_problem,
-    test_output_only_ac_for_problem,
-    test_output_only_wrong_for_problem,
-    verify_ac_outputs_for_problem,
-)
 from .pipeline import is_step_valid_for_branch
 from .problem_db import ProblemDatabase, ProblemDBEntry
-from .solutions_dumper import (
-    SolutionDumpConfig,
-    SolutionFetcher,
-    make_dump_solutions_pipeline_step,
+from .services import (
+    PipelineRunConfig,
+    build_fallback_pipeline_steps,
+    build_pipeline_steps,
+    build_single_step_spec,
+    ensure_problem_dir_seeded,
+    save_contest_problems_to_db,
 )
+from .solutions_dumper import SolutionDumpConfig, SolutionFetcher
 from .ui import (
     PALETTE,
     STATUS_COLORS,
@@ -1003,25 +961,9 @@ class CodeforcesDumperApp:
     def _ensure_problem_dir_seeded(
         self, contest: DetectedContest, prob: DetectedProblem, flow: ProblemFlowState
     ) -> Path:
-        prob_dir = flow.output_dir or (
-            self.runtime.dumper.contest_output_dir(contest, self._current_output_dir())
-            / prob.index
+        return ensure_problem_dir_seeded(
+            contest, prob, flow, self.runtime.dumper, self._current_output_dir()
         )
-        prob_dir.mkdir(parents=True, exist_ok=True)
-        flow.output_dir = prob_dir
-
-        if not (prob_dir / "problem.json").is_file():
-            (prob_dir / "problem.json").write_text(
-                json.dumps(prob.to_dict(), indent=2, ensure_ascii=False),
-                encoding="utf-8",
-            )
-            if "problem.json" not in flow.saved_files:
-                flow.saved_files.append("problem.json")
-        if prob.statement_text and not (prob_dir / "statement.md").is_file():
-            (prob_dir / "statement.md").write_text(prob.statement_text, encoding="utf-8")
-            if "statement.md" not in flow.saved_files:
-                flow.saved_files.append("statement.md")
-        return prob_dir
 
     def _detect_from_active_tab(self) -> None:
         if self._busy:
@@ -1115,99 +1057,31 @@ class CodeforcesDumperApp:
     def _selected_model_ref(self) -> str:
         return self.active_model_profile or self.active_model
 
-    def _extra_steps(self) -> list[PipelineStep]:
-        steps: list[PipelineStep] = []
-        pc2_path = self._pc2_override_path()
-        model_ref = self._selected_model_ref()
-        if self.enable_ai_detect_type:
-            steps.append(make_detect_type_pipeline_step(model=model_ref))
-        if self.enable_pdf_extract:
-            steps.append(make_pdf_extract_pipeline_step(model=model_ref))
-
-        any_scripted_branch = any(
-            (
-                self.enable_custom_checker_pipeline,
-                self.enable_interactive_pipeline,
-                self.enable_communication_pipeline,
-                self.enable_output_only_pipeline,
-            )
+    def _pipeline_run_config(self) -> PipelineRunConfig:
+        return PipelineRunConfig(
+            model_ref=self._selected_model_ref(),
+            pc2_dir=self._pc2_override_path(),
+            max_ac=self.max_ac_for_verify,
+            solution_config=self.solution_config,
+            solution_fetcher=self.solution_fetcher,
+            bridge_server=self.runtime.server,
+            enable_ai_detect_type=self.enable_ai_detect_type,
+            enable_pdf_extract=self.enable_pdf_extract,
+            enable_ai_generate_tests=self.enable_ai_generate_tests,
+            enable_dump_solutions=self.enable_dump_solutions,
+            enable_run_ac_pc2=self.enable_run_ac_pc2,
+            enable_verify_outputs=self.enable_verify_outputs,
+            enable_check_wa=self.enable_check_wa,
+            enable_check_tle=self.enable_check_tle,
+            enable_check_re=self.enable_check_re,
+            enable_custom_checker_pipeline=self.enable_custom_checker_pipeline,
+            enable_interactive_pipeline=self.enable_interactive_pipeline,
+            enable_communication_pipeline=self.enable_communication_pipeline,
+            enable_output_only_pipeline=self.enable_output_only_pipeline,
         )
 
-        def _append_dump_solutions() -> None:
-            if self.enable_dump_solutions:
-                steps.append(
-                    make_dump_solutions_pipeline_step(
-                        self.runtime.server,
-                        config=self.solution_config,
-                        fetcher=self.solution_fetcher,
-                    )
-                )
-
-        if any_scripted_branch:
-            _append_dump_solutions()
-        if self.enable_ai_generate_tests:
-            steps.append(make_generate_tests_pipeline_step(model=model_ref))
-        if not any_scripted_branch:
-            _append_dump_solutions()
-        if self.enable_run_ac_pc2:
-            steps.append(
-                make_run_ac_pc2_pipeline_step(
-                    max_ac=self.max_ac_for_verify, pc2_dir=pc2_path
-                )
-            )
-        if self.enable_verify_outputs:
-            steps.append(make_verify_outputs_pipeline_step())
-        for bucket, enabled in (
-            ("WA", self.enable_check_wa),
-            ("TLE", self.enable_check_tle),
-            ("RE", self.enable_check_re),
-        ):
-            if enabled:
-                steps.append(make_check_bucket_pipeline_step(bucket, pc2_dir=pc2_path))
-
-        if self.enable_custom_checker_pipeline:
-            steps.extend(
-                [
-                    make_checker_setup_pipeline_step(model=model_ref),
-                    make_checker_test_ac_pipeline_step(
-                        max_ac=self.max_ac_for_verify, pc2_dir=pc2_path
-                    ),
-                    make_checker_test_wrong_pipeline_step(pc2_dir=pc2_path),
-                ]
-            )
-        if self.enable_interactive_pipeline:
-            steps.extend(
-                [
-                    make_interactive_setup_pipeline_step(model=model_ref),
-                    make_interactive_test_ac_pipeline_step(
-                        max_ac=self.max_ac_for_verify, pc2_dir=pc2_path
-                    ),
-                    make_interactive_test_wrong_pipeline_step(pc2_dir=pc2_path),
-                ]
-            )
-        if self.enable_communication_pipeline:
-            steps.extend(
-                [
-                    make_comm_setup_pipeline_step(model=model_ref),
-                    make_comm_test_ac_pipeline_step(
-                        max_ac=self.max_ac_for_verify, pc2_dir=pc2_path
-                    ),
-                    make_comm_test_wrong_pipeline_step(pc2_dir=pc2_path),
-                ]
-            )
-        if self.enable_output_only_pipeline:
-            steps.extend(
-                [
-                    make_output_only_setup_pipeline_step(model=model_ref),
-                    make_output_only_test_ac_pipeline_step(
-                        max_ac=self.max_ac_for_verify, pc2_dir=pc2_path
-                    ),
-                    make_output_only_test_wrong_pipeline_step(pc2_dir=pc2_path),
-                ]
-            )
-        if any_scripted_branch:
-            steps.append(make_finish_pipeline_step())
-        return steps
+    def _extra_steps(self) -> list[PipelineStep]:
+        return build_pipeline_steps(self._pipeline_run_config())
 
     def _rebuild_flows(self) -> None:
         if not self.current_contest:
@@ -1374,39 +1248,16 @@ class CodeforcesDumperApp:
             )
             return []
 
-        if use_selected_only and self.selected_indices:
-            indices = [
-                p.index
-                for p in self.current_contest.problems
-                if p.index in self.selected_indices
-            ]
-        elif self.active_problem_index:
-            indices = [self.active_problem_index]
-        elif self.selected_indices:
-            indices = [
-                p.index
-                for p in self.current_contest.problems
-                if p.index in self.selected_indices
-            ]
-        else:
-            indices = [self.current_contest.problems[0].index] if self.current_contest.problems else []
-
-        saved: list[ProblemDBEntry] = []
-        for idx in indices:
-            prob = next(
-                (p for p in self.current_contest.problems if p.index == idx), None
-            )
-            flow = self.problem_flows.get(idx)
-            if prob is None or flow is None:
-                continue
-            prob_dir = self._ensure_problem_dir_seeded(self.current_contest, prob, flow)
-            saved.append(
-                self.problem_db.add_from_problem_dir(
-                    prob_dir,
-                    source_url=prob.url,
-                    title_override=prob.name,
-                )
-            )
+        saved = save_contest_problems_to_db(
+            self.current_contest,
+            self.problem_flows,
+            self.runtime.dumper,
+            self._current_output_dir(),
+            self.problem_db,
+            selected_indices=self.selected_indices,
+            active_index=self.active_problem_index,
+            use_selected_only=use_selected_only,
+        )
         if saved:
             self.problem_db_page.refresh_entries()
             self.status_label.configure(
@@ -1544,394 +1395,28 @@ class CodeforcesDumperApp:
         contest = self.current_contest
         if not contest:
             return
-        pc2_path = self._pc2_override_path()
-
-        if step_key == "dump_solutions":
-            target = ParsedTarget(
-                kind=contest.kind,
-                contest_id=contest.contest_id,
-                group_id=contest.group_id,
-                explicit_kind=True,
-            )
-
-            def _coro_dump(
-                prob_dir: Path, on_chat: Callable[[str, str, bool], None]
-            ) -> Coroutine[Any, Any, dict[str, Any]]:
-                async def _run() -> dict[str, Any]:
-                    res = await self.solution_fetcher.dump_solutions_for_problem(
-                        contest,
-                        target,
-                        index,
-                        prob_dir,
-                        config=self.solution_config,
-                        force_refresh=True,
-                        on_log=lambda msg: on_chat("tool", msg, False),
-                    )
-                    if int(res["total"]) == 0:
-                        raise SkipStep(
-                            "No viewable AC/WA/TLE/RE sources found (enable Coach Mode on Gym if hidden)"
-                        )
-                    return res
-
-                return _run()
-
-            def _finish_dump(result: dict[str, Any], flow: ProblemFlowState) -> str:
-                for rel in result.get("saved_files") or []:
-                    if rel not in flow.saved_files:
-                        flow.saved_files.append(rel)
-                c = result.get("counts") or {}
-                return f"AC:{c.get('AC', 0)} WA:{c.get('WA', 0)} TLE:{c.get('TLE', 0)} RE:{c.get('RE', 0)}"
-
-            self._run_single_ai_step(
-                index=index,
-                step_key="dump_solutions",
-                step_label="Dump Solutions",
-                coro_factory=_coro_dump,
-                finish_handler=_finish_dump,
-                require_extension=True,
-            )
+        user_hints = (
+            self.workspace_panel.get_ai_hints()
+            if step_key in {"generate_tests", "update_generator"}
+            else ""
+        )
+        spec = build_single_step_spec(
+            step_key,
+            contest=contest,
+            index=index,
+            cfg=self._pipeline_run_config(),
+            user_hints=user_hints,
+        )
+        if spec is None:
             return
-
-        if step_key == "detect_type":
-            def _finish_detect(result: dict[str, Any], flow: ProblemFlowState) -> str:
-                if "problem_type.json" not in flow.saved_files:
-                    flow.saved_files.append("problem_type.json")
-                ptype = str(result.get("problem_type") or "unknown")
-                interactive_tag = " [INTERACTIVE]" if result.get("is_interactive") else ""
-                return f"{ptype}{interactive_tag}"
-
-            self._run_single_ai_step(
-                index=index,
-                step_key="detect_type",
-                step_label="Detect Type (AI)",
-                coro_factory=lambda prob_dir, on_chat: detect_problem_type_with_ai(
-                    prob_dir, model=self._selected_model_ref(), on_chat_event=on_chat
-                ),
-                finish_handler=_finish_detect,
-            )
-            return
-
-        if step_key in {"generate_tests", "update_generator"}:
-            is_update = step_key == "update_generator"
-            lbl = "Update Generator (AI)" if is_update else "Generate Tests (AI)"
-            user_hints = self.workspace_panel.get_ai_hints()
-
-            def _coro_gen(
-                prob_dir: Path, on_chat: Callable[[str, str, bool], None]
-            ) -> Coroutine[Any, Any, dict[str, Any]]:
-                if is_update:
-                    return update_generator_with_ai(
-                        prob_dir,
-                        user_hints=user_hints,
-                        model=self._selected_model_ref(),
-                        on_chat_event=on_chat,
-                    )
-                return generate_standard_tests_with_ai(
-                    prob_dir,
-                    user_hints=user_hints,
-                    model=self._selected_model_ref(),
-                    on_chat_event=on_chat,
-                )
-
-            def _finish_gen(result: dict[str, Any], flow: ProblemFlowState) -> str:
-                if "generator.py" not in flow.saved_files:
-                    flow.saved_files.append("generator.py")
-                for fname in result.get("files") or []:
-                    rel = f"inputs/{fname}"
-                    if rel not in flow.saved_files:
-                        flow.saved_files.append(rel)
-                if is_update:
-                    targets = ", ".join(result.get("updated_for") or [])
-                    return f"Refined {result.get('count', 0)} test(s) ({targets})"
-                return f"Generated {result.get('count', 0)} test(s) in inputs/"
-
-            self._run_single_ai_step(
-                index=index,
-                step_key="generate_tests",
-                step_label=lbl,
-                coro_factory=_coro_gen,
-                finish_handler=_finish_gen,
-            )
-            return
-
-        if step_key == "run_ac_pc2":
-            max_ac = self.max_ac_for_verify
-
-            def _finish_ac(result: dict[str, Any], flow: ProblemFlowState) -> str:
-                for rel in result.get("saved_files") or []:
-                    if rel not in flow.saved_files:
-                        flow.saved_files.append(rel)
-                return f"Ran {result.get('ac_count', 0)} AC on {result.get('input_count', 0)} input(s)"
-
-            self._run_single_ai_step(
-                index=index,
-                step_key="run_ac_pc2",
-                step_label="Run AC (PC^2)",
-                coro_factory=lambda prob_dir, on_chat: run_ac_solutions_in_pc2_for_problem(
-                    prob_dir,
-                    max_ac=max_ac,
-                    pc2_dir=pc2_path,
-                    on_log=lambda msg: on_chat("tool", msg, False),
-                ),
-                finish_handler=_finish_ac,
-            )
-            return
-
-        if step_key == "verify_outputs":
-            def _coro_verify(
-                prob_dir: Path, on_chat: Callable[[str, str, bool], None]
-            ) -> Coroutine[Any, Any, dict[str, Any]]:
-                async def _run() -> dict[str, Any]:
-                    return await asyncio.to_thread(
-                        verify_ac_outputs_for_problem,
-                        prob_dir,
-                        on_warning=lambda w: on_chat("retry", w, False),
-                    )
-
-                return _run()
-
-            def _finish_verify(result: dict[str, Any], flow: ProblemFlowState) -> str:
-                for rel in result.get("saved_files") or []:
-                    if rel not in flow.saved_files:
-                        flow.saved_files.append(rel)
-                warn_cnt = int(result.get("warning_count", 0))
-                total = int(result.get("total_tests", 0))
-                matched = int(result.get("matched_tests", 0))
-                eps = result.get("eps")
-                mode = str(result.get("mode") or "standard")
-                mode_tag = f"float(eps={eps:g})" if isinstance(eps, (int, float)) else mode
-                return (
-                    f"{matched}/{total} matched, {warn_cnt} warning(s) [{mode_tag}]"
-                    if warn_cnt
-                    else f"{matched}/{total} matched [{mode_tag}]"
-                )
-
-            self._run_single_ai_step(
-                index=index,
-                step_key="verify_outputs",
-                step_label="Verify Outputs",
-                coro_factory=_coro_verify,
-                finish_handler=_finish_verify,
-            )
-            return
-
-        bucket_map = {"check_wa": "WA", "check_tle": "TLE", "check_re": "RE"}
-        if step_key in bucket_map:
-            spec = BUCKET_CHECK_SPECS[bucket_map[step_key]]
-
-            def _finish_check(result: dict[str, Any], flow: ProblemFlowState) -> str:
-                for rel in result.get("saved_files") or []:
-                    if rel not in flow.saved_files:
-                        flow.saved_files.append(rel)
-                return format_bucket_check_detail(result)
-
-            self._run_single_ai_step(
-                index=index,
-                step_key=spec.step_key,
-                step_label=spec.step_label,
-                coro_factory=lambda prob_dir, on_chat: check_solutions_in_pc2_for_problem(
-                    prob_dir,
-                    spec.bucket,
-                    pc2_dir=pc2_path,
-                    on_log=lambda msg: on_chat("tool", msg, False),
-                    on_warning=lambda w: on_chat("retry", w, False),
-                ),
-                finish_handler=_finish_check,
-            )
-            return
-
-        if step_key == "pdf_extract":
-            def _finish_pdf(result: dict[str, Any], flow: ProblemFlowState) -> str:
-                for rel in ("statement.md", "problem_type.json", *(result.get("saved_samples") or [])):
-                    if rel not in flow.saved_files:
-                        flow.saved_files.append(rel)
-                return f"Extracted {result.get('problem_type', 'standard')} statement from PDF"
-
-            self._run_single_ai_step(
-                index=index,
-                step_key="pdf_extract",
-                step_label="Extract PDF (AI)",
-                coro_factory=lambda prob_dir, on_chat: extract_pdf_statement_with_ai(
-                    prob_dir, model=self._selected_model_ref(), on_chat_event=on_chat
-                ),
-                finish_handler=_finish_pdf,
-            )
-            return
-
-        scripted_setup_specs: dict[str, tuple[str, str, str, str, str, Any]] = {
-            "interactive_setup": (
-                "Interactive Gen & Validator (AI)",
-                "interactive",
-                "generator.py",
-                "validator.py",
-                "custom interactive",
-                generate_interactive_suite_with_ai,
-            ),
-            "checker_setup": (
-                "Checker Gen & Judge (AI)",
-                "custom_checker",
-                "generator.py",
-                "checker.py",
-                "custom",
-                generate_custom_checker_suite_with_ai,
-            ),
-            "comm_setup": (
-                "Comm Gen & Harness (AI)",
-                "communication",
-                "generator.py",
-                "harness.py",
-                "custom",
-                generate_communication_suite_with_ai,
-            ),
-            "output_only_setup": (
-                "Output-Only Prep & Judge (AI)",
-                "output_only",
-                "extractor.py",
-                "checker.py",
-                "custom",
-                generate_output_only_suite_with_ai,
-            ),
-        }
-        if step_key in scripted_setup_specs:
-            lbl, subdir, p_file, j_file, v_mode, setup_coro_fn = scripted_setup_specs[step_key]
-
-            def _coro_scripted_setup(
-                prob_dir: Path, on_chat: Callable[[str, str, bool], None]
-            ) -> Coroutine[Any, Any, dict[str, Any]]:
-                async def _run() -> dict[str, Any]:
-                    from pc2_bridge import build_cdp
-
-                    res: dict[str, Any] = await setup_coro_fn(
-                        prob_dir, model=self._selected_model_ref(), on_chat_event=on_chat
-                    )
-                    build_cdp(
-                        prob_dir / subdir / "cdp" / "config",
-                        prob_dir / "inputs",
-                        timeout_sec=5,
-                        allow_missing_ans=True,
-                        interactive_validator=Path(str(res["validator_path"])),
-                        validation_mode=v_mode,
-                        execution_mode=subdir,
-                    )
-                    return res
-
-                return _run()
-
-            def _finish_scripted_setup(result: dict[str, Any], flow: ProblemFlowState) -> str:
-                for rel in (
-                    f"{subdir}/{p_file}",
-                    f"{subdir}/{j_file}",
-                    f"{subdir}/cdp/config/custom/problem.yaml",
-                ):
-                    if rel not in flow.saved_files:
-                        flow.saved_files.append(rel)
-                for fname in result.get("files") or []:
-                    rel = f"inputs/{fname}"
-                    if rel not in flow.saved_files:
-                        flow.saved_files.append(rel)
-                return f"Built {j_file} + {result.get('count', 0)} {subdir} test(s)"
-
-            self._run_single_ai_step(
-                index=index,
-                step_key=step_key,
-                step_label=lbl,
-                coro_factory=_coro_scripted_setup,
-                finish_handler=_finish_scripted_setup,
-            )
-            return
-
-        scripted_ac_specs: dict[str, tuple[str, Any]] = {
-            "interactive_test_ac": ("Test Interactive AC (PC^2)", test_interactive_ac_for_problem),
-            "checker_test_ac": ("Test Checker AC (PC^2)", test_custom_checker_ac_for_problem),
-            "comm_test_ac": ("Test Comm AC (PC^2)", test_communication_ac_for_problem),
-            "output_only_test_ac": ("Test Out-Only AC (PC^2)", test_output_only_ac_for_problem),
-        }
-        if step_key in scripted_ac_specs:
-            max_ac = self.max_ac_for_verify
-            lbl, runner_ac = scripted_ac_specs[step_key]
-
-            def _finish_scripted_ac(result: dict[str, Any], flow: ProblemFlowState) -> str:
-                for rel in result.get("saved_files") or []:
-                    if rel not in flow.saved_files:
-                        flow.saved_files.append(rel)
-                matched = int(result.get("matched_count", 0))
-                total = int(result.get("checked_count", 0))
-                warn_cnt = int(result.get("warning_count", 0))
-                return (
-                    f"{matched}/{total} AC passed, {warn_cnt} warning(s)"
-                    if warn_cnt
-                    else f"{matched}/{total} AC passed (exit 42)"
-                )
-
-            self._run_single_ai_step(
-                index=index,
-                step_key=step_key,
-                step_label=lbl,
-                coro_factory=lambda prob_dir, on_chat: runner_ac(
-                    prob_dir,
-                    max_ac=max_ac,
-                    pc2_dir=pc2_path,
-                    on_log=lambda msg: on_chat("tool", msg, False),
-                    on_warning=lambda w: on_chat("retry", w, False),
-                ),
-                finish_handler=_finish_scripted_ac,
-            )
-            return
-
-        scripted_wrong_specs: dict[str, tuple[str, Any]] = {
-            "interactive_test_wrong": ("Test Interactive Wrong (PC^2)", test_interactive_wrong_for_problem),
-            "checker_test_wrong": ("Test Checker Wrong (PC^2)", test_custom_checker_wrong_for_problem),
-            "comm_test_wrong": ("Test Comm Wrong (PC^2)", test_communication_wrong_for_problem),
-            "output_only_test_wrong": ("Test Out-Only Wrong (PC^2)", test_output_only_wrong_for_problem),
-        }
-        if step_key in scripted_wrong_specs:
-            lbl, runner_wrong = scripted_wrong_specs[step_key]
-
-            def _finish_scripted_wrong(result: dict[str, Any], flow: ProblemFlowState) -> str:
-                for rel in result.get("saved_files") or []:
-                    if rel not in flow.saved_files:
-                        flow.saved_files.append(rel)
-                matched = int(result.get("matched_count", 0))
-                total = int(result.get("checked_count", 0))
-                warn_cnt = int(result.get("warning_count", 0))
-                unexp_ac = int(result.get("unexpected_ac_count", 0))
-                return (
-                    f"{matched}/{total} Wrong rejected, {warn_cnt} warning(s)"
-                    + (f" ({unexp_ac} got 42!)" if unexp_ac else "")
-                    if warn_cnt
-                    else f"{matched}/{total} Wrong rejected"
-                )
-
-            self._run_single_ai_step(
-                index=index,
-                step_key=step_key,
-                step_label=lbl,
-                coro_factory=lambda prob_dir, on_chat: runner_wrong(
-                    prob_dir,
-                    pc2_dir=pc2_path,
-                    on_log=lambda msg: on_chat("tool", msg, False),
-                    on_warning=lambda w: on_chat("retry", w, False),
-                ),
-                finish_handler=_finish_scripted_wrong,
-            )
-            return
-
-        if step_key == "finish":
-            def _coro_finish(
-                prob_dir: Path, _on_chat: Callable[[str, str, bool], None]
-            ) -> Coroutine[Any, Any, dict[str, Any]]:
-                async def _run() -> dict[str, Any]:
-                    return {"branch": resolve_active_branch(prob_dir)}
-
-                return _run()
-
-            self._run_single_ai_step(
-                index=index,
-                step_key="finish",
-                step_label="End",
-                coro_factory=_coro_finish,
-                finish_handler=lambda r, _f: f"Completed ({r.get('branch', 'standard')} path)",
-            )
+        self._run_single_ai_step(
+            index=index,
+            step_key=spec.step_key,
+            step_label=spec.step_label,
+            coro_factory=spec.coro_factory,
+            finish_handler=spec.finish_handler,
+            require_extension=spec.require_extension,
+        )
 
     def _stop_active_task(self) -> None:
         if self.runtime.cancel_active():
@@ -1962,36 +1447,7 @@ class CodeforcesDumperApp:
 
         extra = self._extra_steps()
         if not extra:
-            pc2_path = self._pc2_override_path()
-            extra = [make_detect_type_pipeline_step()]
-            if self.runtime.server.is_connected or (
-                prob_dir / "solutions" / "manifest.json"
-            ).is_file():
-                extra.append(
-                    make_dump_solutions_pipeline_step(
-                        self.runtime.server,
-                        config=self.solution_config,
-                        fetcher=self.solution_fetcher,
-                    )
-                )
-            extra.extend(
-                [
-                    make_generate_tests_pipeline_step(),
-                    make_run_ac_pc2_pipeline_step(
-                        max_ac=self.max_ac_for_verify, pc2_dir=pc2_path
-                    ),
-                    make_verify_outputs_pipeline_step(),
-                    make_check_bucket_pipeline_step("WA", pc2_dir=pc2_path),
-                    make_check_bucket_pipeline_step("TLE", pc2_dir=pc2_path),
-                    make_check_bucket_pipeline_step("RE", pc2_dir=pc2_path),
-                    make_interactive_setup_pipeline_step(),
-                    make_interactive_test_ac_pipeline_step(
-                        max_ac=self.max_ac_for_verify, pc2_dir=pc2_path
-                    ),
-                    make_interactive_test_wrong_pipeline_step(pc2_dir=pc2_path),
-                    make_finish_pipeline_step(),
-                ]
-            )
+            extra = build_fallback_pipeline_steps(self._pipeline_run_config(), prob_dir)
 
         steps = [*DEFAULT_STEPS, *extra]
         if force_from_key:

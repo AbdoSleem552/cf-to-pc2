@@ -2,6 +2,7 @@ from .backends import (
     AntigravityBackend,
     GeminiLiveBackend,
     GeminiStandardBackend,
+    GeminiWebBackend,
     ModelBackend,
     ModelRequest,
     OpenAICompatibleBackend,
@@ -10,6 +11,7 @@ from .backends import (
     list_backends,
     list_google_models,
     register_backend,
+    register_key_resolvers,
     test_model_profile,
 )
 from .client import (
@@ -30,6 +32,12 @@ from .code_extract import (
     extract_two_python_scripts,
     run_python_generator_file,
 )
+from .models import (
+    BACKEND_LABELS,
+    THINKING_LEVELS,
+    ModelProfile,
+    infer_backend_for_model,
+)
 from .prompts import (
     build_communication_runner_message,
     build_custom_checker_message,
@@ -43,16 +51,21 @@ from .prompts import (
     collect_escaping_solutions_from_disk,
     collect_wrong_feedback_from_disk,
 )
+from .protocols.gemini_web import get_bridge_server, set_bridge_server
 
 __all__ = [
+    "BACKEND_LABELS",
     "DAILY_QUOTA_MARKERS",
     "PROMPTS_DIR",
+    "THINKING_LEVELS",
     "TRANSIENT_BUSY_MARKERS",
     "AntigravityBackend",
     "ChatEventCallback",
     "GeminiLiveBackend",
     "GeminiStandardBackend",
+    "GeminiWebBackend",
     "ModelBackend",
+    "ModelProfile",
     "ModelRequest",
     "OpenAICompatibleBackend",
     "build_communication_runner_message",
@@ -72,6 +85,8 @@ __all__ = [
     "extract_python_code",
     "extract_two_python_scripts",
     "get_backend",
+    "get_bridge_server",
+    "infer_backend_for_model",
     "is_daily_quota_exhausted_error",
     "is_live_interaction_done",
     "is_transient_busy_error",
@@ -80,6 +95,8 @@ __all__ = [
     "list_prompts",
     "load_prompt",
     "register_backend",
+    "register_key_resolvers",
     "run_python_generator_file",
+    "set_bridge_server",
     "test_model_profile",
 ]

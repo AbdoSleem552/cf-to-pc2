@@ -12,11 +12,11 @@ if (-not $cleanVer.StartsWith("v")) { $cleanVer = "v$cleanVer" }
 
 if (-not $SkipTests) {
     Write-Host "[1/4] Running ruff lint..." -ForegroundColor Cyan
-    python -m ruff check python_app pc2_bridge tests
+    python -m ruff check ai_bridge python_app pc2_bridge tests
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "[2/4] Running mypy typecheck..." -ForegroundColor Cyan
-    python -m mypy python_app pc2_bridge
+    python -m mypy ai_bridge python_app pc2_bridge
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "[3/4] Running extension and pytest suites..." -ForegroundColor Cyan

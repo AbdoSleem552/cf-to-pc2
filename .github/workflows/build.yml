@@ -65,10 +65,10 @@ jobs:
           python -m pip install google-genai pytest pytest-asyncio ruff mypy pyinstaller
 
       - name: Lint with ruff
-        run: python -m ruff check python_app pc2_bridge tests
+        run: python -m ruff check ai_bridge python_app pc2_bridge tests
 
       - name: Typecheck with mypy
-        run: python -m mypy python_app pc2_bridge
+        run: python -m mypy ai_bridge python_app pc2_bridge
 
       - name: Run extension tests
         run: node --test tests/test_extension_utils.js
@@ -140,10 +140,10 @@ jobs:
           python -m pip install google-genai pytest pytest-asyncio ruff mypy pyinstaller
 
       - name: Lint with ruff
-        run: python -m ruff check python_app pc2_bridge tests
+        run: python -m ruff check ai_bridge python_app pc2_bridge tests
 
       - name: Typecheck with mypy
-        run: python -m mypy python_app pc2_bridge
+        run: python -m mypy ai_bridge python_app pc2_bridge
 
       - name: Run extension tests
         run: node --test tests/test_extension_utils.js
