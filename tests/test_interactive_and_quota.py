@@ -3,11 +3,11 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
-import tkinter as tk
 from pathlib import Path
 from typing import Any, Self
 from unittest.mock import AsyncMock, patch
 
+import dearpygui.dearpygui as dpg
 import pytest
 
 from pc2_bridge import (
@@ -39,7 +39,6 @@ from python_app.dumper import (
     ProblemFlowState,
     StepRecord,
 )
-from python_app.graph_widget import PipelineGraphCanvas
 from python_app.output_verifier import (
     make_check_bucket_pipeline_step,
     make_finish_pipeline_step,
@@ -750,15 +749,17 @@ async def test_branched_graph_routes_standard_and_interactive_to_end_with_cycles
 
 
 def test_gui_branched_canvas_and_interactive_toggle(tmp_path: Path) -> None:
-    try:
-        root = tk.Tk()
-    except tk.TclError as exc:
-        pytest.skip(f"Tk display unavailable: {exc}")
+    from python_app.config import PIPELINE_NODE_CONFIG_FIELDS
+    from python_app.dpg_ui import (
+        DearPyGuiStudioApp,
+        WorkflowNodeGraph,
+        build_studio_themes,
+    )
+    from python_app.services import build_pipeline_steps
 
-    root.withdraw()
-    root_ref: tk.Tk | None = root
-    canvas_ref: PipelineGraphCanvas | None = None
+    dpg.create_context()
     try:
+        themes = build_studio_themes(load_fonts=False)
         dumper = ContestDumper(CodeforcesBridgeServer())
         steps = [
             PipelineStep("detect_type", "Detect Type (AI)", lambda _c: asyncio.sleep(0, result="")),
@@ -797,33 +798,25 @@ def test_gui_branched_canvas_and_interactive_toggle(tmp_path: Path) -> None:
             ],
             edges=dumper.get_pipeline_edges(steps),
         )
-        canvas_ref = PipelineGraphCanvas(root)
-        canvas_ref.pack()
-        canvas_ref.update_flow(flow)
-        root.update_idletasks()
-        assert "finish" in canvas_ref._node_boxes
-        assert "interactive_setup" in canvas_ref._node_boxes
-        assert "generate_tests" in canvas_ref._node_boxes
+        with dpg.window() as win:
+            graph = WorkflowNodeGraph(win, themes)
+        graph.render_flow(flow)
+        node_keys = graph.node_map()
+        assert "finish" in node_keys
+        assert "interactive_setup" in node_keys
+        assert "generate_tests" in node_keys
     finally:
-        canvas_ref = None
-        if root_ref is not None:
-            root_ref.destroy()
-            root_ref = None
-        del root
+        dpg.destroy_context()
         gc.collect()
 
-    from python_app.gui import CodeforcesDumperApp
-
     cfg_path = tmp_path / "config.json"
-    app: CodeforcesDumperApp | None = CodeforcesDumperApp(
-        port=0, default_output_dir=tmp_path, config_path=cfg_path
+    app: DearPyGuiStudioApp | None = DearPyGuiStudioApp(
+        port=0, default_output_dir=tmp_path, config_path=cfg_path, headless=True
     )
     try:
-        app.root.withdraw()
-        # All workflow nodes are ON by default
-        assert all(app.get_node_states().values()) is True
-        assert app.enable_interactive_pipeline is True
-        default_keys = [s.key for s in app._extra_steps()]
+        assert all(getattr(app.ctrl.config, k) for k in PIPELINE_NODE_CONFIG_FIELDS) is True
+        assert app.ctrl.config.enable_interactive_pipeline is True
+        default_keys = [s.key for s in build_pipeline_steps(app.ctrl.pipeline_run_config())]
         assert default_keys == [
             "detect_type",
             "pdf_extract",
@@ -849,7 +842,6 @@ def test_gui_branched_canvas_and_interactive_toggle(tmp_path: Path) -> None:
             "finish",
         ]
 
-        # Turn off optional nodes & special branches and verify changes persist on disk
         for key in (
             "enable_pdf_extract",
             "enable_run_ac_pc2",
@@ -862,15 +854,15 @@ def test_gui_branched_canvas_and_interactive_toggle(tmp_path: Path) -> None:
             "enable_communication_pipeline",
             "enable_output_only_pipeline",
         ):
-            app._on_node_toggled(key, False)
-        assert [s.key for s in app._extra_steps()] == [
+            app.ctrl.set_node_toggle(key, False)
+        assert [s.key for s in build_pipeline_steps(app.ctrl.pipeline_run_config())] == [
             "detect_type",
             "generate_tests",
             "dump_solutions",
         ]
 
-        app._on_node_toggled("enable_interactive_pipeline", True)
-        assert [s.key for s in app._extra_steps()] == [
+        app.ctrl.set_node_toggle("enable_interactive_pipeline", True)
+        assert [s.key for s in build_pipeline_steps(app.ctrl.pipeline_run_config())] == [
             "detect_type",
             "dump_solutions",
             "generate_tests",
@@ -881,7 +873,6 @@ def test_gui_branched_canvas_and_interactive_toggle(tmp_path: Path) -> None:
         ]
     finally:
         if app is not None:
-            app.runtime.stop()
-            app.root.destroy()
+            app.close()
             app = None
         gc.collect()

@@ -2,21 +2,21 @@ from __future__ import annotations
 
 import gc
 import json
-import tkinter as tk
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import dearpygui.dearpygui as dpg
 import pytest
 
-from python_app.ai_agent import (
+from ai_bridge import (
     build_problem_chat_message,
-    chat_with_ai_about_problem,
     load_prompt,
 )
-from python_app.cf_parser import DetectedContest, DetectedProblem
+from python_app.ai_agent import chat_with_ai_about_problem
+from python_app.cf_parser import DetectedAttachment, DetectedContest, DetectedProblem
 from python_app.config import PIPELINE_NODE_CONFIG_FIELDS, load_config
+from python_app.dpg_ui import AgentChatPanel, build_studio_themes
 from python_app.dumper import ProblemFlowState, StepRecord
-from python_app.ui import AgentChatPanel
 
 
 def test_problem_chat_prompt_and_selective_context(tmp_path: Path) -> None:
@@ -77,21 +77,16 @@ async def test_chat_with_ai_about_problem_streams_reply(tmp_path: Path) -> None:
 
 
 def test_agent_chat_panel_collapsible_traces_and_markdown(tmp_path: Path) -> None:
-    try:
-        root = tk.Tk()
-    except tk.TclError as exc:
-        pytest.skip(f"Tk display unavailable: {exc}")
-
-    root.withdraw()
+    dpg.create_context()
     sent: list[tuple[str, set[str]]] = []
-    panel: AgentChatPanel | None = None
     try:
-        panel = AgentChatPanel(
-            root,
-            model_name="gemini-4-hydrogen",
-            on_send=lambda txt, ctx: sent.append((txt, ctx)),
-        )
-        panel.pack(fill="both", expand=True)
+        themes = build_studio_themes(load_fonts=False)
+        with dpg.window() as win:
+            panel = AgentChatPanel(
+                win,
+                themes,
+                on_send=lambda txt, ctx: sent.append((txt, ctx)),
+            )
 
         flow = ProblemFlowState(index="A", steps=[StepRecord("detect_type", "Type", "done")])
         flow.append_chat("user", "Agent Chat", "Explain test 02")
@@ -100,44 +95,48 @@ def test_agent_chat_panel_collapsible_traces_and_markdown(tmp_path: Path) -> Non
         flow.append_chat("model", "Agent Chat", "## Result\nUse `long long`.\n```cpp\nlong long x = 1;\n```")
 
         panel.render_flow(flow, force=True)
-        root.update_idletasks()
+        feed_children = dpg.get_item_children(panel.feed, 1) or []
+        compact_texts = [
+            str(dpg.get_value(ch))
+            for card in feed_children
+            for ch in (dpg.get_item_children(card, 1) or [])
+        ]
+        compact_joined = "\n".join(compact_texts)
+        assert "Explain test 02" in compact_joined
+        assert "long long x = 1;" in compact_joined
+        # Collapsible traces (thought/prompt) stay hidden until "Show traces" is toggled.
+        assert "Checking overflow constraints quietly" not in compact_joined
 
-        compact_dump = panel.chat_text.get("1.0", "end")
-        assert "Explain test 02" in compact_dump
-        assert "Agent" in compact_dump
-        assert "Claude" not in compact_dump
-        assert "long long x = 1;" in compact_dump
-        assert "[Copy code]" in compact_dump
-        # Collapsible traces stay compact until expanded.
-        assert "Checking overflow constraints quietly" not in compact_dump
+        dpg.set_value(panel.show_prompts_chk, True)
+        panel.force_refresh()
+        expanded_children = dpg.get_item_children(panel.feed, 1) or []
+        expanded_texts = [
+            str(dpg.get_value(ch))
+            for card in expanded_children
+            for ch in (dpg.get_item_children(card, 1) or [])
+        ]
+        assert "Checking overflow constraints quietly" in "\n".join(expanded_texts)
 
-        panel._toggle_all_traces()
-        expanded_dump = panel.chat_text.get("1.0", "end")
-        assert "Checking overflow constraints quietly" in expanded_dump
-
-        # Context chip toggle + programmatic send
-        panel._toggle_context("solutions")
-        panel._submit_prompt_text("Check bounds")
-        assert sent == [("Check bounds", {"statement", "generator", "validator", "reports", "solutions"})]
+        dpg.set_value(panel.input_box, "Check bounds")
+        panel._handle_send()
+        assert sent == [("Check bounds", {"statement", "samples", "solutions", "scripts"})]
     finally:
-        panel = None
-        root.destroy()
-        del root
+        dpg.destroy_context()
         gc.collect()
     _ = tmp_path
 
 
 def test_fullscreen_docked_workspace_and_sidebar_toggles(tmp_path: Path) -> None:
-    from python_app.gui import CodeforcesDumperApp
+    from python_app.dpg_ui import DearPyGuiStudioApp
 
-    app: CodeforcesDumperApp | None = CodeforcesDumperApp(
+    app: DearPyGuiStudioApp | None = DearPyGuiStudioApp(
         host="127.0.0.1",
         port=0,
         default_output_dir=tmp_path,
         config_path=tmp_path / "config.json",
+        headless=True,
     )
     try:
-        app.root.withdraw()
         prob = DetectedProblem(
             index="A",
             name="Studio Demo",
@@ -152,47 +151,30 @@ def test_fullscreen_docked_workspace_and_sidebar_toggles(tmp_path: Path) -> None
             base_path="/contest/300",
             problems=[prob],
         )
-        app._apply_detected_contest(contest)
-        app.root.update_idletasks()
+        app.ctrl.apply_detected_contest(contest)
+        app.ctrl.open_problem_in_workbench("A")
 
-        # First detected problem automatically loads into docked workspace.
-        assert app.active_problem_index == "A"
-        assert "A" in app.detail_windows
-        assert app.workspace_panel.problem is not None
-        assert app.workspace_panel.problem.index == "A"
-        assert "Studio Demo" in app.workspace_panel.statement_text.get("1.0", "end")
+        assert app.ctrl.active_stage == "workbench"
+        assert app.ctrl.active_problem_index == "A"
+        assert "Studio Demo" in str(dpg.get_value(app.workbench_view.stmt_input))
 
-        # Toggle collapsible graph, focus chat, sidebar, and fullscreen smoothly.
-        assert app.workspace_panel._graph_visible is True
-        app.workspace_panel._toggle_graph()
-        assert app.workspace_panel._graph_visible is False
-        app.workspace_panel._toggle_graph()
-        assert app.workspace_panel._graph_visible is True
-
-        assert app.workspace_panel._docs_visible is True
-        app.workspace_panel._toggle_docs_pane()
-        assert app.workspace_panel._docs_visible is False
-        app.workspace_panel._toggle_docs_pane()
-        assert app.workspace_panel._docs_visible is True
-
-        app._toggle_sidebar()
-        assert app._sidebar_visible is False
-        app._toggle_sidebar()
-        assert app._sidebar_visible is True
-
-        app._toggle_fullscreen()
-        assert app._is_fullscreen is True
-        app._exit_fullscreen()
-        assert app._is_fullscreen is False
+        # Toggle collapsible right AI Chat rail cleanly.
+        assert app.workbench_view._chat_visible is True
+        app.workbench_view._toggle_chat()
+        assert app.workbench_view._chat_visible is False
+        assert bool(dpg.get_item_configuration(app.workbench_view.chat_container)["show"]) is False
+        app.workbench_view._toggle_chat()
+        assert app.workbench_view._chat_visible is True
+        assert bool(dpg.get_item_configuration(app.workbench_view.chat_container)["show"]) is True
     finally:
         if app is not None:
-            app._on_close()
+            app.close()
             app = None
         gc.collect()
 
 
 def test_all_nodes_default_on_and_persist_when_changed(tmp_path: Path) -> None:
-    from python_app.gui import CodeforcesDumperApp
+    from python_app.dpg_ui import DearPyGuiStudioApp
 
     cfg_path = tmp_path / "config.json"
     cfg_path.write_text(
@@ -204,17 +186,16 @@ def test_all_nodes_default_on_and_persist_when_changed(tmp_path: Path) -> None:
     for field_name in PIPELINE_NODE_CONFIG_FIELDS:
         assert getattr(loaded, field_name) is True
 
-    app: CodeforcesDumperApp | None = CodeforcesDumperApp(
+    app: DearPyGuiStudioApp | None = DearPyGuiStudioApp(
         host="127.0.0.1",
         port=0,
         default_output_dir=tmp_path,
         config_path=cfg_path,
+        headless=True,
     )
     try:
-        app.root.withdraw()
-        assert all(app.get_node_states().values()) is True
         for field_name in PIPELINE_NODE_CONFIG_FIELDS:
-            assert "●" in app.workspace_panel.node_buttons[field_name].cget("text")
+            assert bool(dpg.get_value(app.system_view._node_chks[field_name])) is True
 
         prob = DetectedProblem(
             index="A",
@@ -230,16 +211,15 @@ def test_all_nodes_default_on_and_persist_when_changed(tmp_path: Path) -> None:
             base_path="/contest/301",
             problems=[prob],
         )
-        app._apply_detected_contest(contest)
-        app.root.update_idletasks()
-        assert "check_tle" in app.workspace_panel.graph_canvas._node_boxes
+        app.ctrl.apply_detected_contest(contest)
+        app.ctrl.open_problem_in_workbench("A")
+        assert "check_tle" in app.workbench_view.graph.node_map()
 
-        # Click inline node pill -> updates live graph & saves immediately to config.json
-        app.workspace_panel.node_buttons["enable_check_tle"].invoke()
-        app.root.update_idletasks()
-        assert app.enable_check_tle is False
-        assert "○" in app.workspace_panel.node_buttons["enable_check_tle"].cget("text")
-        assert "check_tle" not in app.workspace_panel.graph_canvas._node_boxes
+        app.ctrl.set_node_toggle("enable_check_tle", False)
+        app.refresh_all(force=True)
+        assert app.ctrl.config.enable_check_tle is False
+        assert bool(dpg.get_value(app.system_view._node_chks["enable_check_tle"])) is False
+        assert "check_tle" not in app.workbench_view.graph.node_map()
 
         raw_saved = json.loads(cfg_path.read_text(encoding="utf-8"))
         assert raw_saved["gemini_api_key"] == "keep-secret"
@@ -248,43 +228,41 @@ def test_all_nodes_default_on_and_persist_when_changed(tmp_path: Path) -> None:
         assert raw_saved["enable_check_wa"] is True
     finally:
         if app is not None:
-            app._on_close()
+            app.close()
             app = None
         gc.collect()
 
-    reopened: CodeforcesDumperApp | None = CodeforcesDumperApp(
+    reopened: DearPyGuiStudioApp | None = DearPyGuiStudioApp(
         host="127.0.0.1",
         port=0,
         default_output_dir=tmp_path,
         config_path=cfg_path,
+        headless=True,
     )
     try:
-        reopened.root.withdraw()
-        assert reopened.enable_check_tle is False
-        assert reopened.enable_check_wa is True
-        assert reopened.enable_interactive_pipeline is True
-        assert "○" in reopened.workspace_panel.node_buttons["enable_check_tle"].cget("text")
+        assert reopened.ctrl.config.enable_check_tle is False
+        assert reopened.ctrl.config.enable_check_wa is True
+        assert reopened.ctrl.config.enable_interactive_pipeline is True
+        assert bool(dpg.get_value(reopened.system_view._node_chks["enable_check_tle"])) is False
     finally:
         if reopened is not None:
-            reopened._on_close()
+            reopened.close()
             reopened = None
         gc.collect()
 
 
 def test_single_window_pages_and_modern_settings_switches(tmp_path: Path) -> None:
-    from python_app.cf_parser import DetectedAttachment
-    from python_app.gui import CodeforcesDumperApp
-    from python_app.ui import open_settings_dialog
+    from python_app.dpg_ui import DearPyGuiStudioApp
 
     cfg_path = tmp_path / "config.json"
-    app: CodeforcesDumperApp | None = CodeforcesDumperApp(
+    app: DearPyGuiStudioApp | None = DearPyGuiStudioApp(
         host="127.0.0.1",
         port=0,
         default_output_dir=tmp_path,
         config_path=cfg_path,
+        headless=True,
     )
     try:
-        app.root.withdraw()
         p1 = DetectedProblem(
             index="A",
             name="First",
@@ -308,57 +286,227 @@ def test_single_window_pages_and_modern_settings_switches(tmp_path: Path) -> Non
                 DetectedAttachment(title="Editorial.pdf", url="https://codeforces.com/ed.pdf")
             ],
         )
-        app._apply_detected_contest(contest)
-        app.root.update_idletasks()
+        app.ctrl.apply_detected_contest(contest)
 
-        # Zero separate Toplevel windows open when using pages, attachments, or settings
-        assert not [w for w in app.root.winfo_children() if isinstance(w, tk.Toplevel)]
-        assert app.current_page == "contest"
+        # Single-window 4-stage flow starts on Import stage
+        assert app.ctrl.active_stage == "import"
+        assert "Attachments: 1" in str(dpg.get_value(app.import_view.contest_meta_text))
 
-        # Attachments opens inline on Contest page (no messagebox popup)
-        app._show_attachments_dialog()
-        assert app._attachments_visible is True
-        assert "Editorial.pdf" in app.attachments_list_label.cget("text")
+        # Jump cleanly through Workbench -> Problem B -> Export -> System
+        app.ctrl.open_problem_in_workbench("B")
+        assert app.ctrl.active_stage == "workbench"
+        assert app.ctrl.active_problem_index == "B"
+        assert "Two" in str(dpg.get_value(app.workbench_view.stmt_input))
 
-        # Switch through clean simple pages in the same single window
-        app.show_page("workflow")
-        assert app.current_page == "workflow"
-        assert app.workspace_panel._view_mode == "workflow"
+        app.show_stage("export")
+        assert app.ctrl.active_stage == "export"
+        assert bool(dpg.get_item_configuration(app.stage_containers["export"])["show"]) is True
 
-        app.show_page("docs")
-        assert app.current_page == "docs"
-        assert app.workspace_panel._view_mode == "docs"
+        app.show_stage("system")
+        assert app.ctrl.active_stage == "system"
+        app.ctrl.set_node_toggle("enable_check_re", False)
+        assert bool(dpg.get_value(app.system_view._node_chks["enable_check_re"])) is False
 
-        # Sidebar problem switcher jumps cleanly between problems on the same page
-        app._select_sidebar_problem("B")
-        assert app.active_problem_index == "B"
-        assert app.current_page == "docs"
-        assert "Two" in app.workspace_panel.statement_text.get("1.0", "end")
-
-        app.show_page("chat")
-        assert app.current_page == "chat"
-        assert app.workspace_panel._view_mode == "chat"
-        assert app.nav_buttons["chat"].cget("text") == "Agent Chat"
-        assert app.page_crumb_lbl.cget("text") == "Agent Chat"
-
-        # open_settings_dialog routes to embedded SettingsPage (no popup window)
-        open_settings_dialog(app)
-        app.root.update()
-        assert app.current_page == "settings"
-        assert not [w for w in app.root.winfo_children() if isinstance(w, tk.Toplevel)]
-        assert app.settings_page._canvas.coords(app.settings_page._window_id) == [0.0, 0.0]
-        assert app.settings_page._inner.winfo_x() == 0
-
-        # Toggle switch in SettingsPage immediately saves to config & syncs graph pills
-        sw = app.settings_page.node_switches["enable_check_re"]
-        assert sw.get() is True
-        sw.toggle()
-        assert app.enable_check_re is False
-        assert "○" in app.workspace_panel.node_buttons["enable_check_re"].cget("text")
         saved = json.loads(cfg_path.read_text(encoding="utf-8"))
         assert saved["enable_check_re"] is False
     finally:
         if app is not None:
-            app._on_close()
+            app.close()
+            app = None
+        gc.collect()
+
+
+def test_dpg_callbacks_route_tabs_models_and_nodes_via_run_callbacks(
+    tmp_path: Path,
+) -> None:
+    import dearpygui.dearpygui as dpg
+
+    from python_app.dpg_ui import DearPyGuiStudioApp
+
+    def _fire(item_id: int | str, app_data: object = None) -> None:
+        cb = dpg.get_item_callback(item_id)
+        ud = dpg.get_item_user_data(item_id)
+        dpg.run_callbacks([[cb, item_id, app_data, ud]])
+
+    cfg_path = tmp_path / "config.json"
+    app: DearPyGuiStudioApp | None = DearPyGuiStudioApp(
+        host="127.0.0.1",
+        port=0,
+        default_output_dir=tmp_path,
+        config_path=cfg_path,
+        headless=True,
+    )
+    try:
+        contest = DetectedContest(
+            contest_id=401,
+            kind="contest",
+            title="Callback Round",
+            url="https://codeforces.com/contest/401",
+            base_path="/contest/401",
+            problems=[
+                DetectedProblem(
+                    index="A",
+                    name="Alpha",
+                    url="https://codeforces.com/contest/401/problem/A",
+                    statement_text="Statement A",
+                ),
+                DetectedProblem(
+                    index="B",
+                    name="Beta",
+                    url="https://codeforces.com/contest/401/problem/B",
+                    statement_text="Statement B",
+                ),
+            ],
+        )
+        app.ctrl.apply_detected_contest(contest)
+
+        # Top header tabs dispatch via DPG's run_callbacks (3-arg with user_data)
+        _fire(app.header.nav_buttons["workbench"])
+        assert app.ctrl.active_stage == "workbench"
+        _fire(app.workbench_view._rail_btns["B"])
+        assert app.ctrl.active_problem_index == "B"
+        _fire(app.workbench_view._subtab_btns["statement"])
+        assert app.workbench_view.active_subtab == "statement"
+        assert bool(dpg.get_item_configuration(app.workbench_view._subtab_panels["statement"])["show"]) is True
+
+        _fire(app.header.nav_buttons["export"])
+        assert app.ctrl.active_stage == "export"
+
+        _fire(app.header.nav_buttons["models"])
+        assert app.ctrl.active_stage == "system"
+        assert app.ctrl.system_subtab == "models"
+        assert app.system_view.active_subtab == "models"
+
+        _fire(app.header.nav_buttons["settings"])
+        assert app.ctrl.active_stage == "system"
+        assert app.ctrl.system_subtab == "settings"
+        assert app.system_view.active_subtab == "settings"
+
+        # Pipeline node checkbox dispatches via run_callbacks(sender, app_data, user_data)
+        _fire(app.system_view._node_chks["enable_check_tle"], False)
+        assert app.ctrl.config.enable_check_tle is False
+
+        # System subtab switcher & filter pill work via run_callbacks
+        _fire(app.system_view._subtab_btns["models"])
+        assert app.system_view.active_subtab == "models"
+        _fire(app.system_view._filter_btns["antigravity"])
+        assert app.system_view._protocol_filter == "antigravity"
+        assert app.system_view._model_rows
+
+        # Clicking Use on a filtered antigravity model row activates it cleanly
+        first_row = app.system_view._model_rows[0]
+        row_children = dpg.get_item_children(first_row, 1) or []
+        use_btn = row_children[0]
+        _fire(use_btn)
+        assert app.ctrl.active_profile().backend == "antigravity"
+    finally:
+        if app is not None:
+            app.close()
+            app = None
+        gc.collect()
+
+
+def test_agent_chat_send_shows_user_sent_and_details_toggles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    import dearpygui.dearpygui as dpg
+
+    from python_app.dpg_ui import DearPyGuiStudioApp
+
+    def _feed_text(panel: AgentChatPanel) -> str:
+        return "\n".join(
+            str(dpg.get_value(ch))
+            for card in (dpg.get_item_children(panel.feed, 1) or [])
+            for ch in (dpg.get_item_children(card, 1) or [])
+            if dpg.get_value(ch) is not None
+        )
+
+    async def _fake_chat(
+        _prob_dir: Path,
+        question: str,
+        *,
+        on_chat_event: object = None,
+        **_kwargs: object,
+    ) -> dict[str, object]:
+        assert callable(on_chat_event)
+        on_chat_event(
+            "prompt",
+            "[prompts/problem_chat.md]\nSummary question"
+            "\n<!--DETAILS-->\n"
+            f"=== System Instructions ===\nBe thorough.\n\n=== Full Message Sent to AI ===\nFULL::{question}",
+            False,
+        )
+        on_chat_event("model", "Here is the explanation.", True)
+        return {"reply": "Here is the explanation.", "char_count": 24}
+
+    monkeypatch.setattr("python_app.app_state.chat_with_ai_about_problem", _fake_chat)
+
+    app: DearPyGuiStudioApp | None = DearPyGuiStudioApp(
+        host="127.0.0.1",
+        port=0,
+        default_output_dir=tmp_path,
+        config_path=tmp_path / "config.json",
+        headless=True,
+    )
+    try:
+        app.ctrl.apply_detected_contest(
+            DetectedContest(
+                contest_id=402,
+                kind="contest",
+                title="Chat Visibility Round",
+                url="https://codeforces.com/contest/402",
+                base_path="/contest/402",
+                problems=[
+                    DetectedProblem(
+                        index="A",
+                        name="Gamma",
+                        url="https://codeforces.com/contest/402/problem/A",
+                        statement_text="Solve Gamma",
+                    )
+                ],
+            )
+        )
+        app.ctrl.open_problem_in_workbench("A")
+        panel = app.workbench_view.chat_panel
+
+        dpg.set_value(panel.input_box, "Why did WA2 pass?")
+        panel._handle_send()
+        assert str(dpg.get_value(panel.input_box)) == ""
+
+        deadline = time.monotonic() + 5.0
+        while app.ctrl.busy and time.monotonic() < deadline:
+            app.pump()
+            time.sleep(0.01)
+        app.pump()
+
+        # Both user message ("My msgs") and "Sent to AI" prompt summary + AI reply are visible
+        rendered = _feed_text(panel)
+        assert "Why did WA2 pass?" in rendered
+        assert "Summary question" in rendered
+        assert "Here is the explanation." in rendered
+        # Full details remain collapsed until "Details" or per-card Show Details is enabled
+        assert "=== System Instructions ===" not in rendered
+
+        # Toggling Details reveals full untruncated system instructions & full message
+        dpg.set_value(panel.show_prompts_chk, True)
+        panel.force_refresh()
+        expanded = _feed_text(panel)
+        assert "=== System Instructions ===" in expanded
+        assert "FULL::Why did WA2 pass?" in expanded
+
+        # Unchecking "My msgs" and "Sent to AI" (with Details off) filters those bubbles cleanly
+        dpg.set_value(panel.show_prompts_chk, False)
+        dpg.set_value(panel.show_user_chk, False)
+        dpg.set_value(panel.show_sent_chk, False)
+        panel.force_refresh()
+        only_ai = _feed_text(panel)
+        assert "Why did WA2 pass?" not in only_ai
+        assert "Summary question" not in only_ai
+        assert "Here is the explanation." in only_ai
+    finally:
+        if app is not None:
+            app.close()
             app = None
         gc.collect()

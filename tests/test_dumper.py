@@ -311,23 +311,18 @@ async def test_contest_dumper_detects_and_dumps_to_disk(tmp_path: Path) -> None:
 
 def test_gui_initializes_and_renders_detected_contest(tmp_path: Path) -> None:
     import gc
-    import tkinter as tk
 
-    try:
-        probe = tk.Tk()
-    except tk.TclError as exc:
-        pytest.skip(f"Tk display unavailable: {exc}")
-    probe.destroy()
-    del probe
-    gc.collect()
+    import dearpygui.dearpygui as dpg
 
-    from python_app.gui import CodeforcesDumperApp
+    from python_app.cf_parser import DetectedContest
+    from python_app.dpg_ui import DearPyGuiStudioApp
 
-    app = CodeforcesDumperApp(
+    app = DearPyGuiStudioApp(
         host="127.0.0.1",
         port=0,
         default_output_dir=tmp_path,
         config_path=tmp_path / "config.json",
+        headless=True,
     )
     try:
         target = parse_contest_input("104857")
@@ -337,7 +332,6 @@ def test_gui_initializes_and_renders_detected_contest(tmp_path: Path) -> None:
         stmts = parse_problems_statements_html(SAMPLE_PROBLEMS_HTML, target)
         problems[0].samples = stmts["A"].samples
         problems[0].statement_text = stmts["A"].statement_text
-        from python_app.cf_parser import DetectedContest
 
         contest = DetectedContest(
             contest_id=104857,
@@ -348,16 +342,13 @@ def test_gui_initializes_and_renders_detected_contest(tmp_path: Path) -> None:
             problems=problems,
             attachments=attachments,
         )
-        app._apply_detected_contest(contest)
-        app.root.update_idletasks()
-        assert len(app.problems_tree.get_children()) == 2
-        assert "Attachments (1)" in app.attachments_btn.cget("text")
-        assert "Dump (2)" in app.dump_btn.cget("text")
+        app.ctrl.apply_detected_contest(contest)
+        assert len(app.import_view._table_rows) == 2
+        assert "Attachments: 1" in str(dpg.get_value(app.import_view.contest_meta_text))
 
-        # Opening detail window for problem A and pushing a live flow update
-        app._open_problem_detail("A")
-        assert "A" in app.detail_windows
-        flow_a = app.problem_flows["A"].copy()
+        # Opening Workbench on problem A and pushing a live flow update
+        app.ctrl.open_problem_in_workbench("A")
+        flow_a = app.ctrl.problem_flows["A"].copy()
         flow_a.overall_status = "running"
         flow_a.current_step_label = "Save Files"
         flow_a.steps[0].status = "done"
@@ -365,15 +356,19 @@ def test_gui_initializes_and_renders_detected_contest(tmp_path: Path) -> None:
         flow_a.append_chat("prompt", "Detect Type (AI)", "Analyze A")
         flow_a.append_chat("model", "Detect Type (AI)", "Part 1 ")
         flow_a.append_chat("model", "Detect Type (AI)", "Part 2", append_to_last=True)
-        app._update_single_problem_row("A", flow_a)
-        app.root.update_idletasks()
-        assert "RUNNING" in app.detail_windows["A"].status_pill.cget("text")
-        assert "Save Files" in app.problems_tree.item("A", "values")[5]
-        chat_dump = app.detail_windows["A"].chat_text.get("1.0", "end")
-        assert "STEP -> MODEL" in chat_dump
-        assert "Part 1 Part 2" in chat_dump
+        app.ctrl._apply_flow_snapshot("A", flow_a)
+
+        feed_texts = [
+            str(dpg.get_value(ch))
+            for card in (dpg.get_item_children(app.workbench_view.chat_panel.feed, 1) or [])
+            for ch in (dpg.get_item_children(card, 1) or [])
+        ]
+        joined = "\n".join(feed_texts)
+        assert "Detect Type (AI)" in joined
+        assert "Part 1 Part 2" in joined
     finally:
-        app._on_close()
+        app.close()
+        gc.collect()
 
 
 @pytest.mark.asyncio

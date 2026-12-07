@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import gc
 import json
-import tkinter as tk
 import zlib
 from pathlib import Path
 from typing import Any
@@ -36,6 +35,7 @@ from python_app.ai_agent import (
     make_pdf_extract_pipeline_step,
 )
 from python_app.cf_parser import DetectedContest, DetectedProblem
+from python_app.dpg_ui import DearPyGuiStudioApp, WorkflowNodeGraph
 from python_app.dumper import (
     ContestDumper,
     DumpOptions,
@@ -54,7 +54,6 @@ from python_app.output_verifier import (
     make_output_only_test_wrong_pipeline_step,
 )
 from python_app.server import CodeforcesBridgeServer
-from python_app.ui import PipelineGraphCanvas
 
 
 def _write_fake_pdf(path: Path, body_text: str) -> None:
@@ -476,25 +475,15 @@ async def test_comm_and_output_only_ai_suite_generators(tmp_path: Path) -> None:
 
 
 def test_graph_canvas_renders_all_five_problem_type_lanes(tmp_path: Path) -> None:
-    try:
-        probe = tk.Tk()
-    except tk.TclError as exc:
-        pytest.skip(f"Tk display unavailable: {exc}")
-    probe.destroy()
-    del probe
-    gc.collect()
-
-    from python_app.gui import CodeforcesDumperApp
-
     cfg_path = tmp_path / "config.json"
-    app: CodeforcesDumperApp | None = CodeforcesDumperApp(
+    app: DearPyGuiStudioApp | None = DearPyGuiStudioApp(
         host="127.0.0.1",
         port=0,
         default_output_dir=tmp_path,
         config_path=cfg_path,
+        headless=True,
     )
     try:
-        app.root.withdraw()
         prob = DetectedProblem(
             index="A",
             name="All Lanes",
@@ -509,11 +498,10 @@ def test_graph_canvas_renders_all_five_problem_type_lanes(tmp_path: Path) -> Non
             base_path="/contest/600",
             problems=[prob],
         )
-        app._apply_detected_contest(contest)
-        app.show_page("workflow")
-        app.root.update_idletasks()
+        app.ctrl.apply_detected_contest(contest)
+        app.ctrl.open_problem_in_workbench("A")
 
-        boxes = app.workspace_panel.graph_canvas._node_boxes
+        nodes = app.workbench_view.graph.node_map()
         for expected_key in (
             "pdf_extract",
             "generate_tests",
@@ -523,10 +511,10 @@ def test_graph_canvas_renders_all_five_problem_type_lanes(tmp_path: Path) -> Non
             "output_only_setup",
             "finish",
         ):
-            assert expected_key in boxes
+            assert expected_key in nodes
     finally:
         if app is not None:
-            app._on_close()
+            app.close()
             app = None
         gc.collect()
 
@@ -548,4 +536,4 @@ def test_multi_branch_steps_skip_and_cycle_cleanly() -> None:
         "output_only_test_wrong",
         "finish",
     }
-    _ = PipelineGraphCanvas, ProblemFlowState, StepRecord, tk
+    _ = WorkflowNodeGraph, ProblemFlowState, StepRecord

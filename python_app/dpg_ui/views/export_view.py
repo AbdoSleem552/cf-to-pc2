@@ -1,0 +1,381 @@
+"""Stage 3: Problem Database & Multi-Problem PC^2 Contest Builder."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import dearpygui.dearpygui as dpg
+
+from pc2_bridge.cdp import sanitize_cdp_short_name
+
+from ...app_state import StudioController, open_path_in_os
+from ...problem_db import ProblemDBEntry
+from ..theme import PALETTE, ThemeHandles
+
+
+class ExportView:
+    """Third workflow stage: curate saved problems and package ready-to-import PC^2 CDPs."""
+
+    def __init__(
+        self,
+        parent: int | str,
+        controller: StudioController,
+        themes: ThemeHandles,
+    ) -> None:
+        self.ctrl = controller
+        self.themes = themes
+        self._db_rows: list[int | str] = []
+        self._sel_rows: list[int | str] = []
+        self._rendered_sig: tuple[object, ...] = ()
+
+        with dpg.group(parent=parent) as self.root, dpg.group(horizontal=True):
+            # Left: Problem DB Library
+            with dpg.child_window(width=-555, border=True) as left_card:
+                dpg.bind_item_theme(left_card, themes.card_child)
+                with dpg.group(horizontal=True):
+                    lh = dpg.add_text("3A. Saved Problem Library", color=PALETTE["text"])
+                    if themes.heading_font is not None:
+                        dpg.bind_item_font(lh, themes.heading_font)
+                    dpg.add_spacer(width=12)
+                    save_cur_btn = dpg.add_button(
+                        label="Save Loaded Contest",
+                        callback=self._save_loaded_contest,
+                    )
+                    dpg.bind_item_theme(save_cur_btn, themes.secondary_btn)
+                    scan_btn = dpg.add_button(
+                        label="Scan Dumps Folder",
+                        callback=self.ctrl.import_dumps_to_db,
+                    )
+                    dpg.bind_item_theme(scan_btn, themes.secondary_btn)
+
+                dpg.add_text(
+                    "Select problems to include in your multi-problem PC^2 contest package or import a URL directly.",
+                    color=PALETTE["muted"],
+                )
+
+                with dpg.group(horizontal=True):
+                    self.add_url_input = dpg.add_input_text(
+                        width=-225,
+                        hint="https://codeforces.com/contest/1950/problem/A",
+                    )
+                    add_q_btn = dpg.add_button(
+                        label="Add URL",
+                        callback=self._on_add_url_only,
+                    )
+                    dpg.bind_item_theme(add_q_btn, themes.secondary_btn)
+                    add_full_btn = dpg.add_button(
+                        label="Add + Setup AI",
+                        callback=self._on_add_url_setup,
+                    )
+                    dpg.bind_item_theme(add_full_btn, themes.primary_btn)
+
+                dpg.add_separator()
+                self.db_table = dpg.add_table(
+                    header_row=True,
+                    resizable=True,
+                    scrollY=True,
+                    policy=dpg.mvTable_SizingStretchProp,
+                    borders_innerH=True,
+                    borders_outerH=True,
+                )
+                dpg.add_table_column(parent=self.db_table, label="Use", init_width_or_weight=0.08)
+                dpg.add_table_column(parent=self.db_table, label="Title", init_width_or_weight=0.38)
+                dpg.add_table_column(parent=self.db_table, label="Type", init_width_or_weight=0.18)
+                dpg.add_table_column(parent=self.db_table, label="PC^2 Ready", init_width_or_weight=0.16)
+                dpg.add_table_column(parent=self.db_table, label="Actions", init_width_or_weight=0.20)
+
+            # Right: Multi-Problem Contest Builder & PC^2 Judge
+            with dpg.child_window(width=545, border=True) as right_card:
+                dpg.bind_item_theme(right_card, themes.card_child)
+                rh = dpg.add_text("3B. PC^2 Contest Builder & Export", color=PALETTE["text"])
+                if themes.heading_font is not None:
+                    dpg.bind_item_font(rh, themes.heading_font)
+
+                with dpg.child_window(
+                    height=222, border=True, no_scroll_with_mouse=True
+                ) as meta_box:
+                    dpg.bind_item_theme(meta_box, themes.subcard_child)
+                    with dpg.table(
+                        header_row=False,
+                        policy=dpg.mvTable_SizingStretchProp,
+                        borders_innerH=False,
+                        borders_outerH=False,
+                        borders_innerV=False,
+                        borders_outerV=False,
+                    ):
+                        dpg.add_table_column(init_width_or_weight=0.52)
+                        dpg.add_table_column(init_width_or_weight=0.24)
+                        dpg.add_table_column(init_width_or_weight=0.24)
+                        with dpg.table_row():
+                            with dpg.group():
+                                dpg.add_text("Contest Name", color=PALETTE["muted"])
+                                self.contest_name_input = dpg.add_input_text(
+                                    default_value="Custom PC^2 Contest", width=-1
+                                )
+                            with dpg.group():
+                                dpg.add_text("Short Name", color=PALETTE["muted"])
+                                self.short_name_input = dpg.add_input_text(
+                                    default_value="CFPC2", width=-1
+                                )
+                            with dpg.group():
+                                dpg.add_text("Duration", color=PALETTE["muted"])
+                                self.duration_input = dpg.add_input_text(
+                                    default_value="5:00:00", width=-1
+                                )
+                    with dpg.table(
+                        header_row=False,
+                        policy=dpg.mvTable_SizingStretchProp,
+                        borders_innerH=False,
+                        borders_outerH=False,
+                        borders_innerV=False,
+                        borders_outerV=False,
+                    ):
+                        dpg.add_table_column(init_width_or_weight=0.60)
+                        dpg.add_table_column(init_width_or_weight=0.20)
+                        dpg.add_table_column(init_width_or_weight=0.20)
+                        with dpg.table_row():
+                            with dpg.group():
+                                dpg.add_text("Export Folder", color=PALETTE["muted"])
+                                self.export_dir_input = dpg.add_input_text(
+                                    default_value="",
+                                    hint="(auto pc2_contests/<short>)",
+                                    width=-1,
+                                )
+                            with dpg.group():
+                                dpg.add_text("Teams", color=PALETTE["muted"])
+                                self.teams_input = dpg.add_input_int(
+                                    default_value=20, min_value=1, step=0, width=-1
+                                )
+                            with dpg.group():
+                                dpg.add_text("Judges", color=PALETTE["muted"])
+                                self.judges_input = dpg.add_input_int(
+                                    default_value=5, min_value=1, step=0, width=-1
+                                )
+                    with dpg.group(horizontal=True):
+                        self.include_subs_chk = dpg.add_checkbox(
+                            label="Include AC/WA submissions", default_value=True
+                        )
+                        self.create_zip_chk = dpg.add_checkbox(
+                            label="Build *_cdp.zip", default_value=True
+                        )
+
+                with dpg.group(horizontal=True):
+                    dpg.add_text("Contest Problem Order", color=PALETTE["teal"])
+                    dpg.add_spacer(width=12)
+                    clr_btn = dpg.add_button(
+                        label="Clear Order",
+                        callback=self.ctrl.clear_db_selected,
+                    )
+                    dpg.bind_item_theme(clr_btn, themes.secondary_btn)
+
+                self.sel_table = dpg.add_table(
+                    header_row=True,
+                    height=-92,
+                    scrollY=True,
+                    policy=dpg.mvTable_SizingStretchProp,
+                    borders_innerH=True,
+                    borders_outerH=True,
+                )
+                dpg.add_table_column(parent=self.sel_table, label="Slot", init_width_or_weight=0.10)
+                dpg.add_table_column(parent=self.sel_table, label="Problem", init_width_or_weight=0.46)
+                dpg.add_table_column(parent=self.sel_table, label="Type", init_width_or_weight=0.18)
+                dpg.add_table_column(parent=self.sel_table, label="Order", init_width_or_weight=0.26)
+
+                with dpg.group(horizontal=True):
+                    build_btn = dpg.add_button(
+                        label="Build PC^2 CDP & ZIP",
+                        callback=self.generate_contest,
+                    )
+                    dpg.bind_item_theme(build_btn, themes.primary_btn)
+                    verify_btn = dpg.add_button(
+                        label="Verify in PC^2 Server",
+                        callback=self.ctrl.verify_last_pc2_contest,
+                    )
+                    dpg.bind_item_theme(verify_btn, themes.success_btn)
+                    open_exp_btn = dpg.add_button(
+                        label="Open Export",
+                        callback=self._open_export_folder,
+                    )
+                    dpg.bind_item_theme(open_exp_btn, themes.secondary_btn)
+
+                self.export_status_txt = dpg.add_text(
+                    "Select problems from the library to build a PC^2 CDP.",
+                    color=PALETTE["muted"],
+                    wrap=505,
+                )
+
+    def _save_loaded_contest(self) -> None:
+        self.ctrl.save_contest_to_db(use_selected_only=False)
+
+    def _on_add_url_only(self) -> None:
+        self._add_url(run_setup=False)
+
+    def _on_add_url_setup(self) -> None:
+        self._add_url(run_setup=True)
+
+    def _on_toggle_db_entry(
+        self, _sender: int | str, _app_data: Any, user_data: Any
+    ) -> None:
+        if isinstance(user_data, str) and user_data:
+            self.ctrl.toggle_db_entry_in_contest(user_data)
+
+    def _on_open_db_dir(
+        self, _sender: int | str, _app_data: Any, user_data: Any
+    ) -> None:
+        if isinstance(user_data, Path):
+            open_path_in_os(user_data)
+
+    def _on_remove_db_entry(
+        self, _sender: int | str, _app_data: Any, user_data: Any
+    ) -> None:
+        if isinstance(user_data, str) and user_data:
+            self.ctrl.remove_db_entry(user_data)
+
+    def _on_move_db_up(
+        self, _sender: int | str, _app_data: Any, user_data: Any
+    ) -> None:
+        if isinstance(user_data, str) and user_data:
+            self.ctrl.move_db_selected(user_data, -1)
+
+    def _on_move_db_down(
+        self, _sender: int | str, _app_data: Any, user_data: Any
+    ) -> None:
+        if isinstance(user_data, str) and user_data:
+            self.ctrl.move_db_selected(user_data, 1)
+
+    def _add_url(self, *, run_setup: bool) -> None:
+        url = str(dpg.get_value(self.add_url_input) or "").strip()
+        if url:
+            dpg.set_value(self.add_url_input, "")
+            self.ctrl.add_url_problem_to_db(url, run_setup=run_setup)
+
+    def _resolve_export_dir(self) -> Path:
+        raw = str(dpg.get_value(self.export_dir_input) or "").strip()
+        short_raw = str(dpg.get_value(self.short_name_input) or "")
+        short = sanitize_cdp_short_name(short_raw, "cfpc2")
+        base_parent = self.ctrl.output_dir.parent / "pc2_contests"
+        if not raw:
+            return base_parent / short
+        p = Path(raw)
+        return p if p.is_absolute() else (base_parent / p)
+
+    def generate_contest(self) -> dict[str, Any] | None:
+        if not self.ctrl.db_selected_order:
+            self.ctrl.notify(
+                "No Problems Selected",
+                "Select one or more PC^2-ready problems from the library.",
+                level="warn",
+            )
+            return None
+        try:
+            res = self.ctrl.build_pc2_contest_export(
+                self._resolve_export_dir(),
+                contest_name=str(dpg.get_value(self.contest_name_input) or ""),
+                short_name=str(dpg.get_value(self.short_name_input) or ""),
+                duration=str(dpg.get_value(self.duration_input) or "5:00:00"),
+                team_count=int(dpg.get_value(self.teams_input) or 20),
+                judge_count=int(dpg.get_value(self.judges_input) or 5),
+                include_submissions=bool(dpg.get_value(self.include_subs_chk)),
+                create_zip=bool(dpg.get_value(self.create_zip_chk)),
+            )
+        except (ValueError, KeyError, FileNotFoundError, OSError, RuntimeError) as exc:
+            self.ctrl.notify("Generate Contest Error", str(exc), level="error")
+            dpg.configure_item(self.export_status_txt, default_value=f"Error: {exc}", color=PALETTE["error"])
+            return None
+
+        zip_note = f"\nZIP: {res['zip_path']}" if res.get("zip_path") else ""
+        dpg.configure_item(
+            self.export_status_txt,
+            default_value=(
+                f"Generated {res['problem_count']} problem(s) in {res['config_dir']}{zip_note}\n"
+                f"Import via: pc2server --load \"{res['config_dir']}\""
+            ),
+            color=PALETTE["success"],
+        )
+        return res
+
+    def _open_export_folder(self) -> None:
+        target = self.ctrl.last_export_root or self._resolve_export_dir()
+        target.mkdir(parents=True, exist_ok=True)
+        open_path_in_os(target)
+
+    def refresh(self, *, force: bool = False) -> None:
+        entries: list[ProblemDBEntry] = self.ctrl.problem_db.list_entries()
+        entry_map = {e.id: e for e in entries}
+        sig = (
+            tuple((e.id, e.pc2_ready, e.problem_type, e.title) for e in entries),
+            tuple(self.ctrl.db_selected_order),
+        )
+        if not force and sig == self._rendered_sig:
+            return
+        self._rendered_sig = sig
+
+        for r in self._db_rows:
+            if dpg.does_item_exist(r):
+                dpg.delete_item(r)
+        self._db_rows.clear()
+
+        for entry in entries:
+            selected = entry.id in self.ctrl.db_selected_order
+            ready_txt = "Ready" if entry.pc2_ready else "Incomplete"
+            ready_col = PALETTE["success"] if entry.pc2_ready else PALETTE["warn"]
+            with dpg.table_row(parent=self.db_table) as row_id:
+                self._db_rows.append(row_id)
+                dpg.add_checkbox(
+                    default_value=selected,
+                    user_data=entry.id,
+                    callback=self._on_toggle_db_entry,
+                )
+                dpg.add_text(entry.title[:34], color=PALETTE["text"])
+                dpg.add_text(entry.problem_type, color=PALETTE["muted"])
+                dpg.add_text(ready_txt, color=ready_col)
+                with dpg.group(horizontal=True):
+                    entry_path = entry.entry_dir(self.ctrl.problem_db.db_dir)
+                    opn = dpg.add_button(
+                        label="Dir",
+                        user_data=entry_path,
+                        callback=self._on_open_db_dir,
+                    )
+                    dpg.bind_item_theme(opn, self.themes.secondary_btn)
+                    rm = dpg.add_button(
+                        label="Del",
+                        user_data=entry.id,
+                        callback=self._on_remove_db_entry,
+                    )
+                    dpg.bind_item_theme(rm, self.themes.danger_btn)
+
+        for r in self._sel_rows:
+            if dpg.does_item_exist(r):
+                dpg.delete_item(r)
+        self._sel_rows.clear()
+
+        valid_order = [eid for eid in self.ctrl.db_selected_order if eid in entry_map]
+        self.ctrl.db_selected_order = valid_order
+        for idx, eid in enumerate(valid_order):
+            entry = entry_map[eid]
+            letter = chr(ord("A") + idx) if idx < 26 else f"P{idx + 1}"
+            with dpg.table_row(parent=self.sel_table) as row_id:
+                self._sel_rows.append(row_id)
+                dpg.add_text(letter, color=PALETTE["accent"])
+                dpg.add_text(entry.title[:28], color=PALETTE["text"])
+                dpg.add_text(entry.problem_type, color=PALETTE["muted"])
+                with dpg.group(horizontal=True):
+                    up_btn = dpg.add_button(
+                        label="^",
+                        user_data=eid,
+                        callback=self._on_move_db_up,
+                    )
+                    dn_btn = dpg.add_button(
+                        label="v",
+                        user_data=eid,
+                        callback=self._on_move_db_down,
+                    )
+                    rm_btn = dpg.add_button(
+                        label="x",
+                        user_data=eid,
+                        callback=self._on_toggle_db_entry,
+                    )
+                    dpg.bind_item_theme(up_btn, self.themes.secondary_btn)
+                    dpg.bind_item_theme(dn_btn, self.themes.secondary_btn)
+                    dpg.bind_item_theme(rm_btn, self.themes.danger_btn)

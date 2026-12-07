@@ -701,20 +701,16 @@ async def test_per_problem_status_html_fallback_and_runtime_skip_step(
             await asyncio.gather(worker_task, return_exceptions=True)
             await session.close()
 
-    # BridgeRuntime.submit must route SkipStep to on_error cleanly instead of crashing futures.
-    import threading
+    # AsyncBridgeRuntime.submit must route SkipStep to on_error cleanly instead of crashing futures.
+    import time
 
+    from python_app.app_state import AsyncBridgeRuntime
     from python_app.pipeline.models import SkipStep
-    from python_app.ui.runtime import BridgeRuntime
 
-    rt = BridgeRuntime("127.0.0.1", 0)
+    rt = AsyncBridgeRuntime("127.0.0.1", 0)
     rt.start()
-    done_ev = threading.Event()
+    done_flag = [False]
     captured: list[Exception] = []
-
-    class _DummyTk:
-        def after(self, _ms: int, fn: Any) -> None:
-            fn()
 
     async def _raise_skip() -> None:
         raise SkipStep("nothing to dump")
@@ -722,11 +718,14 @@ async def test_per_problem_status_html_fallback_and_runtime_skip_step(
     try:
         rt.submit(
             _raise_skip(),
-            _DummyTk(),  # type: ignore[arg-type]
-            lambda _r: done_ev.set(),
-            lambda exc: (captured.append(exc), done_ev.set()),
+            lambda _r: done_flag.__setitem__(0, True),
+            lambda exc: (captured.append(exc), done_flag.__setitem__(0, True)),
         )
-        assert done_ev.wait(timeout=3.0)
+        deadline = time.monotonic() + 3.0
+        while not done_flag[0] and time.monotonic() < deadline:
+            rt.drain_ui_events()
+            await asyncio.sleep(0.02)
+        assert done_flag[0] is True
         assert len(captured) == 1
         assert isinstance(captured[0], SkipStep)
     finally:

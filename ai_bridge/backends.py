@@ -27,7 +27,7 @@ from .protocols import (
 
 _GeminiKeyResolver = Callable[..., str]
 _ModelKeyResolver = Callable[..., str]
-
+    
 _CUSTOM_GEMINI_KEY_RESOLVER: _GeminiKeyResolver | None = None
 _CUSTOM_MODEL_KEY_RESOLVER: _ModelKeyResolver | None = None
 

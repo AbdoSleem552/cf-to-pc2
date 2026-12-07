@@ -30,7 +30,7 @@ from python_app.config import (
     save_config,
     upsert_model_profile,
 )
-from python_app.gui import CodeforcesDumperApp
+from python_app.dpg_ui import DearPyGuiStudioApp
 
 
 def test_model_profile_config_roundtrip_and_resolution(tmp_path: Path) -> None:
@@ -565,70 +565,64 @@ async def test_list_google_models_classifies_live_and_standard(
 
 
 def test_models_page_ui_add_select_remove_and_persistence(tmp_path: Path) -> None:
+    import dearpygui.dearpygui as dpg
+
     cfg_path = tmp_path / "config.json"
-    app: CodeforcesDumperApp | None = CodeforcesDumperApp(
+    app: DearPyGuiStudioApp | None = DearPyGuiStudioApp(
         host="127.0.0.1",
         port=0,
         default_output_dir=tmp_path,
         config_path=cfg_path,
+        headless=True,
     )
     try:
-        app.root.withdraw()
-        assert "models" in app.nav_buttons
-        app.show_page("models")
-        app.root.update()
-        assert app.current_page == "models"
-        assert app.models_page._canvas.coords(app.models_page._window_id) == [0.0, 0.0]
-        assert app.models_page._inner.winfo_x() == 0
+        app.show_stage("system")
+        assert app.ctrl.active_stage == "system"
 
-        # Add a custom OpenAI-compatible future model and activate it
-        mp = app.models_page
-        mp.form_backend_var.set("openai_compatible")
-        mp.form_model_id_var.set("deepseek-r1")
-        mp.form_name_var.set("DeepSeek R1 Custom")
-        mp.form_id_var.set("deepseek-custom")
-        mp.form_base_url_var.set("http://127.0.0.1:8000/v1")
-        saved = mp.save_form_model(activate=True)
+        sv = app.system_view
+        dpg.set_value(sv.form_backend, "openai_compatible")
+        dpg.set_value(sv.form_model_id, "deepseek-r1")
+        dpg.set_value(sv.form_name, "DeepSeek R1 Custom")
+        dpg.set_value(sv.form_id, "deepseek-custom")
+        dpg.set_value(sv.form_base_url, "http://127.0.0.1:8000/v1")
+        saved = sv.save_form_model(activate=True)
         assert saved is not None
 
-        assert app.active_model == "deepseek-r1"
-        assert app.active_backend == "openai_compatible"
-        assert "deepseek-r1" in app.workspace_panel.chat_panel.model_pill.cget("text")
-        assert "openai_compatible" in app.workspace_panel.chat_panel.model_pill.cget("text")
-        assert "deepseek-custom" in mp.model_rows
+        assert app.ctrl.active_profile().model_id == "deepseek-r1"
+        assert app.ctrl.active_profile().backend == "openai_compatible"
+        assert "deepseek-r1" in str(dpg.get_item_configuration(app.header.model_pill)["label"])
+        assert "openai_compatible" in str(dpg.get_item_configuration(app.header.model_pill)["label"])
+        assert any(m.id == "deepseek-custom" for m in app.ctrl.config.models)
 
-        # Switch active model to built-in Google Live model
-        mp.select_model("gemini-4-live")
-        assert app.active_model == "gemini-4-live"
-        assert app.active_backend == "genai_live"
+        app.ctrl.select_model_profile("gemini-4-live")
+        assert app.ctrl.active_profile().model_id == "gemini-4-live"
+        assert app.ctrl.active_profile().backend == "genai_live"
 
-        # Confirm saved JSON
         raw = json.loads(cfg_path.read_text(encoding="utf-8"))
         assert raw["active_model_profile"] == "gemini-4-live"
         assert any(m["id"] == "deepseek-custom" for m in raw["models"])
 
-        # Remove added model
-        mp.delete_model("deepseek-custom")
-        assert "deepseek-custom" not in mp.model_rows
+        app.ctrl.delete_model_profile("deepseek-custom")
+        assert all(m.id != "deepseek-custom" for m in app.ctrl.config.models)
     finally:
         if app is not None:
-            app._on_close()
+            app.close()
             app = None
         gc.collect()
 
-    reopened: CodeforcesDumperApp | None = CodeforcesDumperApp(
+    reopened: DearPyGuiStudioApp | None = DearPyGuiStudioApp(
         host="127.0.0.1",
         port=0,
         default_output_dir=tmp_path,
         config_path=cfg_path,
+        headless=True,
     )
     try:
-        reopened.root.withdraw()
-        assert reopened.active_model == "gemini-4-live"
-        assert reopened.active_backend == "genai_live"
+        assert reopened.ctrl.active_profile().model_id == "gemini-4-live"
+        assert reopened.ctrl.active_profile().backend == "genai_live"
     finally:
         if reopened is not None:
-            reopened._on_close()
+            reopened.close()
             reopened = None
         gc.collect()
 

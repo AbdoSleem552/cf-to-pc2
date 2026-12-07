@@ -16,7 +16,7 @@ CF → PC² Studio pairs a Chromium Manifest V3 extension (`extension/`) with a 
   - `antigravity` — Antigravity Agent (workspace tools)
   - `openai_compatible` — Any OpenAI-compatible local or cloud endpoint
 - **5-Branch Problem Pipeline:** Automated DAG workflow supporting **Standard**, **Custom Checker**, **Interactive**, **Communication**, and **Output-Only** problems, with disk caching, **Start From Step**, **Stop**, and automatic generator-repair cycles when WA/TLE/RE solutions pass.
-- **Single-Window Dark Studio (`python_app/ui/`):** Fullscreen-capable (`F11` / `Esc`) workspace with **Contest & Problems**, **Workflow Graph**, **Statement & Files**, **Problem DB & Contest Export**, **Agent Chat**, **Models**, and **Settings** (auto-saved to `config.json`).
+- **4-Stage Dear PyGui Studio (`python_app/dpg_ui/` + `python_app/app_state.py`):** GPU-accelerated dark studio with a clear step-by-step workflow (**`1. Import`** -> **`2. Workbench`** [interactive Node Editor + Step Inspector + Docs + Streaming AI Chat] -> **`3. Contest & Export`** -> **`4. System`**) backed by a framework-agnostic reactive `StudioController`.
 - **PC² Bridge & CDP Builder (`pc2_bridge/`):** Compiles and runs AC/WA/TLE/RE submissions in PC², validates float tolerances (`EPS`) and special judges, and builds multi-problem PC² CDPs.
 - **Cross-Platform Releases:** Automated Windows (`cf-to-pc2.exe`, `.zip`), Linux (`cf-to-pc2-linux`, `.tar.gz`), and `extension.zip` release artifacts via GitHub Actions.
 
@@ -80,12 +80,13 @@ cf-to-pc2/
 │   ├── validator.py              # CLICS special-judge, comm & interactive runner
 │   ├── runner.py                 # Sequential PC^2 execution engine
 │   └── __main__.py               # CLI (`python -m pc2_bridge`)
-├── python_app/                   # Desktop GUI, bridge server & workflow engine
+├── python_app/                   # Desktop Dear PyGui app, bridge server & workflow engine
+│   ├── app_state.py              # Framework-agnostic StudioController & AsyncBridgeRuntime
 │   ├── services/                 # Backend pipeline & contest controllers (UI-free)
 │   ├── cf/                       # Codeforces URL, HTML & status parsers
 │   ├── pipeline/                 # DAG models, disk cache & cyclic branched runner
 │   ├── verifier/                 # Output comparator (standard / EPS) & verdict checks
-│   ├── ui/                       # Single-window dark studio pages & graph canvas
+│   ├── dpg_ui/                   # 4-stage Dear PyGui studio (views/, components/, theme.py, app.py)
 │   ├── server.py                 # CodeforcesBridgeServer (async WebSocket + HTTP)
 │   ├── client.py                 # CodeforcesBridgeClient (sync HTTP client)
 │   ├── config.py                 # AppConfig & config.json persistence
@@ -108,7 +109,7 @@ cf-to-pc2/
 .\build_app.ps1 -Version v1.0.0
 ```
 
-**Linux** (requires `python3-tk` and `pyinstaller`):
+**Linux** (requires `libgl1` and `pyinstaller`):
 
 ```bash
 chmod +x build_app.sh

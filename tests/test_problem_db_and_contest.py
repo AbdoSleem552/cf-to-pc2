@@ -3,7 +3,6 @@ from __future__ import annotations
 import gc
 import json
 import subprocess
-import tkinter as tk
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -484,26 +483,19 @@ def test_verify_pc2_contest_load_and_wait_for_verdicts(tmp_path: Path) -> None:
 
 
 def test_problem_db_gui_page_save_reorder_and_export(tmp_path: Path) -> None:
-    try:
-        root_probe = tk.Tk()
-    except tk.TclError as exc:
-        pytest.skip(f"Tk display unavailable: {exc}")
-    root_probe.destroy()
-    del root_probe
-    gc.collect()
+    import dearpygui.dearpygui as dpg
 
-    from python_app.gui import CodeforcesDumperApp
+    from python_app.dpg_ui import DearPyGuiStudioApp
 
     cfg_path = tmp_path / "config.json"
-    app: CodeforcesDumperApp | None = CodeforcesDumperApp(
+    app: DearPyGuiStudioApp | None = DearPyGuiStudioApp(
         host="127.0.0.1",
         port=0,
         default_output_dir=tmp_path,
         config_path=cfg_path,
+        headless=True,
     )
     try:
-        app.root.withdraw()
-
         p_a = DetectedProblem(
             index="A",
             name="Alpha",
@@ -524,47 +516,35 @@ def test_problem_db_gui_page_save_reorder_and_export(tmp_path: Path) -> None:
             base_path="/contest/900",
             problems=[p_a, p_b],
         )
-        cdir = app.runtime.dumper.contest_output_dir(contest, tmp_path)
+        cdir = app.ctrl.runtime.dumper.contest_output_dir(contest, tmp_path)
         _make_standard_problem(cdir, "A", name="Alpha")
         _make_float_problem(cdir, "B")
-        app._apply_detected_contest(contest)
+        app.ctrl.apply_detected_contest(contest)
 
-        # Save all selected problems from Contest & Problems into Problem DB
-        saved = app.save_active_or_selected_to_db(use_selected_only=True)
+        saved = app.ctrl.save_contest_to_db(use_selected_only=True)
         assert len(saved) == 2
 
-        # Switch to the single-window Problem DB & Contest Builder page
-        app.show_page("db")
-        app.root.update_idletasks()
-        assert app.current_page == "db"
-        assert not [w for w in app.root.winfo_children() if isinstance(w, tk.Toplevel)]
+        app.show_stage("export")
+        assert app.ctrl.active_stage == "export"
+        ev = app.export_view
+        assert len(ev._db_rows) == 2
 
-        page = app.problem_db_page
-        assert len(page.db_tree.get_children()) == 2
+        app.ctrl.db_selected_order = ["cf_contest_900_A", "cf_contest_900_B"]
+        app.ctrl.move_db_selected("cf_contest_900_B", -1)
+        assert app.ctrl.db_selected_order == ["cf_contest_900_B", "cf_contest_900_A"]
+        assert len(ev._sel_rows) == 2
 
-        # Select both into the contest builder and swap order so B becomes Problem A
-        page._selected_order = ["cf_contest_900_A", "cf_contest_900_B"]
-        page.refresh_entries()
-        page.sel_tree.selection_set("cf_contest_900_B")
-        page._move_selected(-1)
-        assert page._selected_order == ["cf_contest_900_B", "cf_contest_900_A"]
-
-        first_item = page.sel_tree.item(page.sel_tree.get_children()[0], "values")
-        assert first_item[0] == "A"
-        assert "Half Float" in first_item[1]
-
-        # Generate the ready-to-import PC^2 CDP folder + ZIP from the UI
-        page.contest_name_var.set("My Custom PC2 Contest")
-        page.short_name_var.set("MY900")
-        page.export_dir_var.set(str(tmp_path / "exported_cdp"))
-        page._on_generate_contest()
+        dpg.set_value(ev.contest_name_input, "My Custom PC2 Contest")
+        dpg.set_value(ev.short_name_input, "MY900")
+        dpg.set_value(ev.export_dir_input, str(tmp_path / "exported_cdp"))
+        ev.generate_contest()
 
         cfg_out = tmp_path / "exported_cdp" / "config"
         assert (cfg_out / "contest.yaml").is_file()
         assert (tmp_path / "exported_cdp" / "my900_cdp.zip").is_file()
-        assert "Generated 2 problem(s)" in page.export_status_lbl.cget("text")
+        assert "Generated 2 problem(s)" in str(dpg.get_value(ev.export_status_txt))
     finally:
         if app is not None:
-            app._on_close()
+            app.close()
             app = None
         gc.collect()

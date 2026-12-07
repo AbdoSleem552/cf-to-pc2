@@ -46,6 +46,7 @@ from .config import (
     resolve_model_api_key,
 )
 from .dumper import PipelineStep, ProblemContext, SkipStep
+from .pipeline.models import CHAT_DETAILS_MARKER
 
 STANDARD_COMPATIBLE_TYPES = {"standard", "float_tolerance"}
 
@@ -107,6 +108,8 @@ async def run_prompt_with_agent(
     api_key: str | None = None,
     model: str | None = None,
     backend: str | None = None,
+    config_path: Path | None = None,
+    bridge_server: Any = None,
     allow_write: bool = False,
     prompts_dir: Path | None = None,
     max_api_retries: int | None = None,
@@ -117,15 +120,16 @@ async def run_prompt_with_agent(
     on_chat_event: ChatEventCallback | None = None,
 ) -> str:
     """Run any prompt from `prompts/` via the configured `ModelBackend` with busy-model retries."""
-    cfg = load_config()
+    cfg = load_config(config_path)
     system_instructions = load_prompt(prompt_name, prompts_dir=prompts_dir)
     profile = resolve_active_model_profile(
         explicit_model=model,
         explicit_backend=backend,
+        config_path=config_path,
     )
     selected_model = profile.model_id
     adapter = get_backend(profile.backend)
-    key = resolve_model_api_key(profile, explicit_key=api_key)
+    key = resolve_model_api_key(profile, explicit_key=api_key, config_path=config_path)
 
     sdk_retries = (
         max_api_retries if max_api_retries is not None else cfg.ai_max_api_retries
@@ -144,17 +148,26 @@ async def run_prompt_with_agent(
     )
 
     if on_chat_event:
+        clean_user = user_message.strip()
         preview = (
-            user_message
-            if len(user_message) <= 600
-            else user_message[:600] + "\n... [truncated]"
+            clean_user
+            if len(clean_user) <= 360
+            else clean_user[:360].rstrip() + " ..."
+        )
+        summary_text = (
+            f"[Prompt: prompts/{prompt_name}.md | Backend: {adapter.name} | "
+            f"Model: {selected_model}]\n{preview}"
+        )
+        full_details = (
+            f"Backend: {adapter.name}\n"
+            f"Model: {selected_model}\n"
+            f"Template: prompts/{prompt_name}.md\n\n"
+            f"=== System Instructions ===\n{system_instructions.strip()}\n\n"
+            f"=== Full Message Sent to AI ===\n{clean_user}"
         )
         on_chat_event(
             "prompt",
-            (
-                f"[System: prompts/{prompt_name}.md | Backend: {adapter.name} | "
-                f"Model: {selected_model}]\n{preview}"
-            ),
+            f"{summary_text}{CHAT_DETAILS_MARKER}{full_details}",
             False,
         )
 
@@ -170,6 +183,7 @@ async def run_prompt_with_agent(
         on_token=on_token,
         on_tool_call=on_tool_call,
         on_chat_event=on_chat_event,
+        bridge_server=bridge_server,
     )
 
     for attempt in range(1, outer_attempts + 1):
@@ -797,6 +811,8 @@ async def chat_with_ai_about_problem(
     history: list[tuple[str, str]] | None = None,
     api_key: str | None = None,
     model: str | None = None,
+    config_path: Path | None = None,
+    bridge_server: Any = None,
     prompts_dir: Path | None = None,
     on_token: Callable[[str], None] | None = None,
     on_chat_event: ChatEventCallback | None = None,
@@ -808,6 +824,11 @@ async def chat_with_ai_about_problem(
         context_keys=context_keys,
         history=history,
     )
+    extra_kw: dict[str, Any] = {}
+    if config_path is not None:
+        extra_kw["config_path"] = config_path
+    if bridge_server is not None:
+        extra_kw["bridge_server"] = bridge_server
     reply = await run_prompt_with_agent(
         "problem_chat",
         msg,
@@ -818,6 +839,7 @@ async def chat_with_ai_about_problem(
         prompts_dir=prompts_dir,
         on_token=on_token,
         on_chat_event=on_chat_event,
+        **extra_kw,
     )
     return {"reply": reply, "char_count": len(reply)}
 

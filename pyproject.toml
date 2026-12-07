@@ -4,5 +4,5 @@ testpaths = ["tests"]
 asyncio_default_fixture_loop_scope = "function"
 
 [[tool.mypy.overrides]]
-module = ["lxml.*", "google.antigravity", "google.antigravity.*"]
+module = ["lxml.*", "google.antigravity", "google.antigravity.*", "dearpygui", "dearpygui.*"]
 ignore_missing_imports = true

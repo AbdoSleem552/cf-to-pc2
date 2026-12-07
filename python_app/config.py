@@ -173,6 +173,7 @@ class AppConfig:
     solutions_wa_count: int = 2
     solutions_tle_count: int = 2
     solutions_re_count: int = 2
+    solutions_request_delay_s: float = 1.2
     solution_languages: str = ""
     pc2_dir: str = ""
     max_ac_for_verify: int = 4
@@ -237,6 +238,9 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         solutions_wa_count=max(0, int(raw.get("solutions_wa_count", 2))),
         solutions_tle_count=max(0, int(raw.get("solutions_tle_count", 2))),
         solutions_re_count=max(0, int(raw.get("solutions_re_count", 2))),
+        solutions_request_delay_s=max(
+            0.0, float(raw.get("solutions_request_delay_s", 1.2))
+        ),
         solution_languages=str(raw.get("solution_languages") or "").strip(),
         pc2_dir=str(raw.get("pc2_dir") or "").strip(),
         max_ac_for_verify=min(4, max(1, int(raw.get("max_ac_for_verify", 4)))),

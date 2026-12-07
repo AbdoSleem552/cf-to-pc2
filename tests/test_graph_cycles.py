@@ -389,23 +389,17 @@ async def test_graph_cycle_respects_max_repair_cycles_cap(
 
 def test_modern_gui_renders_graph_canvas_and_cycle_badges(tmp_path: Path) -> None:
     import gc
-    import tkinter as tk
 
-    try:
-        probe = tk.Tk()
-    except tk.TclError as exc:
-        pytest.skip(f"Tk display unavailable: {exc}")
-    probe.destroy()
-    del probe
-    gc.collect()
+    import dearpygui.dearpygui as dpg
 
-    from python_app.gui import CodeforcesDumperApp
+    from python_app.dpg_ui import DearPyGuiStudioApp
 
-    app = CodeforcesDumperApp(
+    app = DearPyGuiStudioApp(
         host="127.0.0.1",
         port=0,
         default_output_dir=tmp_path,
         config_path=tmp_path / "config.json",
+        headless=True,
     )
     try:
         prob = DetectedProblem(
@@ -421,14 +415,13 @@ def test_modern_gui_renders_graph_canvas_and_cycle_badges(tmp_path: Path) -> Non
             base_path="/contest/200",
             problems=[prob],
         )
-        app.enable_ai_detect_type = True
-        app.enable_ai_generate_tests = True
-        app.enable_check_wa = True
-        app._apply_detected_contest(contest)
+        app.ctrl.config.enable_ai_detect_type = True
+        app.ctrl.config.enable_ai_generate_tests = True
+        app.ctrl.config.enable_check_wa = True
+        app.ctrl.apply_detected_contest(contest)
+        app.ctrl.open_problem_in_workbench("A")
 
-        app._open_problem_detail("A")
-        win = app.detail_windows["A"]
-        flow = app.problem_flows["A"].copy()
+        flow = app.ctrl.problem_flows["A"].copy()
         flow.cycle_count = 1
         flow.active_edge = ("check_wa", "generate_tests")
         flow.cycle_history.append(
@@ -445,16 +438,15 @@ def test_modern_gui_renders_graph_canvas_and_cycle_badges(tmp_path: Path) -> Non
                 s.visits = 2
                 s.duration_ms = 123
 
-        app._update_single_problem_row("A", flow)
-        app.root.update()
-
-        assert "1 cycle" in win.cycle_pill.cget("text")
-        assert "check_wa" in win.cycles_lbl.cget("text")
-        assert "generate_tests" in win.graph_canvas._node_boxes
-        assert "check_wa" in win.graph_canvas._node_boxes
+        app.ctrl._apply_flow_snapshot("A", flow)
+        assert "Cycles: 1" in str(dpg.get_value(app.workbench_view.branch_badge_txt))
+        assert "Repair cycles: 1" in str(dpg.get_value(app.workbench_view.graph.summary_text))
+        assert "generate_tests" in app.workbench_view.graph.node_map()
+        assert "check_wa" in app.workbench_view.graph.node_map()
         assert "↺ 1 cycle" in flow.step_path_summary()
     finally:
-        app._on_close()
+        app.close()
+        gc.collect()
 
 
 @pytest.mark.asyncio
@@ -673,10 +665,10 @@ async def test_start_from_step_branch_validation_and_stop_cancellation(
     tmp_path: Path,
 ) -> None:
     import asyncio
-    import threading
+    import time
 
+    from python_app.app_state import AsyncBridgeRuntime, TaskCancelledError
     from python_app.pipeline import is_step_valid_for_branch
-    from python_app.ui.runtime import BridgeRuntime, TaskCancelledError
 
     prob_dir = tmp_path / "100" / "A"
     prob_dir.mkdir(parents=True)
@@ -742,15 +734,11 @@ async def test_start_from_step_branch_validation_and_stop_cancellation(
     )
     assert ran == ["generate_tests", "finish"]
 
-    # BridgeRuntime.cancel_active() cancels running task cleanly
-    rt = BridgeRuntime("127.0.0.1", 0)
+    # AsyncBridgeRuntime.cancel_active() cancels running task cleanly
+    rt = AsyncBridgeRuntime("127.0.0.1", 0)
     rt.start()
-    done_ev = threading.Event()
+    done_flag = [False]
     errs: list[Exception] = []
-
-    class _DummyTk:
-        def after(self, _ms: int, fn: Any) -> None:
-            fn()
 
     async def _slow() -> str:
         await asyncio.sleep(30.0)
@@ -759,12 +747,15 @@ async def test_start_from_step_branch_validation_and_stop_cancellation(
     try:
         rt.submit(
             _slow(),
-            _DummyTk(),  # type: ignore[arg-type]
-            lambda _r: done_ev.set(),
-            lambda e: (errs.append(e), done_ev.set()),
+            lambda _r: done_flag.__setitem__(0, True),
+            lambda e: (errs.append(e), done_flag.__setitem__(0, True)),
         )
         assert rt.cancel_active() is True
-        assert done_ev.wait(timeout=3.0)
+        deadline = time.monotonic() + 3.0
+        while not done_flag[0] and time.monotonic() < deadline:
+            rt.drain_ui_events()
+            await asyncio.sleep(0.02)
+        assert done_flag[0] is True
         assert len(errs) == 1
         assert isinstance(errs[0], TaskCancelledError)
     finally:

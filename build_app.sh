@@ -36,6 +36,8 @@ python3 -m PyInstaller --version >/dev/null
 rm -rf build
 python3 -m PyInstaller --noconfirm --clean --windowed --onefile --name cf-to-pc2 \
   --icon "assets/app_icon.png" \
+  --hidden-import=dearpygui \
+  --collect-binaries dearpygui \
   --add-data "prompts:prompts" \
   --add-data "assets:assets" \
   python_app/main.py

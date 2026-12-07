@@ -73,13 +73,6 @@ jobs:
       - name: Run extension tests
         run: node --test tests/test_extension_utils.js
 
-      - name: Configure Tcl/Tk library paths
-        run: |
-          $initTcl = Get-ChildItem $env:pythonLocation -Filter "init.tcl" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-          $tkTcl = Get-ChildItem $env:pythonLocation -Filter "tk.tcl" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($initTcl) { "TCL_LIBRARY=$($initTcl.DirectoryName)" >> $env:GITHUB_ENV }
-          if ($tkTcl) { "TK_LIBRARY=$($tkTcl.DirectoryName)" >> $env:GITHUB_ENV }
-
       - name: Run pytest suite
         run: python -m pytest -v
 
@@ -87,6 +80,8 @@ jobs:
         run: |
           python -m PyInstaller --noconfirm --clean --windowed --onefile --name cf-to-pc2 `
             --icon "assets/app_icon.ico" `
+            --hidden-import=dearpygui `
+            --collect-binaries dearpygui `
             --add-data "prompts;prompts" `
             --add-data "assets;assets" `
             python_app/main.py
@@ -118,10 +113,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Tkinter and Xvfb system dependencies
+      - name: Install OpenGL runtime and Xvfb system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-tk xvfb
+          sudo apt-get install -y libgl1 libgl1-mesa-dri xvfb
 
       - name: Set up Python 3.13
         uses: actions/setup-python@v5
@@ -155,6 +150,8 @@ jobs:
         run: |
           python -m PyInstaller --noconfirm --clean --windowed --onefile --name cf-to-pc2 \
             --icon "assets/app_icon.png" \
+            --hidden-import=dearpygui \
+            --collect-binaries dearpygui \
             --add-data "prompts:prompts" \
             --add-data "assets:assets" \
             python_app/main.py

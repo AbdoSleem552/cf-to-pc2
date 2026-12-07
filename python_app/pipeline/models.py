@@ -12,6 +12,7 @@ from ..cf_parser import DetectedContest, DetectedProblem, ParsedTarget
 from ..server import CodeforcesBridgeServer
 
 STEP_CACHE_FILENAME = "step_cache.json"
+CHAT_DETAILS_MARKER = "\n<!--DETAILS-->\n"
 
 
 class SkipStep(Exception):
@@ -86,9 +87,10 @@ class ChatEntry:
     """Single live chat message between a pipeline step and the AI model."""
 
     timestamp: str
-    role: str  # step | prompt | thought | model | tool | retry | error
+    role: str  # user | step | prompt | thought | model | tool | retry | error
     step_label: str
     text: str
+    details: str = ""
 
     def copy(self) -> ChatEntry:
         return ChatEntry(
@@ -96,6 +98,7 @@ class ChatEntry:
             role=self.role,
             step_label=self.step_label,
             text=self.text,
+            details=self.details,
         )
 
 
@@ -122,15 +125,23 @@ class ProblemFlowState:
         step_label: str,
         text: str,
         *,
+        details: str = "",
         append_to_last: bool = False,
     ) -> None:
+        clean_text = text
+        clean_details = details
+        if not clean_details and CHAT_DETAILS_MARKER in clean_text:
+            clean_text, clean_details = clean_text.split(CHAT_DETAILS_MARKER, 1)
+
         if (
             append_to_last
             and self.chat_log
             and self.chat_log[-1].role == role
             and self.chat_log[-1].step_label == step_label
         ):
-            self.chat_log[-1].text += text
+            self.chat_log[-1].text += clean_text
+            if clean_details:
+                self.chat_log[-1].details += clean_details
             return
 
         stamp = dt.datetime.now().astimezone().strftime("%H:%M:%S")
@@ -139,7 +150,8 @@ class ProblemFlowState:
                 timestamp=stamp,
                 role=role,
                 step_label=step_label,
-                text=text,
+                text=clean_text,
+                details=clean_details,
             )
         )
 
@@ -202,11 +214,14 @@ class ProblemContext:
         text: str,
         *,
         step_label: str | None = None,
+        details: str = "",
         append_to_last: bool = False,
         force_emit: bool = False,
     ) -> None:
         label = step_label or self.flow.current_step_label or "Pipeline"
-        self.flow.append_chat(role, label, text, append_to_last=append_to_last)
+        self.flow.append_chat(
+            role, label, text, details=details, append_to_last=append_to_last
+        )
         if self.on_update is None:
             return
         now = time.monotonic()

@@ -366,6 +366,7 @@ def build_initial_problem_flows(
                 role=str(c.get("role") or "step"),
                 step_label=str(c.get("step_label") or ""),
                 text=str(c.get("text") or ""),
+                details=str(c.get("details") or ""),
             )
             for c in raw_chat
             if isinstance(c, dict)

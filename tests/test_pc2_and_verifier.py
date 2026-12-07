@@ -425,27 +425,19 @@ async def test_pipeline_step_wrappers_verify_outputs_with_warning_chat(
 
 def test_gui_includes_pc2_and_verify_pipeline_steps_when_enabled(tmp_path: Path) -> None:
     import gc
-    import tkinter as tk
 
-    try:
-        probe = tk.Tk()
-    except tk.TclError as exc:
-        pytest.skip(f"Tk display unavailable: {exc}")
-    probe.destroy()
-    del probe
-    gc.collect()
+    from python_app.dpg_ui import DearPyGuiStudioApp
+    from python_app.services import build_pipeline_steps
 
-    from python_app.gui import CodeforcesDumperApp
-
-    app = CodeforcesDumperApp(
+    app = DearPyGuiStudioApp(
         host="127.0.0.1",
         port=0,
         default_output_dir=tmp_path,
         config_path=tmp_path / "config.json",
+        headless=True,
     )
     try:
-        # PC^2 and verifier nodes start enabled by default alongside the rest
-        all_keys = [s.key for s in app._extra_steps()]
+        all_keys = [s.key for s in build_pipeline_steps(app.ctrl.pipeline_run_config())]
         for expected in (
             "run_ac_pc2",
             "verify_outputs",
@@ -455,15 +447,16 @@ def test_gui_includes_pc2_and_verify_pipeline_steps_when_enabled(tmp_path: Path)
         ):
             assert expected in all_keys
 
-        app.enable_ai_detect_type = False
-        app.enable_pdf_extract = False
-        app.enable_dump_solutions = False
-        app.enable_ai_generate_tests = False
-        app.enable_custom_checker_pipeline = False
-        app.enable_interactive_pipeline = False
-        app.enable_communication_pipeline = False
-        app.enable_output_only_pipeline = False
-        keys = [s.key for s in app._extra_steps()]
+        c = app.ctrl.config
+        c.enable_ai_detect_type = False
+        c.enable_pdf_extract = False
+        c.enable_dump_solutions = False
+        c.enable_ai_generate_tests = False
+        c.enable_custom_checker_pipeline = False
+        c.enable_interactive_pipeline = False
+        c.enable_communication_pipeline = False
+        c.enable_output_only_pipeline = False
+        keys = [s.key for s in build_pipeline_steps(app.ctrl.pipeline_run_config())]
         assert keys == [
             "run_ac_pc2",
             "verify_outputs",
@@ -472,7 +465,8 @@ def test_gui_includes_pc2_and_verify_pipeline_steps_when_enabled(tmp_path: Path)
             "check_re",
         ]
     finally:
-        app._on_close()
+        app.close()
+        gc.collect()
 
 
 def test_classify_pc2_verdict_and_time_limit_parsing(tmp_path: Path) -> None:

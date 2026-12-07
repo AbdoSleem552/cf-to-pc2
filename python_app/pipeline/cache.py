@@ -322,6 +322,7 @@ def save_problem_step_cache(
                 "role": c.role,
                 "step_label": c.step_label,
                 "text": c.text,
+                **({"details": c.details} if c.details else {}),
             }
             for c in flow.chat_log[-80:]
         ],
