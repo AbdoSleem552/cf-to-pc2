@@ -864,6 +864,22 @@ def test_import_clean_flow_settings_workspace_and_active_model_format(
         assert str(dpg.get_value(sv.hero_status_txt)) == "READY"
         assert "agy" in str(dpg.get_value(sv.hero_hint_txt)).lower()
         assert str(dpg.get_value(sv.settings_active_status_txt)) == "READY"
+
+        # Codex CLI profiles require no API key and render READY + Codex CLI route
+        app.ctrl.select_model_profile("codex-gpt-5.6-luna")
+        sv.refresh(force=True)
+        assert str(dpg.get_value(sv.hero_status_txt)) == "READY"
+        assert "codex" in str(dpg.get_value(sv.hero_hint_txt)).lower()
+        assert "codex_cli" in str(dpg.get_value(sv.hero_proto_txt))
+        assert str(dpg.get_value(sv.settings_active_status_txt)) == "READY"
+
+        # Qoder CLI profiles require no API key and render READY + qodercli route
+        app.ctrl.select_model_profile("qoder-qwen4-max")
+        sv.refresh(force=True)
+        assert str(dpg.get_value(sv.hero_status_txt)) == "READY"
+        assert "qodercli" in str(dpg.get_value(sv.hero_hint_txt)).lower()
+        assert "qoder_cli" in str(dpg.get_value(sv.hero_proto_txt))
+        assert str(dpg.get_value(sv.settings_active_status_txt)) == "READY"
     finally:
         if app is not None:
             app.close()

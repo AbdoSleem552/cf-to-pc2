@@ -52,6 +52,8 @@ _NODE_COLUMNS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
 _BACKEND_COLORS: dict[str, tuple[int, int, int, int]] = {
     "gemini_web": PALETTE["teal"],
     "antigravity_cli": PALETTE["success"],
+    "codex_cli": (163, 214, 92, 255),
+    "qoder_cli": (56, 189, 248, 255),
     "antigravity": PALETTE["blue"],
     "genai_live": PALETTE["purple"],
     "genai_standard": PALETTE["accent"],
@@ -61,6 +63,8 @@ _BACKEND_COLORS: dict[str, tuple[int, int, int, int]] = {
 _BACKEND_LABELS: dict[str, str] = {
     "gemini_web": "Gemini Web",
     "antigravity_cli": "Antigravity CLI",
+    "codex_cli": "Codex CLI",
+    "qoder_cli": "Qoder CLI",
     "antigravity": "Antigravity IDE",
     "genai_live": "Gemini Live WS",
     "genai_standard": "Interactions API",
@@ -69,12 +73,14 @@ _BACKEND_LABELS: dict[str, str] = {
 
 _PROTOCOL_FILTERS: tuple[tuple[str, str], ...] = (
     ("all", "All"),
-    ("gemini_web", "Gemini Web"),
+    ("gemini_web", "Web Tab"),
     ("antigravity_cli", "Agy CLI"),
-    ("antigravity", "Antigravity"),
+    ("codex_cli", "Codex"),
+    ("qoder_cli", "Qoder"),
+    ("antigravity", "Agent SDK"),
     ("genai_live", "Live WS"),
     ("genai_standard", "Interactions"),
-    ("openai_compatible", "OpenAI HTTP"),
+    ("openai_compatible", "OpenAI"),
 )
 
 _SUBTABS: tuple[tuple[SystemSubtab, str], ...] = (
@@ -218,11 +224,10 @@ class SystemView:
                     with dpg.child_window(width=-475, border=True) as self.list_card:
                         list_card = self.list_card
                         dpg.bind_item_theme(list_card, themes.card_child)
+                        lh = dpg.add_text("Configured Model Profiles", color=PALETTE["text"])
+                        if themes.heading_font is not None:
+                            dpg.bind_item_font(lh, themes.heading_font)
                         with dpg.group(horizontal=True):
-                            lh = dpg.add_text("Configured Model Profiles", color=PALETTE["text"])
-                            if themes.heading_font is not None:
-                                dpg.bind_item_font(lh, themes.heading_font)
-                            dpg.add_spacer(width=14)
                             for fkey, flbl in _PROTOCOL_FILTERS:
                                 fbtn = dpg.add_button(
                                     label=flbl,
@@ -1293,8 +1298,16 @@ class SystemView:
             dpg.set_value(self.form_model_id, "gemini-web")
         elif backend == "antigravity_cli":
             cur_id = str(dpg.get_value(self.form_model_id) or "").strip()
-            if not cur_id or cur_id == "gemini-web":
+            if not cur_id or cur_id in {"gemini-web", "default", "Auto"}:
                 dpg.set_value(self.form_model_id, "gemini-4-hydrogen-medium")
+        elif backend == "codex_cli":
+            cur_id = str(dpg.get_value(self.form_model_id) or "").strip()
+            if not cur_id or cur_id in {"gemini-web", "gemini-4-hydrogen-medium", "Auto"}:
+                dpg.set_value(self.form_model_id, "default")
+        elif backend == "qoder_cli":
+            cur_id = str(dpg.get_value(self.form_model_id) or "").strip()
+            if not cur_id or cur_id in {"gemini-web", "gemini-4-hydrogen-medium", "default"}:
+                dpg.set_value(self.form_model_id, "Auto")
 
     def _load_catalog_selection(self) -> None:
         model_id = str(dpg.get_value(self.catalog_combo) or "").strip()
@@ -1384,6 +1397,10 @@ class SystemView:
             route_parts.append("Zero-key Chrome session")
         elif prof.backend == "antigravity_cli":
             route_parts.append("Local agy CLI (zero-key)")
+        elif prof.backend == "codex_cli":
+            route_parts.append("Local codex CLI (zero-key)")
+        elif prof.backend == "qoder_cli":
+            route_parts.append("Local qodercli CLI (zero-key)")
         elif prof.backend == "antigravity":
             route_parts.append("Local Antigravity agent")
         elif prof.backend in {"genai_live", "genai_standard"}:

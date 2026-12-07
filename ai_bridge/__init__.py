@@ -1,12 +1,14 @@
 from .backends import (
     AntigravityBackend,
     AntigravityCLIBackend,
+    CodexCLIBackend,
     GeminiLiveBackend,
     GeminiStandardBackend,
     GeminiWebBackend,
     ModelBackend,
     ModelRequest,
     OpenAICompatibleBackend,
+    QoderCLIBackend,
     get_backend,
     is_live_interaction_done,
     list_backends,
@@ -56,7 +58,15 @@ from .protocols.antigravity_cli import (
     extract_text_from_stream_event,
     find_agy_executable,
 )
+from .protocols.codex_cli import (
+    extract_text_from_codex_event,
+    find_codex_executable,
+)
 from .protocols.gemini_web import get_bridge_server, set_bridge_server
+from .protocols.qoder_cli import (
+    extract_text_from_qoder_event,
+    find_qoder_executable,
+)
 
 __all__ = [
     "BACKEND_LABELS",
@@ -67,6 +77,7 @@ __all__ = [
     "AntigravityBackend",
     "AntigravityCLIBackend",
     "ChatEventCallback",
+    "CodexCLIBackend",
     "GeminiLiveBackend",
     "GeminiStandardBackend",
     "GeminiWebBackend",
@@ -74,6 +85,7 @@ __all__ = [
     "ModelProfile",
     "ModelRequest",
     "OpenAICompatibleBackend",
+    "QoderCLIBackend",
     "build_communication_runner_message",
     "build_custom_checker_message",
     "build_generator_update_message",
@@ -89,9 +101,13 @@ __all__ = [
     "extract_json_object",
     "extract_local_pdf_text",
     "extract_python_code",
+    "extract_text_from_codex_event",
+    "extract_text_from_qoder_event",
     "extract_text_from_stream_event",
     "extract_two_python_scripts",
     "find_agy_executable",
+    "find_codex_executable",
+    "find_qoder_executable",
     "get_backend",
     "get_bridge_server",
     "infer_backend_for_model",

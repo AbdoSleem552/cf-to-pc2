@@ -173,6 +173,54 @@ def default_model_profiles() -> list[ModelProfile]:
             backend="antigravity_cli",
             model_id="gemini-4-hydrogen-low",
         ),
+        ModelProfile(
+            id="codex-default",
+            name="Codex CLI Default (Local codex)",
+            backend="codex_cli",
+            model_id="default",
+        ),
+        ModelProfile(
+            id="codex-gpt-6-luna",
+            name="GPT-6-Luna (Codex CLI)",
+            backend="codex_cli",
+            model_id="gpt-6-luna",
+        ),
+        ModelProfile(
+            id="codex-gpt-5.6-luna",
+            name="GPT-5.6-Luna (Codex CLI)",
+            backend="codex_cli",
+            model_id="gpt-5.6-luna",
+        ),
+        ModelProfile(
+            id="qoder-auto",
+            name="Qoder Auto (Qoder CLI)",
+            backend="qoder_cli",
+            model_id="Auto",
+        ),
+        ModelProfile(
+            id="qoder-ultimate",
+            name="Qoder Ultimate (Qoder CLI)",
+            backend="qoder_cli",
+            model_id="Ultimate",
+        ),
+        ModelProfile(
+            id="qoder-fast",
+            name="Qoder Fast (Qoder CLI)",
+            backend="qoder_cli",
+            model_id="Fast",
+        ),
+        ModelProfile(
+            id="qoder-qwen4-max",
+            name="Qwen4-Max (Qoder CLI)",
+            backend="qoder_cli",
+            model_id="Qwen4-Max",
+        ),
+        ModelProfile(
+            id="qoder-deepseek-v4-pro",
+            name="DeepSeek-V4-Pro (Qoder CLI)",
+            backend="qoder_cli",
+            model_id="DeepSeek-V4-Pro",
+        ),
     ]
 
 
@@ -389,7 +437,7 @@ def resolve_model_api_key(
     if profile.api_key and profile.api_key not in _PLACEHOLDER_KEYS:
         return profile.api_key
 
-    if profile.backend in {"gemini_web", "antigravity_cli"}:
+    if profile.backend in {"gemini_web", "antigravity_cli", "codex_cli", "qoder_cli"}:
         return ""
     if profile.backend in {"antigravity", "genai_live", "genai_standard"}:
         return resolve_gemini_api_key(config_path=config_path)

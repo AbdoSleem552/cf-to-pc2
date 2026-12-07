@@ -876,3 +876,277 @@ async def test_antigravity_cli_backend_streams_events_and_requires_no_key(
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _fail_exec)
     with pytest.raises(RuntimeError, match="agy session expired"):
         await backend.generate(req)
+
+
+@pytest.mark.asyncio
+async def test_codex_cli_backend_executes_jsonl_without_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import os
+
+    from ai_bridge import extract_text_from_codex_event, find_codex_executable
+
+    assert extract_text_from_codex_event(
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "PING"}}
+    ) == ("PING", True)
+    assert extract_text_from_codex_event(
+        {"type": "item.delta", "item": {"type": "agent_message", "delta": "Hel"}}
+    ) == ("Hel", False)
+    assert extract_text_from_codex_event({"type": "turn.started"}) == ("", False)
+
+    # Prefer .cmd over .ps1 when resolving Windows npm shim
+    shim_dir = tmp_path / "npm"
+    shim_dir.mkdir()
+    ps1_shim = shim_dir / "codex.ps1"
+    cmd_shim = shim_dir / "codex.cmd"
+    ps1_shim.write_text("", encoding="utf-8")
+    cmd_shim.write_text("", encoding="utf-8")
+    monkeypatch.setattr("shutil.which", lambda name: str(ps1_shim) if "codex" in name else None)
+    resolved = find_codex_executable()
+    if os.name == "nt":
+        assert Path(resolved) == cmd_shim
+    else:
+        assert Path(resolved) == ps1_shim
+
+    captured_cmds: list[list[str]] = []
+    written_stdin: list[str] = []
+
+    class _FakeStdin:
+        def write(self, data: bytes) -> None:
+            written_stdin.append(data.decode("utf-8"))
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    class _FakeStream:
+        def __init__(self, lines: list[bytes]) -> None:
+            self._lines = list(lines)
+
+        async def readline(self) -> bytes:
+            if not self._lines:
+                return b""
+            return self._lines.pop(0)
+
+        async def read(self) -> bytes:
+            return b"".join(self._lines)
+
+    class _FakeProc:
+        def __init__(self, lines: list[bytes], rc: int = 0, err: bytes = b"") -> None:
+            self.stdin = _FakeStdin()
+            self.stdout = _FakeStream(lines)
+            self.stderr = _FakeStream([err] if err else [])
+            self._rc = rc
+            self.returncode: int | None = None
+
+        async def wait(self) -> int:
+            self.returncode = self._rc
+            return self._rc
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    async def _fake_exec(*cmd: str, **_kwargs: Any) -> _FakeProc:
+        captured_cmds.append(list(cmd))
+        lines = [
+            (json.dumps({"type": "thread.started", "thread_id": "t1"}) + "\n").encode(),
+            (json.dumps({"type": "item.completed", "item": {"type": "reasoning", "text": "Analyzing..."}}) + "\n").encode(),
+            (json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "Codex OK"}}) + "\n").encode(),
+            (json.dumps({"type": "turn.completed"}) + "\n").encode(),
+        ]
+        return _FakeProc(lines, rc=0)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+
+    cfg_path = tmp_path / "config.json"
+    save_config(AppConfig(gemini_api_key=""), cfg_path)
+    profile = ModelProfile(
+        id="codex-gpt-5.6-luna",
+        name="GPT-5.6-Luna (Codex CLI)",
+        backend="codex_cli",
+        model_id="gpt-5.6-luna",
+        thinking_level="HIGH",
+    )
+    res = await probe_model_profile(
+        profile, config_path=cfg_path, prompt="Solve A+B"
+    )
+    assert res["ok"] is True
+    assert res["backend"] == "codex_cli"
+    assert res["reply"] == "Codex OK"
+    assert captured_cmds
+    cmd0 = captured_cmds[0]
+    assert cmd0[0] == resolved
+    assert "exec" in cmd0
+    assert "--json" in cmd0
+    assert "--skip-git-repo-check" in cmd0
+    assert "--model" in cmd0 and "gpt-5.6-luna" in cmd0
+    assert "model_reasoning_effort=high" in cmd0
+    assert cmd0[-1] == "-"
+    assert any("Solve A+B" in s for s in written_stdin)
+
+    # Check streaming callbacks & error event propagation
+    thoughts: list[str] = []
+    tokens: list[str] = []
+    backend = get_backend("codex_cli")
+    req = ModelRequest(
+        prompt_name="codex_test",
+        system_instructions="Be concise.",
+        user_message="Check",
+        profile=profile,
+        workspace_dir=tmp_path,
+        allow_write=False,
+        on_token=tokens.append,
+        on_chat_event=lambda role, text, _app: thoughts.append(text) if role == "thought" else None,
+    )
+    out = await backend.generate(req)
+    assert out == "Codex OK"
+    assert tokens == ["Codex OK"]
+    assert thoughts == ["Analyzing..."]
+    assert "read-only" in captured_cmds[-1]
+    assert "-C" in captured_cmds[-1]
+
+    async def _fail_exec(*_cmd: str, **_kwargs: Any) -> _FakeProc:
+        fail_ev = json.dumps({"type": "turn.failed", "error": {"message": "Codex login expired"}}) + "\n"
+        return _FakeProc([fail_ev.encode()], rc=1)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fail_exec)
+    with pytest.raises(RuntimeError, match="Codex login expired"):
+        await backend.generate(req)
+
+
+@pytest.mark.asyncio
+async def test_qoder_cli_backend_streams_events_and_requires_no_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import sys
+
+    from ai_bridge import extract_text_from_qoder_event, find_qoder_executable
+
+    assert extract_text_from_qoder_event(
+        {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hi "}}
+    ) == ("Hi ", False)
+    assert extract_text_from_qoder_event(
+        {
+            "type": "stream_event",
+            "event": {"type": "delta", "delta": "there"},
+        }
+    ) == ("there", False)
+    assert extract_text_from_qoder_event(
+        {
+            "type": "assistant",
+            "message": {"content": [{"type": "text", "text": "Combined"}]},
+        }
+    ) == ("Combined", False)
+    assert extract_text_from_qoder_event({"type": "result", "result": "Hi there"}) == (
+        "Hi there",
+        True,
+    )
+
+    # Verify fallback discovery under ~/.qoder/bin/qodercli
+    fake_home = tmp_path / "home"
+    q_dir = fake_home / ".qoder" / "bin" / "qodercli"
+    q_dir.mkdir(parents=True)
+    exe_name = "qodercli.exe" if sys.platform == "win32" else "qodercli"
+    fake_qoder = q_dir / exe_name
+    fake_qoder.write_text("", encoding="utf-8")
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    assert Path(find_qoder_executable()) == fake_qoder
+
+    captured_cmds: list[list[str]] = []
+    captured_stdins: list[Any] = []
+
+    class _FakeStream:
+        def __init__(self, lines: list[bytes]) -> None:
+            self._lines = list(lines)
+
+        async def readline(self) -> bytes:
+            if not self._lines:
+                return b""
+            return self._lines.pop(0)
+
+        async def read(self) -> bytes:
+            return b"".join(self._lines)
+
+    class _FakeProc:
+        def __init__(self, lines: list[bytes], rc: int = 0, err: bytes = b"") -> None:
+            self.stdin = None
+            self.stdout = _FakeStream(lines)
+            self.stderr = _FakeStream([err] if err else [])
+            self._rc = rc
+            self.returncode: int | None = None
+
+        async def wait(self) -> int:
+            self.returncode = self._rc
+            return self._rc
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    async def _fake_exec(*cmd: str, **kwargs: Any) -> _FakeProc:
+        captured_cmds.append(list(cmd))
+        captured_stdins.append(kwargs.get("stdin"))
+        lines = [
+            (json.dumps({"type": "thinking", "thinking": "Checking..."}) + "\n").encode(),
+            (json.dumps({"type": "content_block_delta", "delta": {"text": "Qoder "}}) + "\n").encode(),
+            (json.dumps({"type": "content_block_delta", "delta": {"text": "Ready"}}) + "\n").encode(),
+            (json.dumps({"type": "result", "result": "Qoder Ready"}) + "\n").encode(),
+        ]
+        return _FakeProc(lines, rc=0)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+
+    cfg_path = tmp_path / "config.json"
+    save_config(AppConfig(gemini_api_key=""), cfg_path)
+    profile = ModelProfile(
+        id="qoder-qwen4-max",
+        name="Qwen4-Max (Qoder CLI)",
+        backend="qoder_cli",
+        model_id="Qwen4-Max",
+        thinking_level="MEDIUM",
+    )
+    res = await probe_model_profile(
+        profile, config_path=cfg_path, prompt="Test Qoder"
+    )
+    assert res["ok"] is True
+    assert res["backend"] == "qoder_cli"
+    assert res["reply"] == "Qoder Ready"
+    assert captured_stdins[0] == asyncio.subprocess.DEVNULL
+    cmd0 = captured_cmds[0]
+    assert cmd0[0] == str(fake_qoder)
+    assert "-p" in cmd0
+    assert "--output-format" in cmd0 and "stream-json" in cmd0
+    assert "--model" in cmd0 and "Qwen4-Max" in cmd0
+    assert "--reasoning-effort" in cmd0 and "medium" in cmd0
+    assert "Test Qoder" in cmd0[-1]
+
+    thoughts: list[str] = []
+    tokens: list[str] = []
+    backend = get_backend("qoder_cli")
+    req = ModelRequest(
+        prompt_name="qoder_test",
+        system_instructions="Be concise.",
+        user_message="Ping",
+        profile=profile,
+        workspace_dir=tmp_path,
+        on_token=tokens.append,
+        on_chat_event=lambda role, text, _app: thoughts.append(text) if role == "thought" else None,
+    )
+    out = await backend.generate(req)
+    assert out == "Qoder Ready"
+    assert tokens == ["Qoder ", "Ready"]
+    assert thoughts == ["Checking..."]
+    assert "--cwd" in captured_cmds[-1]
+
+    async def _fail_exec(*_cmd: str, **_kwargs: Any) -> _FakeProc:
+        return _FakeProc([], rc=1, err=b"Not logged in")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fail_exec)
+    with pytest.raises(RuntimeError, match="Not logged in"):
+        await backend.generate(req)

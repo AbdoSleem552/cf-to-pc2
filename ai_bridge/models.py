@@ -6,10 +6,12 @@ from typing import Any
 BACKEND_LABELS: dict[str, str] = {
     "antigravity": "Antigravity Agent (Workspace Tools)",
     "antigravity_cli": "Antigravity CLI (Local agy No-Key)",
+    "codex_cli": "OpenAI Codex CLI (Local codex)",
     "genai_live": "Google Gemini Live (v1beta WebSocket)",
     "genai_standard": "Google Gemini Interactions API (Streaming)",
     "gemini_web": "Gemini Web (Browser Extension Tab)",
     "openai_compatible": "OpenAI-Compatible HTTP (External / Local)",
+    "qoder_cli": "Qoder CLI (Local qodercli No-Key)",
 }
 
 THINKING_LEVELS: tuple[str, ...] = ("", "MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH")
@@ -68,6 +70,21 @@ def infer_backend_for_model(model_id: str) -> tuple[str, str, str]:
     clean = model_id.strip().lower()
     if clean in {"gemini-web", "gemini_web"}:
         return ("gemini_web", "", "")
+    if "codex" in clean or clean in {"gpt-6-luna", "gpt-5.6-luna"}:
+        return ("codex_cli", "", "")
+    if "qoder" in clean or clean in {
+        "qwen4-max",
+        "qwen3.8-max",
+        "qwen3.8-flash",
+        "deepseek-v4-pro",
+        "deepseek-flash",
+        "minimax-m4",
+        "glm-5.4",
+        "kimi-k3.1-pro",
+        "cantus",
+        "sonus",
+    }:
+        return ("qoder_cli", "", "")
     if "live" in clean:
         default_think = (
             "MINIMAL"

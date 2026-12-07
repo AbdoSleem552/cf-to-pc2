@@ -81,6 +81,94 @@
       "enabled": true
     },
     {
+      "id": "codex-default",
+      "name": "Codex CLI Default (Local codex)",
+      "backend": "codex_cli",
+      "model_id": "default",
+      "api_version": "",
+      "thinking_level": "",
+      "base_url": "",
+      "api_key": "",
+      "enabled": true
+    },
+    {
+      "id": "codex-gpt-6-luna",
+      "name": "GPT-6-Luna (Codex CLI)",
+      "backend": "codex_cli",
+      "model_id": "gpt-6-luna",
+      "api_version": "",
+      "thinking_level": "",
+      "base_url": "",
+      "api_key": "",
+      "enabled": true
+    },
+    {
+      "id": "codex-gpt-5.6-luna",
+      "name": "GPT-5.6-Luna (Codex CLI)",
+      "backend": "codex_cli",
+      "model_id": "gpt-5.6-luna",
+      "api_version": "",
+      "thinking_level": "",
+      "base_url": "",
+      "api_key": "",
+      "enabled": true
+    },
+    {
+      "id": "qoder-auto",
+      "name": "Qoder Auto (Qoder CLI)",
+      "backend": "qoder_cli",
+      "model_id": "Auto",
+      "api_version": "",
+      "thinking_level": "",
+      "base_url": "",
+      "api_key": "",
+      "enabled": true
+    },
+    {
+      "id": "qoder-ultimate",
+      "name": "Qoder Ultimate (Qoder CLI)",
+      "backend": "qoder_cli",
+      "model_id": "Ultimate",
+      "api_version": "",
+      "thinking_level": "",
+      "base_url": "",
+      "api_key": "",
+      "enabled": true
+    },
+    {
+      "id": "qoder-fast",
+      "name": "Qoder Fast (Qoder CLI)",
+      "backend": "qoder_cli",
+      "model_id": "Fast",
+      "api_version": "",
+      "thinking_level": "",
+      "base_url": "",
+      "api_key": "",
+      "enabled": true
+    },
+    {
+      "id": "qoder-qwen4-max",
+      "name": "Qwen4-Max (Qoder CLI)",
+      "backend": "qoder_cli",
+      "model_id": "Qwen4-Max",
+      "api_version": "",
+      "thinking_level": "",
+      "base_url": "",
+      "api_key": "",
+      "enabled": true
+    },
+    {
+      "id": "qoder-deepseek-v4-pro",
+      "name": "DeepSeek-V4-Pro (Qoder CLI)",
+      "backend": "qoder_cli",
+      "model_id": "DeepSeek-V4-Pro",
+      "api_version": "",
+      "thinking_level": "",
+      "base_url": "",
+      "api_key": "",
+      "enabled": true
+    },
+    {
       "id": "gemini-4-hydrogen",
       "name": "Gemini 4 Hydrogen (Agent)",
       "backend": "antigravity",

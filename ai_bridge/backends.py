@@ -18,10 +18,12 @@ from .models import ModelProfile
 from .protocols import (
     AntigravityBackend,
     AntigravityCLIBackend,
+    CodexCLIBackend,
     GeminiLiveBackend,
     GeminiStandardBackend,
     GeminiWebBackend,
     OpenAICompatibleBackend,
+    QoderCLIBackend,
     is_live_interaction_done,
     register_builtin_protocols,
 )
@@ -75,7 +77,7 @@ def resolve_model_api_key(
         return explicit_key.strip()
     if profile.api_key:
         return profile.api_key
-    if profile.backend in {"gemini_web", "antigravity_cli"}:
+    if profile.backend in {"gemini_web", "antigravity_cli", "codex_cli", "qoder_cli"}:
         return ""
     if profile.backend in {"antigravity", "genai_live", "genai_standard"}:
         return resolve_gemini_api_key(config_path=config_path)
@@ -176,12 +178,14 @@ async def test_model_profile(
 __all__ = [
     "AntigravityBackend",
     "AntigravityCLIBackend",
+    "CodexCLIBackend",
     "GeminiLiveBackend",
     "GeminiStandardBackend",
     "GeminiWebBackend",
     "ModelBackend",
     "ModelRequest",
     "OpenAICompatibleBackend",
+    "QoderCLIBackend",
     "get_backend",
     "is_live_interaction_done",
     "list_backends",
