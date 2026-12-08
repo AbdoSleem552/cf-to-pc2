@@ -11,13 +11,14 @@ BACKEND_LABELS: dict[str, str] = {
     "genai_standard": "Google Gemini Interactions API (Streaming)",
     "gemini_web": "Gemini Web (Browser Extension Tab)",
     "openai_compatible": "OpenAI-Compatible HTTP (External / Local)",
+    "opencode_cli": "OpenCode CLI (Local opencode No-Key)",
     "qoder_cli": "Qoder CLI (Local qodercli No-Key)",
 }
 
 THINKING_LEVELS: tuple[str, ...] = ("", "MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH")
 
 NO_KEY_BACKENDS: frozenset[str] = frozenset(
-    {"gemini_web", "antigravity_cli", "codex_cli", "qoder_cli"}
+    {"gemini_web", "antigravity_cli", "codex_cli", "qoder_cli", "opencode_cli"}
 )
 KEY_REQUIRED_BACKENDS: frozenset[str] = frozenset(
     {"antigravity", "genai_live", "genai_standard"}
@@ -116,6 +117,22 @@ def infer_backend_for_model(model_id: str) -> tuple[str, str, str]:
     clean = model_id.strip().lower()
     if clean in {"gemini-web", "gemini_web"}:
         return ("gemini_web", "", "")
+    if clean.startswith("opencode/") or "opencode" in clean or clean in {
+        "big-pickle",
+        "deepseek-v4.1-flash-free",
+        "flint-40b-free",
+        "hy4-flash-free",
+        "iceman-free",
+        "mimo-v2.6-flash-free",
+        "muse-ember-1.1-free",
+        "nemotron-3.5-lightning-free",
+        "nemotron-3.5-super-vl-free",
+        "seaglass-alpha-free",
+        "subq-savant-1.4-free",
+        "tidepool-alpha-free",
+        "tinsel-alpha-free",
+    }:
+        return ("opencode_cli", "", "")
     if "codex" in clean or clean in {"gpt-6-luna", "gpt-5.6-luna"}:
         return ("codex_cli", "", "")
     if "qoder" in clean or clean in {

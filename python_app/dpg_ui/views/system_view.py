@@ -57,6 +57,7 @@ _BACKEND_COLORS: dict[str, tuple[int, int, int, int]] = {
     "antigravity_cli": PALETTE["success"],
     "codex_cli": (163, 214, 92, 255),
     "qoder_cli": (56, 189, 248, 255),
+    "opencode_cli": (52, 211, 153, 255),
     "antigravity": PALETTE["blue"],
     "genai_live": PALETTE["purple"],
     "genai_standard": PALETTE["accent"],
@@ -68,6 +69,7 @@ _BACKEND_LABELS: dict[str, str] = {
     "antigravity_cli": "Antigravity CLI",
     "codex_cli": "Codex CLI",
     "qoder_cli": "Qoder CLI",
+    "opencode_cli": "OpenCode CLI",
     "antigravity": "Antigravity IDE",
     "genai_live": "Gemini Live WS",
     "genai_standard": "Interactions API",
@@ -80,6 +82,7 @@ _PROTOCOL_FILTERS: tuple[tuple[str, str], ...] = (
     ("antigravity_cli", "Agy CLI"),
     ("codex_cli", "Codex"),
     ("qoder_cli", "Qoder"),
+    ("opencode_cli", "OpenCode"),
     ("antigravity", "Agent SDK"),
     ("genai_live", "Live WS"),
     ("genai_standard", "Interactions"),
@@ -1621,16 +1624,40 @@ class SystemView:
             dpg.set_value(self.form_model_id, "gemini-web")
         elif backend == "antigravity_cli":
             cur_id = str(dpg.get_value(self.form_model_id) or "").strip()
-            if not cur_id or cur_id in {"gemini-web", "default", "Auto"}:
+            if not cur_id or cur_id in {
+                "gemini-web",
+                "default",
+                "Auto",
+                "opencode/deepseek-v4.1-flash-free",
+            }:
                 dpg.set_value(self.form_model_id, "gemini-4-hydrogen-medium")
         elif backend == "codex_cli":
             cur_id = str(dpg.get_value(self.form_model_id) or "").strip()
-            if not cur_id or cur_id in {"gemini-web", "gemini-4-hydrogen-medium", "Auto"}:
+            if not cur_id or cur_id in {
+                "gemini-web",
+                "gemini-4-hydrogen-medium",
+                "Auto",
+                "opencode/deepseek-v4.1-flash-free",
+            }:
                 dpg.set_value(self.form_model_id, "default")
         elif backend == "qoder_cli":
             cur_id = str(dpg.get_value(self.form_model_id) or "").strip()
-            if not cur_id or cur_id in {"gemini-web", "gemini-4-hydrogen-medium", "default"}:
+            if not cur_id or cur_id in {
+                "gemini-web",
+                "gemini-4-hydrogen-medium",
+                "default",
+                "opencode/deepseek-v4.1-flash-free",
+            }:
                 dpg.set_value(self.form_model_id, "Auto")
+        elif backend == "opencode_cli":
+            cur_id = str(dpg.get_value(self.form_model_id) or "").strip()
+            if not cur_id or cur_id in {
+                "gemini-web",
+                "gemini-4-hydrogen-medium",
+                "default",
+                "Auto",
+            }:
+                dpg.set_value(self.form_model_id, "opencode/deepseek-v4.1-flash-free")
         self._sync_form_visibility()
 
     def _load_catalog_selection(self) -> None:
@@ -1738,6 +1765,8 @@ class SystemView:
             route_parts.append("Local codex CLI (zero-key)")
         elif prof.backend == "qoder_cli":
             route_parts.append("Local qodercli CLI (zero-key)")
+        elif prof.backend == "opencode_cli":
+            route_parts.append("Local opencode CLI (zero-key)")
         elif prof.backend in {"antigravity", "genai_live", "genai_standard"}:
             route_parts.append(self._resolve_key_source_label(prof))
         else:

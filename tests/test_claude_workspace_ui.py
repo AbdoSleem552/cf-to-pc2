@@ -909,6 +909,14 @@ def test_import_clean_flow_settings_workspace_and_active_model_format(
         assert "qodercli" in str(dpg.get_value(sv.hero_hint_txt)).lower()
         assert "qoder_cli" in str(dpg.get_value(sv.hero_proto_txt))
         assert str(dpg.get_value(sv.settings_active_status_txt)) == "READY"
+
+        # OpenCode CLI profiles require no API key and render READY + opencode route
+        app.ctrl.select_model_profile("opencode-deepseek-v4.1-flash-free")
+        sv.refresh(force=True)
+        assert str(dpg.get_value(sv.hero_status_txt)) == "READY"
+        assert "opencode" in str(dpg.get_value(sv.hero_hint_txt)).lower()
+        assert "opencode_cli" in str(dpg.get_value(sv.hero_proto_txt))
+        assert str(dpg.get_value(sv.settings_active_status_txt)) == "READY"
     finally:
         if app is not None:
             app.close()
@@ -1166,6 +1174,7 @@ def test_separated_credentials_tab_multi_keys_and_model_form_visibility(
             "agy-gemini-4-hydrogen-medium",
             "codex-gpt-5.6-luna",
             "qoder-qwen4-max",
+            "opencode-deepseek-v4.1-flash-free",
         ):
             sv.edit_model(free_id)
             assert bool(dpg.get_item_configuration(sv.form_api_section)["show"]) is False

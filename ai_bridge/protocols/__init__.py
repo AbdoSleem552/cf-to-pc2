@@ -8,6 +8,7 @@ from .gemini_interactions import GeminiStandardBackend
 from .gemini_live import GeminiLiveBackend, is_live_interaction_done
 from .gemini_web import GeminiWebBackend
 from .openai_compatible import OpenAICompatibleBackend
+from .opencode_cli import OpenCodeCLIBackend
 from .qoder_cli import QoderCLIBackend
 
 
@@ -21,6 +22,7 @@ def register_builtin_protocols() -> None:
         GeminiStandardBackend(),
         GeminiWebBackend(),
         OpenAICompatibleBackend(),
+        OpenCodeCLIBackend(),
         QoderCLIBackend(),
     ):
         register_backend(backend)
@@ -36,6 +38,7 @@ __all__ = [
     "GeminiStandardBackend",
     "GeminiWebBackend",
     "OpenAICompatibleBackend",
+    "OpenCodeCLIBackend",
     "QoderCLIBackend",
     "is_live_interaction_done",
     "register_builtin_protocols",

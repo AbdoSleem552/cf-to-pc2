@@ -1174,7 +1174,13 @@ def test_multi_api_key_vault_assignment_and_antigravity_requirement(
     assert backend_uses_api_key("antigravity") is True
     assert backend_requires_api_key("genai_live") is True
     assert backend_requires_api_key("genai_standard") is True
-    for free_backend in ("gemini_web", "antigravity_cli", "codex_cli", "qoder_cli"):
+    for free_backend in (
+        "gemini_web",
+        "antigravity_cli",
+        "codex_cli",
+        "qoder_cli",
+        "opencode_cli",
+    ):
         assert backend_uses_api_key(free_backend) is False
         assert backend_requires_api_key(free_backend) is False
 
@@ -1232,3 +1238,140 @@ def test_multi_api_key_vault_assignment_and_antigravity_requirement(
     save_config(migrated, cfg_path)
     with pytest.raises(RuntimeError, match="Gemini API key"):
         resolve_model_api_key(agy_auto, config_path=cfg_path)
+
+
+@pytest.mark.asyncio
+async def test_opencode_cli_backend_streams_events_and_requires_no_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from ai_bridge import extract_text_from_opencode_event, find_opencode_executable
+    from python_app.config import infer_backend_for_model
+
+    assert infer_backend_for_model("opencode/deepseek-v4.1-flash-free") == (
+        "opencode_cli",
+        "",
+        "",
+    )
+    assert infer_backend_for_model("opencode/big-pickle") == ("opencode_cli", "", "")
+
+    # Event extraction follows opencode run --format json schema
+    assert (
+        extract_text_from_opencode_event(
+            {"type": "text", "part": {"text": "Hello "}}
+        )
+        == "Hello "
+    )
+    assert extract_text_from_opencode_event({"type": "text", "text": "World"}) == "World"
+    assert extract_text_from_opencode_event({"type": "step_finish"}) == ""
+
+    fake_oc = tmp_path / ("opencode.cmd" if sys.platform == "win32" else "opencode")
+    fake_oc.write_text("", encoding="utf-8")
+    monkeypatch.setattr(
+        shutil_mod := __import__("shutil"),
+        "which",
+        lambda name: str(fake_oc) if "opencode" in name else None,
+    )
+    _ = shutil_mod
+    assert Path(find_opencode_executable()) == fake_oc
+
+    captured_cmds: list[list[str]] = []
+    captured_stdins: list[Any] = []
+    captured_cwds: list[Any] = []
+
+    class _FakeStream:
+        def __init__(self, lines: list[bytes]) -> None:
+            self._lines = list(lines)
+
+        async def readline(self) -> bytes:
+            if not self._lines:
+                return b""
+            return self._lines.pop(0)
+
+        async def read(self) -> bytes:
+            return b"".join(self._lines)
+
+    class _FakeProc:
+        def __init__(self, lines: list[bytes], rc: int = 0, err: bytes = b"") -> None:
+            self.stdin = None
+            self.stdout = _FakeStream(lines)
+            self.stderr = _FakeStream([err] if err else [])
+            self._rc = rc
+            self.returncode: int | None = None
+
+        async def wait(self) -> int:
+            self.returncode = self._rc
+            return self._rc
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    async def _fake_exec(*cmd: str, **kwargs: Any) -> _FakeProc:
+        captured_cmds.append(list(cmd))
+        captured_stdins.append(kwargs.get("stdin"))
+        captured_cwds.append(kwargs.get("cwd"))
+        lines = [
+            (json.dumps({"type": "step_start", "sessionID": "ses_1"}) + "\n").encode(),
+            (json.dumps({"type": "reasoning", "part": {"text": "Planning..."}}) + "\n").encode(),
+            (json.dumps({"type": "text", "part": {"text": "OpenCode "}}) + "\n").encode(),
+            (json.dumps({"type": "text", "part": {"text": "Ready"}}) + "\n").encode(),
+            (json.dumps({"type": "step_finish"}) + "\n").encode(),
+        ]
+        return _FakeProc(lines, rc=0)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+
+    cfg_path = tmp_path / "config.json"
+    save_config(AppConfig(gemini_api_key=""), cfg_path)
+    profile = ModelProfile(
+        id="opencode-deepseek-v4.1-flash-free",
+        name="DeepSeek V4.1 Flash Free (OpenCode)",
+        backend="opencode_cli",
+        model_id="opencode/deepseek-v4.1-flash-free",
+        thinking_level="HIGH",
+    )
+    res = await probe_model_profile(
+        profile, config_path=cfg_path, prompt="Test OpenCode"
+    )
+    assert res["ok"] is True
+    assert res["backend"] == "opencode_cli"
+    assert res["reply"] == "OpenCode Ready"
+    assert captured_stdins[0] == asyncio.subprocess.DEVNULL
+    cmd0 = captured_cmds[0]
+    assert cmd0[0] == str(fake_oc)
+    assert cmd0[1:4] == ["run", "--format", "json"]
+    assert "--model" in cmd0 and "opencode/deepseek-v4.1-flash-free" in cmd0
+    assert "--thinking" in cmd0
+    assert "Test OpenCode" in cmd0[-1]
+
+    thoughts: list[str] = []
+    tokens: list[str] = []
+    backend = get_backend("opencode_cli")
+    req = ModelRequest(
+        prompt_name="opencode_test",
+        system_instructions="Be concise.",
+        user_message="Ping",
+        profile=profile,
+        workspace_dir=tmp_path,
+        on_token=tokens.append,
+        on_chat_event=lambda role, text, _app: thoughts.append(text)
+        if role == "thought"
+        else None,
+    )
+    out = await backend.generate(req)
+    assert out == "OpenCode Ready"
+    assert tokens == ["OpenCode ", "Ready"]
+    assert thoughts == ["Planning..."]
+    assert captured_cwds[-1] == str(tmp_path)
+
+    async def _fail_exec(*_cmd: str, **_kwargs: Any) -> _FakeProc:
+        return _FakeProc(
+            [(json.dumps({"type": "error", "error": {"message": "Model not found"}}) + "\n").encode()],
+            rc=1,
+            err=b"",
+        )
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fail_exec)
+    with pytest.raises(RuntimeError, match="Model not found"):
+        await backend.generate(req)

@@ -224,6 +224,36 @@ def default_model_profiles() -> list[ModelProfile]:
             backend="qoder_cli",
             model_id="DeepSeek-V4-Pro",
         ),
+        ModelProfile(
+            id="opencode-deepseek-v4.1-flash-free",
+            name="DeepSeek V4.1 Flash Free (OpenCode)",
+            backend="opencode_cli",
+            model_id="opencode/deepseek-v4.1-flash-free",
+        ),
+        ModelProfile(
+            id="opencode-big-pickle",
+            name="Big Pickle (OpenCode)",
+            backend="opencode_cli",
+            model_id="opencode/big-pickle",
+        ),
+        ModelProfile(
+            id="opencode-hy4-flash-free",
+            name="HY4 Flash Free (OpenCode)",
+            backend="opencode_cli",
+            model_id="opencode/hy4-flash-free",
+        ),
+        ModelProfile(
+            id="opencode-nemotron-3.5-super-vl-free",
+            name="Nemotron 3.5 Super VL Free (OpenCode)",
+            backend="opencode_cli",
+            model_id="opencode/nemotron-3.5-super-vl-free",
+        ),
+        ModelProfile(
+            id="opencode-subq-savant-1.4-free",
+            name="SubQ Savant 1.4 Free (OpenCode)",
+            backend="opencode_cli",
+            model_id="opencode/subq-savant-1.4-free",
+        ),
     ]
 
 

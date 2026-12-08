@@ -8,6 +8,7 @@ from .backends import (
     ModelBackend,
     ModelRequest,
     OpenAICompatibleBackend,
+    OpenCodeCLIBackend,
     QoderCLIBackend,
     get_backend,
     is_live_interaction_done,
@@ -68,6 +69,10 @@ from .protocols.codex_cli import (
     find_codex_executable,
 )
 from .protocols.gemini_web import get_bridge_server, set_bridge_server
+from .protocols.opencode_cli import (
+    extract_text_from_opencode_event,
+    find_opencode_executable,
+)
 from .protocols.qoder_cli import (
     extract_text_from_qoder_event,
     find_qoder_executable,
@@ -93,6 +98,7 @@ __all__ = [
     "ModelProfile",
     "ModelRequest",
     "OpenAICompatibleBackend",
+    "OpenCodeCLIBackend",
     "QoderCLIBackend",
     "backend_requires_api_key",
     "backend_uses_api_key",
@@ -112,11 +118,13 @@ __all__ = [
     "extract_local_pdf_text",
     "extract_python_code",
     "extract_text_from_codex_event",
+    "extract_text_from_opencode_event",
     "extract_text_from_qoder_event",
     "extract_text_from_stream_event",
     "extract_two_python_scripts",
     "find_agy_executable",
     "find_codex_executable",
+    "find_opencode_executable",
     "find_qoder_executable",
     "get_backend",
     "get_bridge_server",
