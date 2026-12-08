@@ -30,36 +30,72 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
     return parsed
 
 
-def _collect_fenced_blocks(raw_text: str) -> list[str]:
-    """Extract code contents from ```python / ``` fenced blocks (including EOF unclosed)."""
+_PYTHON_FENCE_INFO_RE = re.compile(
+    r"^(?:python(?:3)?|py)?(?:$|[\s:#].*|[^\s]*\.py\b.*)",
+    re.IGNORECASE,
+)
+
+
+def _collect_fenced_entries(raw_text: str) -> list[tuple[str, str, str]]:
+    """Extract `(info_string, preceding_line, code_body)` from Python/untagged fenced blocks."""
     lines = raw_text.splitlines()
-    blocks: list[str] = []
+    entries: list[tuple[str, str, str]] = []
     in_fence = False
-    cur: list[str] = []
+    fence_char = "`"
+    fence_len = 3
+    cur_info = ""
+    cur_context = ""
+    cur_lines: list[str] = []
+    last_nonempty = ""
+
     for line in lines:
         s = line.strip()
         if not in_fence:
-            if re.match(r"^```(?:python|py)?\s*$", s, re.IGNORECASE):
+            m_open = re.match(r"^(`{3,}|~{3,})(.*)$", s)
+            if m_open:
                 in_fence = True
-                cur = []
+                fence_char = m_open.group(1)[0]
+                fence_len = len(m_open.group(1))
+                cur_info = m_open.group(2).strip()
+                cur_context = last_nonempty
+                cur_lines = []
+                continue
+            if s:
+                last_nonempty = s
         else:
-            if re.match(r"^```\s*$", s):
-                blocks.append("\n".join(cur).strip())
+            close_pat = rf"^{re.escape(fence_char)}{{{fence_len},}}\s*$"
+            if re.match(close_pat, s):
+                body = "\n".join(cur_lines).strip()
+                if body and _PYTHON_FENCE_INFO_RE.match(cur_info):
+                    entries.append((cur_info, cur_context, body))
                 in_fence = False
-                cur = []
+                cur_info = ""
+                cur_context = ""
+                cur_lines = []
             else:
-                cur.append(line)
-    if in_fence and cur:
-        blocks.append("\n".join(cur).strip())
+                cur_lines.append(line)
 
-    if not blocks:
+    if in_fence and cur_lines:
+        body = "\n".join(cur_lines).strip()
+        if body and _PYTHON_FENCE_INFO_RE.match(cur_info):
+            entries.append((cur_info, cur_context, body))
+
+    if not entries:
         regex_blocks = re.findall(
-            r"```(?:python|py)?[^\n]*\r?\n(.*?)(?:\r?\n```|$)",
+            r"```(?:python(?:3)?|py)?[^\n]*\r?\n(.*?)(?:\r?\n```|$)",
             raw_text,
             flags=re.DOTALL | re.IGNORECASE,
         )
-        blocks.extend(b.strip() for b in regex_blocks if b.strip())
-    return blocks
+        for b in regex_blocks:
+            stripped = b.strip()
+            if stripped:
+                entries.append(("", "", stripped))
+    return entries
+
+
+def _collect_fenced_blocks(raw_text: str) -> list[str]:
+    """Extract code contents from ```python / ``` fenced blocks (including EOF unclosed)."""
+    return [body for _info, _ctx, body in _collect_fenced_entries(raw_text)]
 
 
 def extract_python_code(raw_text: str) -> str:
@@ -72,8 +108,9 @@ def extract_python_code(raw_text: str) -> str:
         if not candidate:
             continue
         try:
-            ast.parse(candidate)
-            valid_blocks.append(candidate)
+            tree = ast.parse(candidate)
+            if tree.body:
+                valid_blocks.append(candidate)
         except SyntaxError as exc:
             if first_syntax_err is None:
                 first_syntax_err = exc
@@ -114,6 +151,64 @@ def extract_python_code(raw_text: str) -> str:
     )
 
 
+def _split_combined_dual_scripts(
+    text: str, primary_name: str, judge_name: str
+) -> list[tuple[str, str, str]]:
+    """Split single-block or unfenced output at explicit `# === FILE: ... ===` markers."""
+    marker_re = re.compile(
+        rf"^(?:#+\s*(?:===+\s*)?(?:FILE\s*:\s*)?`?({re.escape(primary_name)}|{re.escape(judge_name)})`?\s*(?:===+)?\s*)$",
+        re.IGNORECASE | re.MULTILINE,
+    )
+    matches = list(marker_re.finditer(text))
+    if len(matches) < 2:
+        return []
+    parts: list[tuple[str, str, str]] = []
+    for idx, match in enumerate(matches):
+        start = match.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+        body = text[start:end].strip()
+        if body:
+            parts.append((match.group(1), match.group(0), body))
+    return parts
+
+
+def _parse_json_dual_scripts(
+    raw_text: str, primary_name: str, judge_name: str
+) -> tuple[str, str] | None:
+    try:
+        obj = extract_json_object(raw_text)
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return None
+    p_stem = Path(primary_name).stem.lower()
+    j_stem = Path(judge_name).stem.lower()
+    p_code = next(
+        (
+            str(v)
+            for k, v in obj.items()
+            if isinstance(v, str) and k.strip().lower() in {primary_name.lower(), p_stem}
+        ),
+        None,
+    )
+    j_code = next(
+        (
+            str(v)
+            for k, v in obj.items()
+            if isinstance(v, str) and k.strip().lower() in {judge_name.lower(), j_stem}
+        ),
+        None,
+    )
+    if not p_code or not j_code:
+        return None
+    try:
+        pt = ast.parse(p_code)
+        jt = ast.parse(j_code)
+    except SyntaxError:
+        return None
+    if not pt.body or not jt.body:
+        return None
+    return (p_code.strip() + "\n", j_code.strip() + "\n")
+
+
 def extract_two_python_scripts(
     raw_text: str,
     *,
@@ -128,31 +223,58 @@ def extract_two_python_scripts(
     ),
 ) -> tuple[str, str]:
     """Extract and syntax-check `(primary_script, judge_script)` from AI output."""
-    blocks = _collect_fenced_blocks(raw_text)
+    entries = _collect_fenced_entries(raw_text)
+    if len(entries) == 1:
+        split_single = _split_combined_dual_scripts(
+            entries[0][2], primary_name, judge_name
+        )
+        if len(split_single) >= 2:
+            entries = split_single
+    elif not entries:
+        split_raw = _split_combined_dual_scripts(raw_text, primary_name, judge_name)
+        if len(split_raw) >= 2:
+            entries = split_raw
 
-    valid: list[str] = []
-    for block in blocks:
+    valid: list[tuple[str, str, str]] = []
+    first_syntax_err: SyntaxError | None = None
+    for info, ctx, block in entries:
         if not block:
             continue
         try:
-            ast.parse(block)
-            valid.append(block + "\n")
+            tree = ast.parse(block)
+            if tree.body:
+                valid.append((info, ctx, block + "\n"))
         except SyntaxError as exc:
-            raise ValueError(
-                f"Script block has invalid Python syntax: {exc}"
-            ) from exc
+            if first_syntax_err is None:
+                first_syntax_err = exc
 
     if len(valid) < 2:
+        json_pair = _parse_json_dual_scripts(raw_text, primary_name, judge_name)
+        if json_pair is not None:
+            return json_pair
+        if first_syntax_err is not None:
+            raise ValueError(
+                f"Script block has invalid Python syntax: {first_syntax_err}"
+            ) from first_syntax_err
         raise ValueError(
             f"AI output must contain two valid ```python``` blocks: {primary_name} and {judge_name}."
         )
 
+    p_low = primary_name.lower()
+    j_low = judge_name.lower()
     primary_code: str | None = None
     judge_code: str | None = None
-    for code in valid:
-        head = "\n".join(code.splitlines()[:6]).lower()
-        is_judge = any(marker in head or marker in code for marker in judge_markers)
-        if is_judge:
+
+    for info, ctx, code in valid:
+        head = "\n".join(code.splitlines()[:8]).lower()
+        meta = f"{info} {ctx} {head}".lower()
+        says_primary = p_low in meta and j_low not in info.lower() and j_low not in ctx.lower()
+        says_judge = (
+            j_low in info.lower()
+            or j_low in ctx.lower()
+            or any(marker in meta or marker in code for marker in judge_markers)
+        )
+        if says_judge and not says_primary:
             if judge_code is None:
                 judge_code = code
             elif primary_code is None:
@@ -163,7 +285,7 @@ def extract_two_python_scripts(
             elif judge_code is None:
                 judge_code = code
 
-    return (primary_code or valid[0], judge_code or valid[1])
+    return (primary_code or valid[0][2], judge_code or valid[1][2])
 
 
 def extract_interactive_scripts(raw_text: str) -> tuple[str, str]:

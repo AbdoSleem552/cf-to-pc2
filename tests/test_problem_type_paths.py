@@ -537,3 +537,63 @@ def test_multi_branch_steps_skip_and_cycle_cleanly() -> None:
         "finish",
     }
     _ = WorkflowNodeGraph, ProblemFlowState, StepRecord
+
+
+def test_custom_checker_prompt_and_dual_script_extraction_variants(tmp_path: Path) -> None:
+    from ai_bridge import (
+        build_custom_checker_message,
+        extract_two_python_scripts,
+        load_prompt,
+    )
+
+    checker_prompt = load_prompt("custom_checker")
+    assert "Do NOT write, create, or modify any files" in checker_prompt
+    assert "# === FILE: generator.py ===" in checker_prompt
+    assert "# === FILE: checker.py ===" in checker_prompt
+    # Only the two template Python blocks should appear inside the prompt itself
+    assert checker_prompt.count("```python") == 2
+
+    prob_dir = tmp_path / "719" / "G"
+    (prob_dir / "solutions" / "AC").mkdir(parents=True)
+    (prob_dir / "statement.md").write_text("# G\nPrint any valid pair.\n", encoding="utf-8")
+    (prob_dir / "solutions" / "AC" / "ac.cpp").write_text(
+        "int main() { return 0; }\n", encoding="utf-8"
+    )
+    msg = build_custom_checker_message(prob_dir)
+    assert "Strict Response Contract" in msg
+    assert "Reference Accepted Submission (ac.cpp)" in msg
+
+    gen_src = "import sys\nfrom pathlib import Path\nPath(sys.argv[1]).mkdir(exist_ok=True)\n"
+    chk_src = "import sys\nsys.exit(42)\n"
+
+    # Variant 1: labeled info strings + comment-only dummy snippet + text fence
+    v1 = (
+        "Usage:\n```text\npython checker.py in ans fb\n```\n"
+        "```python\n# python checker.py <in> <ans> <fb>\n```\n"
+        f"```python generator.py\n{gen_src}```\n"
+        f"```python3 # file: checker.py\n{chk_src}```\n"
+    )
+    g1, c1 = extract_two_python_scripts(v1, primary_name="generator.py", judge_name="checker.py")
+    assert "sys.argv[1]" in g1
+    assert "sys.exit(42)" in c1
+
+    # Variant 2: markdown headings above unnamed blocks without internal filename comments
+    v2 = (
+        "### checker.py\n```\nimport sys\nsys.exit(43 if False else 42)\n```\n\n"
+        "### generator.py\n```python\nimport pathlib, sys\npathlib.Path(sys.argv[1]).mkdir(exist_ok=True)\n```\n"
+    )
+    g2, c2 = extract_two_python_scripts(v2, primary_name="generator.py", judge_name="checker.py")
+    assert "pathlib.Path" in g2
+    assert "43 if False else 42" in c2
+
+    # Variant 3: single merged fenced block split by file marker
+    v3 = f"```python\n# === FILE: generator.py ===\n{gen_src}\n# === FILE: checker.py ===\n{chk_src}\n```"
+    g3, c3 = extract_two_python_scripts(v3, primary_name="generator.py", judge_name="checker.py")
+    assert "sys.argv[1]" in g3
+    assert "sys.exit(42)" in c3
+
+    # Variant 4: JSON mapping filenames to valid Python code
+    v4 = json.dumps({"generator.py": gen_src, "checker.py": chk_src})
+    g4, c4 = extract_two_python_scripts(v4, primary_name="generator.py", judge_name="checker.py")
+    assert "sys.argv[1]" in g4
+    assert "sys.exit(42)" in c4

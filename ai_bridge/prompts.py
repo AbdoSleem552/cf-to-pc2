@@ -307,6 +307,23 @@ def _build_dual_script_message(
             else f"## Cycle Repair Feedback: Wrong solution(s) passed (exit 42)!\n{fix_wrong_msg}"
         )
         parts.append(header + "\n\n" + "\n\n".join(fb_blocks))
+    else:
+        ac_dir = problem_dir / "solutions" / "AC"
+        if ac_dir.is_dir():
+            for sol_p in sorted(ac_dir.iterdir())[:1]:
+                if sol_p.is_file():
+                    src = sol_p.read_text(encoding="utf-8", errors="replace")[:3500]
+                    parts.append(
+                        f"## Reference Accepted Submission ({sol_p.name})\n```\n{src.rstrip()}\n```"
+                    )
+
+    parts.append(
+        "## Strict Response Contract\n"
+        "Do NOT write/edit files on disk and do NOT call tools or run commands. "
+        "Reply ONLY with TWO complete ```python fenced code blocks (and zero prose outside):\n"
+        f"1. `# === FILE: {primary_filename} ===`\n"
+        f"2. `# === FILE: {judge_filename} ===`"
+    )
 
     return "\n\n".join(parts)
 

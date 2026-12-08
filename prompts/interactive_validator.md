@@ -29,6 +29,7 @@ Given an interactive Codeforces problem (`statement.md`, `problem.json`, `proble
    - **Wrong (`WA`/`TLE`/`RE`) solution passed (`42`)**: Preserve existing valid test generation in `generator.py` and add adversarial `.in` cases (and/or tighten `validator.py` checks / adaptive strategy) so the escaping wrong solution fails (`43` / `TLE` / `RE`) while valid `AC` solutions still pass (`42`).
 
 # Output Format (EXACT)
+- **Do NOT write, create, or modify any files on disk and do NOT run shell/file tools.**
 Output **EXACTLY TWO** fenced Python code blocks and **no prose outside the blocks**:
 
 ```python

@@ -478,7 +478,10 @@ async def _generate_dual_script_suite_with_ai(
                 f"{base_msg}\n\n"
                 "## Repair Required\n"
                 f"Previous response failed: {exc}\n"
-                f"Output TWO valid self-contained ```python``` fenced blocks: {primary_filename} and {judge_filename}.\n"
+                "Do NOT call tools or write files. Output ONLY TWO valid self-contained "
+                "`python` fenced code blocks with zero extra text:\n"
+                f"```python\n# === FILE: {primary_filename} ===\n# ...\n```\n"
+                f"```python\n# === FILE: {judge_filename} ===\n# ...\n```\n"
                 f"Previous output tail:\n{prev_tail}"
             )
 
