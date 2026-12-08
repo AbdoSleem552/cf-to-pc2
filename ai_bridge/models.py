@@ -16,6 +16,50 @@ BACKEND_LABELS: dict[str, str] = {
 
 THINKING_LEVELS: tuple[str, ...] = ("", "MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH")
 
+NO_KEY_BACKENDS: frozenset[str] = frozenset(
+    {"gemini_web", "antigravity_cli", "codex_cli", "qoder_cli"}
+)
+KEY_REQUIRED_BACKENDS: frozenset[str] = frozenset(
+    {"antigravity", "genai_live", "genai_standard"}
+)
+
+
+def backend_uses_api_key(backend: str) -> bool:
+    """Return True if this protocol accepts or requires an API key credential."""
+    return backend.strip() not in NO_KEY_BACKENDS
+
+
+def backend_requires_api_key(backend: str) -> bool:
+    """Return True when this protocol requires a configured API key to run."""
+    return backend.strip() in KEY_REQUIRED_BACKENDS
+
+
+@dataclass
+class ApiKeyEntry:
+    """Named reusable API key credential assignable to model profiles."""
+
+    id: str
+    name: str
+    key: str = ""
+    provider: str = "gemini"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> ApiKeyEntry:
+        kid = str(raw.get("id") or "").strip() or "key-1"
+        name = str(raw.get("name") or kid).strip()
+        prov = str(raw.get("provider") or "gemini").strip().lower()
+        if prov not in {"gemini", "openai", "all"}:
+            prov = "gemini"
+        return cls(
+            id=kid,
+            name=name,
+            key=str(raw.get("key") or "").strip(),
+            provider=prov,
+        )
+
 
 def _parse_model_enabled(value: object, default: bool = True) -> bool:
     if isinstance(value, bool):
@@ -41,6 +85,7 @@ class ModelProfile:
     thinking_level: str = ""
     base_url: str = ""
     api_key: str = ""
+    api_key_id: str = ""
     enabled: bool = True
 
     def to_dict(self) -> dict[str, Any]:
@@ -61,6 +106,7 @@ class ModelProfile:
             thinking_level=str(raw.get("thinking_level") or "").strip().upper(),
             base_url=str(raw.get("base_url") or "").strip(),
             api_key=str(raw.get("api_key") or "").strip(),
+            api_key_id=str(raw.get("api_key_id") or "").strip(),
             enabled=_parse_model_enabled(raw.get("enabled"), True),
         )
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,7 @@ class ExportView:
         self._db_rows: list[int | str] = []
         self._sel_rows: list[int | str] = []
         self._rendered_sig: tuple[object, ...] = ()
+        self._last_tick_dot_phase: int = -1
 
         with dpg.group(parent=parent) as self.root, dpg.group(horizontal=True):
             # Left: Problem DB Library
@@ -174,7 +176,7 @@ class ExportView:
 
                 self.sel_table = dpg.add_table(
                     header_row=True,
-                    height=-92,
+                    height=-118,
                     scrollY=True,
                     policy=dpg.mvTable_SizingStretchProp,
                     borders_innerH=True,
@@ -186,21 +188,28 @@ class ExportView:
                 dpg.add_table_column(parent=self.sel_table, label="Order", init_width_or_weight=0.26)
 
                 with dpg.group(horizontal=True):
-                    build_btn = dpg.add_button(
+                    self.build_btn = dpg.add_button(
                         label="Build PC^2 CDP & ZIP",
                         callback=self.generate_contest,
                     )
-                    dpg.bind_item_theme(build_btn, themes.primary_btn)
-                    verify_btn = dpg.add_button(
+                    dpg.bind_item_theme(self.build_btn, themes.primary_btn)
+                    self.verify_btn = dpg.add_button(
                         label="Verify in PC^2 Server",
                         callback=self.ctrl.verify_last_pc2_contest,
                     )
-                    dpg.bind_item_theme(verify_btn, themes.success_btn)
+                    dpg.bind_item_theme(self.verify_btn, themes.success_btn)
                     open_exp_btn = dpg.add_button(
                         label="Open Export",
                         callback=self._open_export_folder,
                     )
                     dpg.bind_item_theme(open_exp_btn, themes.secondary_btn)
+
+                self.progress_bar = dpg.add_progress_bar(
+                    default_value=0.0,
+                    width=-1,
+                    height=20,
+                    overlay="Ready",
+                )
 
                 self.export_status_txt = dpg.add_text(
                     "Select problems from the library to build a PC^2 CDP.",
@@ -213,7 +222,8 @@ class ExportView:
         dpg.configure_item(self.right_card, width=right_w)
         dpg.configure_item(self.left_card, width=-(right_w + 10))
         dpg.configure_item(self.meta_box, height=max(185, round(222 * scale)))
-        dpg.configure_item(self.sel_table, height=-max(76, round(92 * scale)))
+        dpg.configure_item(self.sel_table, height=-max(98, round(118 * scale)))
+        dpg.configure_item(self.progress_bar, height=max(18, round(20 * scale)))
 
     def _save_loaded_contest(self) -> None:
         self.ctrl.save_contest_to_db(use_selected_only=False)
@@ -270,40 +280,81 @@ class ExportView:
         p = Path(raw)
         return p if p.is_absolute() else (base_parent / p)
 
-    def generate_contest(self) -> dict[str, Any] | None:
+    def refresh_progress(self) -> None:
+        """Sync ExportView progress bar, button loading states, and status text from controller."""
+        pct = max(0.0, min(1.0, float(self.ctrl.export_progress)))
+        busy = bool(self.ctrl.busy)
+        op_busy = bool(self.ctrl.export_busy)
+        op = self.ctrl.export_op
+        level = self.ctrl.export_status_level
+        status_txt = self.ctrl.export_status_text or "Ready"
+
+        dpg.configure_item(
+            self.build_btn,
+            label="Building..." if (op_busy and op == "build") else "Build PC^2 CDP & ZIP",
+            enabled=not busy,
+        )
+        dpg.configure_item(
+            self.verify_btn,
+            label="Testing PC^2..." if (op_busy and op == "verify") else "Verify in PC^2 Server",
+            enabled=not busy,
+        )
+
+        first_line = status_txt.splitlines()[0] if status_txt else "Ready"
+        if op_busy:
+            phase = int(time.monotonic() * 3) % 3 + 1
+            self._last_tick_dot_phase = phase
+            dots = "." * phase
+            base_msg = first_line.rstrip(".")
+            overlay = f"{base_msg[:34]}{dots} {round(pct * 100)}%"
+        elif level == "success":
+            overlay = f"{'Verified' if op == 'verify' else 'Complete'} 100%"
+        elif level == "error":
+            overlay = "Failed"
+        else:
+            overlay = "Ready"
+
+        dpg.configure_item(self.progress_bar, default_value=pct, overlay=overlay)
+
+        status_col = (
+            PALETTE["blue"]
+            if level == "active"
+            else PALETTE["success"]
+            if level == "success"
+            else PALETTE["error"]
+            if level == "error"
+            else PALETTE["muted"]
+        )
+        dpg.configure_item(
+            self.export_status_txt, default_value=status_txt, color=status_col
+        )
+
+    def tick(self) -> None:
+        """Animate loading dots in the export progress overlay while running."""
+        if not self.ctrl.export_busy:
+            return
+        phase = int(time.monotonic() * 3) % 3 + 1
+        if phase != self._last_tick_dot_phase:
+            self.refresh_progress()
+
+    def generate_contest(self) -> None:
         if not self.ctrl.db_selected_order:
             self.ctrl.notify(
                 "No Problems Selected",
                 "Select one or more PC^2-ready problems from the library.",
                 level="warn",
             )
-            return None
-        try:
-            res = self.ctrl.build_pc2_contest_export(
-                self._resolve_export_dir(),
-                contest_name=str(dpg.get_value(self.contest_name_input) or ""),
-                short_name=str(dpg.get_value(self.short_name_input) or ""),
-                duration=str(dpg.get_value(self.duration_input) or "5:00:00"),
-                team_count=int(dpg.get_value(self.teams_input) or 20),
-                judge_count=int(dpg.get_value(self.judges_input) or 5),
-                include_submissions=bool(dpg.get_value(self.include_subs_chk)),
-                create_zip=bool(dpg.get_value(self.create_zip_chk)),
-            )
-        except (ValueError, KeyError, FileNotFoundError, OSError, RuntimeError) as exc:
-            self.ctrl.notify("Generate Contest Error", str(exc), level="error")
-            dpg.configure_item(self.export_status_txt, default_value=f"Error: {exc}", color=PALETTE["error"])
-            return None
-
-        zip_note = f"\nZIP: {res['zip_path']}" if res.get("zip_path") else ""
-        dpg.configure_item(
-            self.export_status_txt,
-            default_value=(
-                f"Generated {res['problem_count']} problem(s) in {res['config_dir']}{zip_note}\n"
-                f"Import via: pc2server --load \"{res['config_dir']}\""
-            ),
-            color=PALETTE["success"],
+            return
+        self.ctrl.start_build_pc2_contest_export(
+            self._resolve_export_dir(),
+            contest_name=str(dpg.get_value(self.contest_name_input) or ""),
+            short_name=str(dpg.get_value(self.short_name_input) or ""),
+            duration=str(dpg.get_value(self.duration_input) or "5:00:00"),
+            team_count=int(dpg.get_value(self.teams_input) or 20),
+            judge_count=int(dpg.get_value(self.judges_input) or 5),
+            include_submissions=bool(dpg.get_value(self.include_subs_chk)),
+            create_zip=bool(dpg.get_value(self.create_zip_chk)),
         )
-        return res
 
     def _open_export_folder(self) -> None:
         target = self.ctrl.last_export_root or self._resolve_export_dir()

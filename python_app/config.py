@@ -12,7 +12,10 @@ from ai_bridge.backends import register_key_resolvers
 from ai_bridge.models import (
     BACKEND_LABELS,
     THINKING_LEVELS,
+    ApiKeyEntry,
     ModelProfile,
+    backend_requires_api_key,
+    backend_uses_api_key,
     infer_backend_for_model,
 )
 
@@ -229,6 +232,7 @@ class AppConfig:
     """Application settings loaded from config.json."""
 
     gemini_api_key: str = ""
+    api_keys: list[ApiKeyEntry] = field(default_factory=list)
     gemini_model: str = "gemini-web"
     active_model_profile: str = ""
     models: list[ModelProfile] = field(default_factory=default_model_profiles)
@@ -291,8 +295,31 @@ def load_config(config_path: Path | None = None) -> AppConfig:
     if not parsed_models:
         parsed_models = default_model_profiles()
 
+    legacy_key = str(raw.get("gemini_api_key") or "").strip()
+    parsed_keys: list[ApiKeyEntry] = []
+    seen_key_ids: set[str] = set()
+    raw_keys = raw.get("api_keys")
+    if isinstance(raw_keys, list):
+        for idx, item in enumerate(raw_keys, start=1):
+            if not isinstance(item, dict):
+                continue
+            entry = ApiKeyEntry.from_dict(item)
+            if not entry.key or entry.key in _PLACEHOLDER_KEYS:
+                continue
+            if entry.id in seen_key_ids:
+                entry.id = f"key-{idx}"
+            seen_key_ids.add(entry.id)
+            parsed_keys.append(entry)
+    if not parsed_keys and legacy_key and legacy_key not in _PLACEHOLDER_KEYS:
+        parsed_keys.append(
+            ApiKeyEntry(id="key-1", name="Primary Key", key=legacy_key, provider="gemini")
+        )
+    if parsed_keys and (not legacy_key or legacy_key in _PLACEHOLDER_KEYS):
+        legacy_key = parsed_keys[0].key
+
     return AppConfig(
-        gemini_api_key=str(raw.get("gemini_api_key") or "").strip(),
+        gemini_api_key=legacy_key,
+        api_keys=parsed_keys,
         gemini_model=str(raw.get("gemini_model") or "gemini-web").strip(),
         active_model_profile=str(raw.get("active_model_profile") or "").strip(),
         models=parsed_models,
@@ -366,15 +393,40 @@ def save_config(cfg: AppConfig, config_path: Path | None = None) -> Path:
     return path
 
 
+def _sync_primary_gemini_key(cfg: AppConfig) -> None:
+    """Keep legacy `gemini_api_key` aligned with the highest-priority saved key."""
+    gem_first = next(
+        (
+            k.key
+            for k in cfg.api_keys
+            if k.key and k.key not in _PLACEHOLDER_KEYS and k.provider in {"gemini", "all", ""}
+        ),
+        "",
+    )
+    if gem_first:
+        cfg.gemini_api_key = gem_first
+    elif cfg.api_keys and cfg.api_keys[0].key not in _PLACEHOLDER_KEYS:
+        cfg.gemini_api_key = cfg.api_keys[0].key
+    elif not cfg.api_keys:
+        # Leave empty when all vault keys were deleted
+        cfg.gemini_api_key = ""
+
+
 def resolve_gemini_api_key(
     explicit_key: str | None = None,
     config_path: Path | None = None,
 ) -> str:
-    """Resolve Gemini API key from explicit arg -> config.json -> GEMINI_API_KEY."""
+    """Resolve Gemini API key from explicit arg -> saved vault first key -> config -> env."""
     if explicit_key and explicit_key.strip():
         return explicit_key.strip()
 
     cfg = load_config(config_path)
+    for k in cfg.api_keys:
+        if k.key and k.key not in _PLACEHOLDER_KEYS and k.provider in {"gemini", "all", ""}:
+            return k.key
+    for k in cfg.api_keys:
+        if k.key and k.key not in _PLACEHOLDER_KEYS:
+            return k.key
     if cfg.gemini_api_key and cfg.gemini_api_key not in _PLACEHOLDER_KEYS:
         return cfg.gemini_api_key
 
@@ -384,7 +436,7 @@ def resolve_gemini_api_key(
 
     target = config_path or CONFIG_PATH
     raise RuntimeError(
-        f'Gemini API key is not configured. Put your key in "gemini_api_key" inside {target} '
+        f'Gemini API key is not configured. Add an API key in AI Credentials & Retries ({target}) '
         "or set $env:GEMINI_API_KEY."
     )
 
@@ -431,24 +483,84 @@ def resolve_model_api_key(
     explicit_key: str | None = None,
     config_path: Path | None = None,
 ) -> str:
-    """Resolve API key for a `ModelProfile` (explicit -> profile override -> config/env)."""
+    """Resolve API key: explicit -> key-free -> inline override -> assigned vault key -> first key -> env."""
     if explicit_key and explicit_key.strip():
         return explicit_key.strip()
+    if not backend_uses_api_key(profile.backend):
+        return ""
     if profile.api_key and profile.api_key not in _PLACEHOLDER_KEYS:
         return profile.api_key
 
-    if profile.backend in {"gemini_web", "antigravity_cli", "codex_cli", "qoder_cli"}:
-        return ""
-    if profile.backend in {"antigravity", "genai_live", "genai_standard"}:
+    cfg = load_config(config_path)
+    if profile.api_key_id:
+        for entry in cfg.api_keys:
+            if (
+                entry.id == profile.api_key_id or entry.name == profile.api_key_id
+            ) and entry.key and entry.key not in _PLACEHOLDER_KEYS:
+                return entry.key
+
+    if backend_requires_api_key(profile.backend):
         return resolve_gemini_api_key(config_path=config_path)
 
+    # OpenAI-compatible HTTP: prefer explicit OPENAI_API_KEY env, matching vault key, or first key
     env_key = os.environ.get("OPENAI_API_KEY", "").strip()
     if env_key:
         return env_key
-    cfg = load_config(config_path)
+    for entry in cfg.api_keys:
+        if entry.key and entry.key not in _PLACEHOLDER_KEYS and entry.provider in {"openai", "all"}:
+            return entry.key
+    if cfg.api_keys and cfg.api_keys[0].key and cfg.api_keys[0].key not in _PLACEHOLDER_KEYS:
+        return cfg.api_keys[0].key
     if cfg.gemini_api_key and cfg.gemini_api_key not in _PLACEHOLDER_KEYS:
         return cfg.gemini_api_key
     return ""
+
+
+def upsert_api_key(
+    cfg: AppConfig,
+    entry: ApiKeyEntry,
+    *,
+    make_first: bool = False,
+) -> AppConfig:
+    """Insert or update a named `ApiKeyEntry` inside `cfg.api_keys`."""
+    clean_id = entry.id.strip() or f"key-{len(cfg.api_keys) + 1}"
+    item = replace(entry, id=clean_id, name=entry.name.strip() or clean_id, key=entry.key.strip())
+    existing_idx = next(
+        (idx for idx, existing in enumerate(cfg.api_keys) if existing.id == item.id),
+        None,
+    )
+    if existing_idx is not None:
+        if make_first:
+            cfg.api_keys.pop(existing_idx)
+            cfg.api_keys.insert(0, item)
+        else:
+            cfg.api_keys[existing_idx] = item
+    elif make_first:
+        cfg.api_keys.insert(0, item)
+    else:
+        cfg.api_keys.append(item)
+    _sync_primary_gemini_key(cfg)
+    return cfg
+
+
+def set_first_api_key(cfg: AppConfig, key_id: str) -> AppConfig:
+    """Move an existing `ApiKeyEntry` to index 0 (default first key for Auto models)."""
+    idx = next((i for i, item in enumerate(cfg.api_keys) if item.id == key_id), None)
+    if idx is not None and idx > 0:
+        item = cfg.api_keys.pop(idx)
+        cfg.api_keys.insert(0, item)
+        _sync_primary_gemini_key(cfg)
+    return cfg
+
+
+def remove_api_key(cfg: AppConfig, key_id: str) -> AppConfig:
+    """Delete an `ApiKeyEntry` by id and reset any models pinned to it back to First Key."""
+    cfg.api_keys = [item for item in cfg.api_keys if item.id != key_id]
+    for model in cfg.models:
+        if model.api_key_id == key_id:
+            model.api_key_id = ""
+    _sync_primary_gemini_key(cfg)
+    return cfg
 
 
 def upsert_model_profile(
@@ -510,11 +622,15 @@ __all__ = [
     "PIPELINE_NODE_CONFIG_FIELDS",
     "REPO_ROOT",
     "THINKING_LEVELS",
+    "ApiKeyEntry",
     "AppConfig",
     "ModelProfile",
+    "backend_requires_api_key",
+    "backend_uses_api_key",
     "default_model_profiles",
     "infer_backend_for_model",
     "load_config",
+    "remove_api_key",
     "remove_model_profile",
     "resolve_active_model_profile",
     "resolve_gemini_api_key",
@@ -522,5 +638,7 @@ __all__ = [
     "resolve_model_api_key",
     "resolve_python_executable",
     "save_config",
+    "set_first_api_key",
+    "upsert_api_key",
     "upsert_model_profile",
 ]

@@ -1150,3 +1150,85 @@ async def test_qoder_cli_backend_streams_events_and_requires_no_key(
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _fail_exec)
     with pytest.raises(RuntimeError, match="Not logged in"):
         await backend.generate(req)
+
+
+def test_multi_api_key_vault_assignment_and_antigravity_requirement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ai_bridge.models import (
+        ApiKeyEntry,
+        backend_requires_api_key,
+        backend_uses_api_key,
+    )
+    from python_app.config import (
+        remove_api_key,
+        resolve_model_api_key,
+        set_first_api_key,
+        upsert_api_key,
+    )
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    assert backend_requires_api_key("antigravity") is True
+    assert backend_uses_api_key("antigravity") is True
+    assert backend_requires_api_key("genai_live") is True
+    assert backend_requires_api_key("genai_standard") is True
+    for free_backend in ("gemini_web", "antigravity_cli", "codex_cli", "qoder_cli"):
+        assert backend_uses_api_key(free_backend) is False
+        assert backend_requires_api_key(free_backend) is False
+
+    # Legacy gemini_api_key migrates cleanly into api_keys[0]
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps({"gemini_api_key": "legacy-secret-1111"}), encoding="utf-8"
+    )
+    migrated = load_config(cfg_path)
+    assert len(migrated.api_keys) == 1
+    assert migrated.api_keys[0].key == "legacy-secret-1111"
+
+    # Multi-key vault supports per-model assignment and #1 fallback
+    upsert_api_key(
+        migrated,
+        ApiKeyEntry(id="key-paid", name="Paid Tier", key="paid-secret-2222", provider="gemini"),
+    )
+    save_config(migrated, cfg_path)
+
+    agy_auto = ModelProfile(
+        id="agy-auto",
+        name="Antigravity Auto",
+        backend="antigravity",
+        model_id="gemini-4-hydrogen",
+        api_key_id="",
+    )
+    agy_paid = ModelProfile(
+        id="agy-paid",
+        name="Antigravity Paid",
+        backend="antigravity",
+        model_id="gemini-4-hydrogen",
+        api_key_id="key-paid",
+    )
+    cli_free = ModelProfile(
+        id="cli-free",
+        name="Antigravity CLI",
+        backend="antigravity_cli",
+        model_id="gemini-4-hydrogen-medium",
+        api_key_id="key-paid",
+    )
+    assert resolve_model_api_key(agy_auto, config_path=cfg_path) == "legacy-secret-1111"
+    assert resolve_model_api_key(agy_paid, config_path=cfg_path) == "paid-secret-2222"
+    assert resolve_model_api_key(cli_free, config_path=cfg_path) == ""
+
+    # Promoting key-paid moves it to index 0 so Auto models switch to it automatically
+    set_first_api_key(migrated, "key-paid")
+    save_config(migrated, cfg_path)
+    assert resolve_model_api_key(agy_auto, config_path=cfg_path) == "paid-secret-2222"
+
+    # Removing assigned key resets model.api_key_id back to Auto (#1), and removing all errors on antigravity
+    migrated.models.append(agy_paid)
+    remove_api_key(migrated, "key-paid")
+    assert agy_paid.api_key_id == ""
+    remove_api_key(migrated, "key-1")
+    save_config(migrated, cfg_path)
+    with pytest.raises(RuntimeError, match="Gemini API key"):
+        resolve_model_api_key(agy_auto, config_path=cfg_path)

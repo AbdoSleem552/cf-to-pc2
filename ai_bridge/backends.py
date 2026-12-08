@@ -14,7 +14,11 @@ from .base import (
     list_backends,
     register_backend,
 )
-from .models import ModelProfile
+from .models import (
+    ModelProfile,
+    backend_requires_api_key,
+    backend_uses_api_key,
+)
 from .protocols import (
     AntigravityBackend,
     AntigravityCLIBackend,
@@ -75,11 +79,11 @@ def resolve_model_api_key(
         )
     if explicit_key and explicit_key.strip():
         return explicit_key.strip()
+    if not backend_uses_api_key(profile.backend):
+        return ""
     if profile.api_key:
         return profile.api_key
-    if profile.backend in {"gemini_web", "antigravity_cli", "codex_cli", "qoder_cli"}:
-        return ""
-    if profile.backend in {"antigravity", "genai_live", "genai_standard"}:
+    if backend_requires_api_key(profile.backend):
         return resolve_gemini_api_key(config_path=config_path)
     return os.environ.get("OPENAI_API_KEY", "").strip()
 

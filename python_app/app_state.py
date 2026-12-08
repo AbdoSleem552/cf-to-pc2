@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ai_bridge.backends import list_google_models, test_model_profile
-from ai_bridge.models import ModelProfile
+from ai_bridge.models import ApiKeyEntry, ModelProfile
 from pc2_bridge.runner import verify_pc2_contest_load
 
 from .ai_agent import chat_with_ai_about_problem
@@ -26,9 +26,12 @@ from .config import (
     REPO_ROOT,
     AppConfig,
     load_config,
+    remove_api_key,
     remove_model_profile,
     resolve_active_model_profile,
     save_config,
+    set_first_api_key,
+    upsert_api_key,
     upsert_model_profile,
 )
 from .dumper import (
@@ -59,7 +62,7 @@ from .solutions_dumper import SolutionDumpConfig, SolutionFetcher
 logger = logging.getLogger("cf_bridge.studio")
 
 StageName = Literal["import", "workbench", "export", "system"]
-SystemSubtab = Literal["models", "settings"]
+SystemSubtab = Literal["models", "credentials", "settings"]
 
 
 class TaskCancelledError(RuntimeError):
@@ -244,6 +247,13 @@ class StudioController:
         self.db_selected_order: list[str] = []
         self.last_export_root: Path | None = None
         self.last_cdp_config_dir: Path | None = None
+        self.export_busy: bool = False
+        self.export_op: str = ""
+        self.export_progress: float = 0.0
+        self.export_status_text: str = (
+            "Select problems from the library to build a PC^2 CDP."
+        )
+        self.export_status_level: str = "muted"
 
         self.discovered_google_models: dict[str, dict[str, Any]] = {}
         self._listeners: dict[str, list[Callable[[Any], None]]] = {}
@@ -363,7 +373,7 @@ class StudioController:
             self.emit("stage", stage)
 
     def open_system_tab(self, subtab: SystemSubtab) -> None:
-        if subtab not in {"models", "settings"}:
+        if subtab not in {"models", "credentials", "settings"}:
             return
         self.system_subtab = subtab
         if self.active_stage != "system":
@@ -990,6 +1000,33 @@ class StudioController:
 
         self.runtime.submit(coro, _ok, _err)
 
+    def _emit_export_progress(
+        self,
+        progress: float,
+        status_text: str,
+        *,
+        busy: bool,
+        op: str = "",
+        level: str = "active",
+    ) -> None:
+        self.export_busy = busy
+        self.export_op = op
+        self.export_progress = max(0.0, min(1.0, float(progress)))
+        self.export_status_text = status_text
+        self.export_status_level = level
+        first_line = status_text.splitlines()[0] if status_text else "Ready"
+        self.set_busy(busy, first_line, self.export_progress)
+        self.emit(
+            "export_progress",
+            {
+                "busy": self.export_busy,
+                "op": self.export_op,
+                "progress": self.export_progress,
+                "text": self.export_status_text,
+                "level": self.export_status_level,
+            },
+        )
+
     def build_pc2_contest_export(
         self,
         export_dir: Path,
@@ -1001,6 +1038,7 @@ class StudioController:
         judge_count: int = 5,
         include_submissions: bool = True,
         create_zip: bool = True,
+        on_progress: Callable[[float, str], None] | None = None,
     ) -> dict[str, Any]:
         res = self.problem_db.build_pc2_contest(
             list(self.db_selected_order),
@@ -1012,11 +1050,109 @@ class StudioController:
             judge_count=max(1, judge_count),
             include_submissions=include_submissions,
             create_zip=create_zip,
+            on_progress=on_progress,
         )
         self.last_export_root = export_dir
         self.last_cdp_config_dir = Path(res["config_dir"])
         self.emit("export_ready", res)
         return res
+
+    def start_build_pc2_contest_export(
+        self,
+        export_dir: Path,
+        *,
+        contest_name: str,
+        short_name: str,
+        duration: str = "5:00:00",
+        team_count: int = 20,
+        judge_count: int = 5,
+        include_submissions: bool = True,
+        create_zip: bool = True,
+        on_done: Callable[[dict[str, Any]], None] | None = None,
+        on_fail: Callable[[Exception], None] | None = None,
+    ) -> None:
+        if self.busy:
+            return
+        entry_ids = list(self.db_selected_order)
+        if not entry_ids:
+            self.notify(
+                "No Problems Selected",
+                "Select one or more PC^2-ready problems from the library.",
+                level="warn",
+            )
+            return
+
+        self._emit_export_progress(
+            0.02,
+            f"Building PC^2 CDP for {len(entry_ids)} problem(s)...",
+            busy=True,
+            op="build",
+            level="active",
+        )
+
+        def _on_prog(pct: float, msg: str) -> None:
+            self.runtime.enqueue_ui(
+                functools.partial(
+                    self._emit_export_progress,
+                    pct,
+                    msg,
+                    busy=True,
+                    op="build",
+                    level="active",
+                )
+            )
+
+        coro = asyncio.to_thread(
+            self.problem_db.build_pc2_contest,
+            entry_ids,
+            export_dir,
+            contest_name=contest_name.strip() or "Custom PC^2 Contest",
+            short_name=short_name.strip() or "CFPC2",
+            duration=duration.strip() or "5:00:00",
+            team_count=max(1, team_count),
+            judge_count=max(1, judge_count),
+            include_submissions=include_submissions,
+            create_zip=create_zip,
+            on_progress=_on_prog,
+        )
+
+        def _ok(res: dict[str, Any]) -> None:
+            self.last_export_root = export_dir
+            self.last_cdp_config_dir = Path(res["config_dir"])
+            zip_note = f"\nZIP: {res['zip_path']}" if res.get("zip_path") else ""
+            summary = (
+                f"Generated {res['problem_count']} problem(s) in {res['config_dir']}{zip_note}\n"
+                f"Import via: pc2server --load \"{res['config_dir']}\""
+            )
+            self._emit_export_progress(
+                1.0,
+                summary,
+                busy=False,
+                op="build",
+                level="success",
+            )
+            self.emit("export_ready", res)
+            self.notify(
+                "PC^2 Contest Built",
+                f"Exported {res['problem_count']} problem(s) cleanly.",
+                level="info",
+            )
+            if on_done is not None:
+                on_done(res)
+
+        def _err(exc: Exception) -> None:
+            self._emit_export_progress(
+                0.0,
+                f"Error: {exc}",
+                busy=False,
+                op="build",
+                level="error",
+            )
+            self.notify("Generate Contest Error", str(exc), level="error")
+            if on_fail is not None:
+                on_fail(exc)
+
+        self.runtime.submit(coro, _ok, _err)
 
     def verify_last_pc2_contest(self) -> None:
         if self.busy:
@@ -1025,10 +1161,28 @@ class StudioController:
             self.notify("Build CDP First", "Build the PC^2 CDP before verifying.", level="warn")
             return
         cdp_dir = self.last_cdp_config_dir
-        self.set_busy(True, "Starting PC^2 Server & checking contest load...")
+        self._emit_export_progress(
+            0.05,
+            "Starting PC^2 Server & checking contest load...",
+            busy=True,
+            op="verify",
+            level="active",
+        )
+
+        def _on_prog(pct: float, msg: str) -> None:
+            self.runtime.enqueue_ui(
+                functools.partial(
+                    self._emit_export_progress,
+                    pct,
+                    msg,
+                    busy=True,
+                    op="verify",
+                    level="active",
+                )
+            )
 
         def _on_log(msg: str) -> None:
-            self.runtime.enqueue_ui(functools.partial(self.set_busy, True, msg))
+            self.runtime.enqueue_ui(functools.partial(self.set_busy, True, msg, self.export_progress))
 
         coro = asyncio.to_thread(
             verify_pc2_contest_load,
@@ -1036,18 +1190,32 @@ class StudioController:
             pc2_dir=self.pc2_override_path(),
             config_path=self.config_path,
             on_log=_on_log,
+            on_progress=_on_prog,
         )
 
         def _ok(problems: list[str]) -> None:
-            self.set_busy(False, f"PC^2 Loaded {len(problems)} problem(s)")
+            joined = ", ".join(problems) if problems else "(none listed)"
+            self._emit_export_progress(
+                1.0,
+                f"Verified in PC^2 Server ({len(problems)} problem(s)): {joined}",
+                busy=False,
+                op="verify",
+                level="success",
+            )
             self.notify(
                 "PC^2 Verification Complete",
-                f"PC^2 Server loaded {len(problems)} problem(s): {', '.join(problems)}",
+                f"PC^2 Server loaded {len(problems)} problem(s): {joined}",
                 level="info",
             )
 
         def _err(exc: Exception) -> None:
-            self.set_busy(False, f"PC^2 verify failed: {exc}")
+            self._emit_export_progress(
+                0.0,
+                f"PC^2 verify failed: {exc}",
+                busy=False,
+                op="verify",
+                level="error",
+            )
             self.notify("PC^2 Verification Failed", str(exc), level="error")
 
         self.runtime.submit(coro, _ok, _err)
@@ -1078,6 +1246,37 @@ class StudioController:
         remove_model_profile(self.config, profile_id)
         self.persist_config()
         self.emit("models", self.config.models)
+
+    def save_api_key_entry(
+        self, entry: ApiKeyEntry, *, make_first: bool = False
+    ) -> ApiKeyEntry:
+        upsert_api_key(self.config, entry, make_first=make_first)
+        self.persist_config()
+        self.emit("api_keys", self.config.api_keys)
+        self.emit("models", self.config.models)
+        return entry
+
+    def promote_api_key_first(self, key_id: str) -> None:
+        set_first_api_key(self.config, key_id)
+        self.persist_config()
+        self.emit("api_keys", self.config.api_keys)
+        self.emit("models", self.config.models)
+
+    def delete_api_key_entry(self, key_id: str) -> None:
+        remove_api_key(self.config, key_id)
+        self.persist_config()
+        self.emit("api_keys", self.config.api_keys)
+        self.emit("models", self.config.models)
+
+    def save_ai_retry_policy(
+        self, *, api_retries: int, busy_attempts: int, busy_delay_sec: float
+    ) -> None:
+        self.config.ai_max_api_retries = max(0, min(20, int(api_retries)))
+        self.config.ai_busy_retry_attempts = max(1, min(20, int(busy_attempts)))
+        self.config.ai_busy_retry_initial_delay_s = max(
+            0.5, min(120.0, float(busy_delay_sec))
+        )
+        self.persist_config()
 
     def test_model_profile_async(
         self,

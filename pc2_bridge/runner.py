@@ -115,12 +115,16 @@ def wait_for_server(
     work_dir: Path,
     server_proc: subprocess.Popen[str],
     max_wait_sec: int = 45,
+    on_tick: Callable[[int, float], None] | None = None,
 ) -> None:
     """Poll pc2submit --list until the PC^2 server accepts logins."""
-    deadline = time.time() + max_wait_sec
+    start_ts = time.time()
+    deadline = start_ts + max_wait_sec
     submit_bat = str(pc2_bin / "pc2submit.bat")
     last_err = ""
+    attempt = 0
     while time.time() < deadline:
+        attempt += 1
         if server_proc.poll() is not None:
             log_txt = (work_dir / "server.log").read_text(
                 encoding="utf-8", errors="replace"
@@ -128,6 +132,8 @@ def wait_for_server(
             raise RuntimeError(
                 f"PC^2 server exited early (code={server_proc.returncode}):\n{log_txt}"
             )
+        if on_tick is not None:
+            on_tick(attempt, time.time() - start_ts)
         res = run_cmd(
             [submit_bat, "--login", "team1", "--password", "team1", "--list"],
             cwd=work_dir,
@@ -450,6 +456,7 @@ def verify_pc2_contest_load(
     pc2_dir: Path | None = None,
     config_path: Path = DEFAULT_CONFIG_PATH,
     on_log: Callable[[str], None] | None = None,
+    on_progress: Callable[[float, str], None] | None = None,
 ) -> list[str]:
     """Boot a sandboxed `pc2server.bat --load` against `cdp_config_dir` and list loaded problems."""
 
@@ -457,12 +464,18 @@ def verify_pc2_contest_load(
         if on_log:
             on_log(msg)
 
+    def emit_prog(pct: float, msg: str) -> None:
+        if on_progress is not None:
+            on_progress(max(0.0, min(1.0, float(pct))), msg)
+
+    emit_prog(0.08, "Checking contest.yaml & PC^2 installation...")
     contest_yaml = cdp_config_dir / "contest.yaml"
     if not contest_yaml.is_file():
         raise FileNotFoundError(f"contest.yaml not found in {cdp_config_dir}")
 
     pc2_root = resolve_pc2_dir(pc2_dir, config_path=config_path)
     pc2_bin = pc2_root / "bin"
+    emit_prog(0.20, "Preparing sandboxed PC^2 server workspace...")
     work_dir = Path(tempfile.mkdtemp(prefix="pc2_verify_cdp_"))
     server_proc: subprocess.Popen[str] | None = None
     try:
@@ -489,9 +502,20 @@ def verify_pc2_contest_load(
                 stderr=subprocess.STDOUT,
                 text=True,
             )
-            log(f"Booting PC^2 server to verify {cdp_config_dir}...")
-            wait_for_server(pc2_bin, work_dir, server_proc)
+            boot_msg = f"Booting PC^2 server to verify {cdp_config_dir.name}..."
+            log(boot_msg)
+            emit_prog(0.32, boot_msg)
+            wait_for_server(
+                pc2_bin,
+                work_dir,
+                server_proc,
+                on_tick=lambda attempt, elapsed: emit_prog(
+                    min(0.72, 0.34 + attempt * 0.04),
+                    f"Waiting for PC^2 server boot... ({int(elapsed)}s)",
+                ),
+            )
 
+            emit_prog(0.78, "Querying loaded problems via pc2submit --list...")
             res = run_cmd(
                 [
                     str(pc2_bin / "pc2submit.bat"),
@@ -519,9 +543,12 @@ def verify_pc2_contest_load(
                     break
                 if in_probs and stripped:
                     problems_out.append(stripped)
-            log(f"PC^2 loaded {len(problems_out)} problem(s) successfully.")
+            done_msg = f"PC^2 loaded {len(problems_out)} problem(s) successfully."
+            log(done_msg)
+            emit_prog(0.95, done_msg)
             return problems_out
     finally:
+        emit_prog(0.96, "Stopping sandboxed PC^2 server...")
         _shutdown_pc2_processes(pc2_bin, work_dir, (server_proc,))
         shutil.rmtree(work_dir, ignore_errors=True)
 

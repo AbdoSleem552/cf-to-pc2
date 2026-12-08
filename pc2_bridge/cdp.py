@@ -4,6 +4,7 @@ import json
 import re
 import shutil
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -501,10 +502,17 @@ def build_multi_problem_cdp(
     running: bool = False,
     include_submissions: bool = True,
     create_zip: bool = True,
+    on_progress: Callable[[float, str], None] | None = None,
 ) -> dict[str, Any]:
     """Export a multi-problem PC^2 CDP directory (and optional ZIP) ready for direct import."""
     if not problems:
         raise ValueError("Select at least one problem to build a PC^2 contest.")
+
+    def _emit_progress(pct: float, msg: str) -> None:
+        if on_progress is not None:
+            on_progress(max(0.0, min(1.0, float(pct))), msg)
+
+    _emit_progress(0.04, "Validating contest specification...")
 
     seen_letters: set[str] = set()
     seen_shorts: set[str] = set()
@@ -555,6 +563,7 @@ def build_multi_problem_cdp(
         p.execution_mode.strip().lower() in {"interactive", "communication"}
         for p in normalized
     )
+    _emit_progress(0.10, "Writing contest.yaml configuration...")
     py_exe = resolve_python_exe().replace("\\", "/")
     contest_yaml = _render_contest_yaml(
         py_exe,
@@ -573,7 +582,12 @@ def build_multi_problem_cdp(
     (cdp_config_dir / "contest.yaml").write_text(contest_yaml, encoding="utf-8")
 
     summary_problems: list[dict[str, Any]] = []
-    for prob in normalized:
+    total_probs = len(normalized)
+    for idx, prob in enumerate(normalized):
+        _emit_progress(
+            0.12 + 0.58 * (idx / total_probs),
+            f"Packaging {prob.letter}. {prob.name} ({idx + 1}/{total_probs})...",
+        )
         in_files = _write_problem_package(
             cdp_config_dir,
             prob,
@@ -592,6 +606,7 @@ def build_multi_problem_cdp(
             }
         )
 
+    _emit_progress(0.72, "Writing contest_manifest.json...")
     manifest_path = export_root_dir / "contest_manifest.json"
     manifest = {
         "contest_name": contest_name.strip() or "CF-to-PC2 Contest",
@@ -608,10 +623,19 @@ def build_multi_problem_cdp(
     if create_zip:
         safe_zip_stem = sanitize_cdp_short_name(short_name or contest_name, "pc2_contest")
         zip_path = export_root_dir / f"{safe_zip_stem}_cdp.zip"
+        items = [p for p in sorted(cdp_config_dir.rglob("*")) if p.is_file()]
+        total_items = max(1, len(items))
+        _emit_progress(0.75, f"Compressing {zip_path.name} ({len(items)} files)...")
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for item in sorted(cdp_config_dir.rglob("*")):
-                if item.is_file():
-                    zf.write(item, item.relative_to(export_root_dir))
+            for item_idx, item in enumerate(items, start=1):
+                zf.write(item, item.relative_to(export_root_dir))
+                if item_idx % 12 == 0 or item_idx == total_items:
+                    _emit_progress(
+                        0.75 + 0.23 * (item_idx / total_items),
+                        f"Compressing {zip_path.name} ({item_idx}/{total_items} files)...",
+                    )
+
+    _emit_progress(1.0, f"PC^2 CDP package ready ({len(normalized)} problem(s)).")
 
     return {
         "export_dir": str(export_root_dir),

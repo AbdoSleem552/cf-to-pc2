@@ -191,7 +191,8 @@ class HeaderBar:
             "models"
             if self.ctrl.active_stage == "system" and self.ctrl.system_subtab == "models"
             else "settings"
-            if self.ctrl.active_stage == "system" and self.ctrl.system_subtab == "settings"
+            if self.ctrl.active_stage == "system"
+            and self.ctrl.system_subtab in {"settings", "credentials"}
             else self.ctrl.active_stage  # type: ignore[assignment]
         )
         for key, btn in self.nav_buttons.items():

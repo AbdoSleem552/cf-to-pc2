@@ -140,6 +140,7 @@ class DearPyGuiStudioApp:
         self.ctrl.subscribe("flow_updated", lambda _i: self._refresh_contest_views())
         self.ctrl.subscribe("chat_updated", lambda _i: self.workbench_view.refresh())
         self.ctrl.subscribe("db", lambda _d: self.export_view.refresh(force=True))
+        self.ctrl.subscribe("export_progress", lambda _p: self.export_view.refresh_progress())
         self.ctrl.subscribe("models", lambda _m: self._refresh_model_views())
         self.ctrl.subscribe("models_catalog", lambda items: self.system_view.update_catalog(items))
         self.ctrl.subscribe("config", lambda _c: self._on_config_changed())
@@ -148,6 +149,7 @@ class DearPyGuiStudioApp:
     def _on_status_changed(self) -> None:
         self.header.refresh()
         self.import_view.refresh_busy_state()
+        self.export_view.refresh_progress()
         dpg.configure_item(
             self.progress_bar,
             default_value=max(0.0, min(1.0, self.ctrl.progress)),
@@ -189,7 +191,7 @@ class DearPyGuiStudioApp:
         )
 
     def _on_system_subtab(self, subtab: str) -> None:
-        if subtab in {"models", "settings"}:
+        if subtab in {"models", "credentials", "settings"}:
             self.system_view.set_subtab(subtab)
             self.header.refresh()
 
@@ -279,6 +281,7 @@ class DearPyGuiStudioApp:
         self.ctrl.poll_tick()
         self.workbench_view.graph.poll_node_selection()
         self.workbench_view.chat_panel.tick()
+        self.export_view.tick()
 
     def close(self) -> None:
         global _ACTIVE_DPG_APP

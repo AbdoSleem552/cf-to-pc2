@@ -37,8 +37,13 @@ from .code_extract import (
 )
 from .models import (
     BACKEND_LABELS,
+    KEY_REQUIRED_BACKENDS,
+    NO_KEY_BACKENDS,
     THINKING_LEVELS,
+    ApiKeyEntry,
     ModelProfile,
+    backend_requires_api_key,
+    backend_uses_api_key,
     infer_backend_for_model,
 )
 from .prompts import (
@@ -71,11 +76,14 @@ from .protocols.qoder_cli import (
 __all__ = [
     "BACKEND_LABELS",
     "DAILY_QUOTA_MARKERS",
+    "KEY_REQUIRED_BACKENDS",
+    "NO_KEY_BACKENDS",
     "PROMPTS_DIR",
     "THINKING_LEVELS",
     "TRANSIENT_BUSY_MARKERS",
     "AntigravityBackend",
     "AntigravityCLIBackend",
+    "ApiKeyEntry",
     "ChatEventCallback",
     "CodexCLIBackend",
     "GeminiLiveBackend",
@@ -86,6 +94,8 @@ __all__ = [
     "ModelRequest",
     "OpenAICompatibleBackend",
     "QoderCLIBackend",
+    "backend_requires_api_key",
+    "backend_uses_api_key",
     "build_communication_runner_message",
     "build_custom_checker_message",
     "build_generator_update_message",

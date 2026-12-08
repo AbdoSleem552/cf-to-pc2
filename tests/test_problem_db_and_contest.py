@@ -3,9 +3,11 @@ from __future__ import annotations
 import gc
 import json
 import subprocess
+import time
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -534,15 +536,72 @@ def test_problem_db_gui_page_save_reorder_and_export(tmp_path: Path) -> None:
         assert app.ctrl.db_selected_order == ["cf_contest_900_B", "cf_contest_900_A"]
         assert len(ev._sel_rows) == 2
 
+        seen_export_events: list[dict[str, Any]] = []
+        app.ctrl.subscribe("export_progress", lambda p: seen_export_events.append(dict(p)))
+
         dpg.set_value(ev.contest_name_input, "My Custom PC2 Contest")
         dpg.set_value(ev.short_name_input, "MY900")
         dpg.set_value(ev.export_dir_input, str(tmp_path / "exported_cdp"))
         ev.generate_contest()
 
+        assert app.ctrl.export_busy is True
+        assert app.ctrl.export_op == "build"
+        assert dpg.get_item_configuration(ev.build_btn)["label"] == "Building..."
+
+        deadline = time.monotonic() + 10.0
+        while app.ctrl.busy and time.monotonic() < deadline:
+            app.pump()
+            time.sleep(0.01)
+        app.pump()
+
         cfg_out = tmp_path / "exported_cdp" / "config"
         assert (cfg_out / "contest.yaml").is_file()
         assert (tmp_path / "exported_cdp" / "my900_cdp.zip").is_file()
         assert "Generated 2 problem(s)" in str(dpg.get_value(ev.export_status_txt))
+        assert float(dpg.get_value(ev.progress_bar)) == 1.0
+        assert dpg.get_item_configuration(ev.progress_bar)["overlay"] == "Complete 100%"
+        assert dpg.get_item_configuration(ev.build_btn)["label"] == "Build PC^2 CDP & ZIP"
+        assert any(bool(ev_item["busy"]) for ev_item in seen_export_events)
+
+        # Verify in PC^2 Server also shows live progress -> Verified 100%
+        import python_app.app_state as _app_state_mod
+
+        orig_verify = _app_state_mod.verify_pc2_contest_load
+
+        def _fake_verify(cdp_dir: Path, **kw: Any) -> list[str]:
+            _ = cdp_dir
+            cb = kw.get("on_progress")
+            if callable(cb):
+                cb(0.25, "Preparing sandbox...")
+                cb(0.60, "Booting PC^2 server...")
+            return ["Alpha", "Half Float"]
+
+        _app_state_mod.verify_pc2_contest_load = _fake_verify
+        try:
+            seen_export_events.clear()
+            app.ctrl.verify_last_pc2_contest()
+            assert app.ctrl.export_busy is True
+            assert app.ctrl.export_op == "verify"
+            assert dpg.get_item_configuration(ev.verify_btn)["label"] == "Testing PC^2..."
+
+            deadline = time.monotonic() + 5.0
+            while app.ctrl.busy and time.monotonic() < deadline:
+                app.pump()
+                time.sleep(0.01)
+            app.pump()
+
+            assert float(dpg.get_value(ev.progress_bar)) == 1.0
+            assert dpg.get_item_configuration(ev.progress_bar)["overlay"] == "Verified 100%"
+            assert dpg.get_item_configuration(ev.verify_btn)["label"] == "Verify in PC^2 Server"
+            assert "Verified in PC^2 Server (2 problem(s))" in str(
+                dpg.get_value(ev.export_status_txt)
+            )
+            assert any(
+                ev_item["op"] == "verify" and 0.2 <= float(ev_item["progress"]) <= 0.7
+                for ev_item in seen_export_events
+            )
+        finally:
+            _app_state_mod.verify_pc2_contest_load = orig_verify
     finally:
         if app is not None:
             app.close()

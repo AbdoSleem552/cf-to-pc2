@@ -288,6 +288,18 @@ def _sd_reset(px: float, py: float) -> float:
     return min(d_arc, c1, c2, a1, a2)
 
 
+def _sd_gear(px: float, py: float) -> float:
+    dx, dy = px - 9.0, py - 9.0
+    rad = math.hypot(dx, dy)
+    d_ring = abs(rad - 4.1) - 0.92
+    sector = math.pi / 4.0
+    fold_ang = (math.atan2(dy, dx) % sector) - sector * 0.5
+    rx = rad * math.cos(fold_ang)
+    ry = rad * math.sin(fold_ang)
+    d_tooth = _sd_seg(rx, ry, 4.4, 0.0, 6.2, 0.0, 0.90)
+    return min(d_ring, d_tooth)
+
+
 _ICON_SDF_FUNCS: dict[str, Callable[[float, float], float]] = {
     "fullscreen": lambda x, y: min(
         _sd_seg(x, y, 2.8, 6.6, 2.8, 2.8, 0.9),
@@ -338,6 +350,7 @@ _ICON_SDF_FUNCS: dict[str, Callable[[float, float], float]] = {
         _sd_seg(x, y, 9.0, 6.2, 14.2, 11.6, 1.02),
     ),
     "reset": _sd_reset,
+    "options": _sd_gear,
     "zoom_in": lambda x, y: min(
         _sd_seg(x, y, 3.4, 9.0, 14.6, 9.0, 1.02),
         _sd_seg(x, y, 9.0, 3.4, 9.0, 14.6, 1.02),

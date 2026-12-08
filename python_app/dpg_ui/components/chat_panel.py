@@ -47,6 +47,7 @@ class AgentChatPanel:
         self._expanded_indices: set[int] = set()
         self._scroll_frames: int = 0
         self._zoom_scale: float = 1.0
+        self.options_open: bool = False
 
         with dpg.child_window(
             parent=parent, border=True, no_scrollbar=True, no_scroll_with_mouse=True
@@ -63,9 +64,11 @@ class AgentChatPanel:
                 dpg.add_table_column(init_width_or_weight=1.0)
                 dpg.add_table_column(width_fixed=True)
                 with dpg.table_row():
-                    title = dpg.add_text("Agent Trace & Chat", color=PALETTE["text"])
+                    self.header_title = dpg.add_text(
+                        "Agent Trace & Chat", color=PALETTE["text"]
+                    )
                     if themes.heading_font is not None:
-                        dpg.bind_item_font(title, themes.heading_font)
+                        dpg.bind_item_font(self.header_title, themes.heading_font)
                     with dpg.group(horizontal=True):
                         self.dock_btn: int | str | None = None
                         self.collapse_btn: int | str | None = None
@@ -89,67 +92,192 @@ class AgentChatPanel:
                             dpg.bind_item_theme(self.collapse_btn, themes.icon_btn)
                             with dpg.tooltip(self.collapse_btn):
                                 dpg.add_text("Hide Agent Chat")
+                        self.options_btn = dpg.add_image_button(
+                            themes.icons["options"],
+                            width=18,
+                            height=18,
+                            callback=self._toggle_options,
+                        )
+                        dpg.bind_item_theme(self.options_btn, themes.icon_btn)
+                        with dpg.tooltip(self.options_btn):
+                            dpg.add_text("Flip Between Chat & Settings")
                         clr_btn = dpg.add_button(
                             label="Clear",
                             callback=self._handle_clear,
                         )
                         dpg.bind_item_theme(clr_btn, themes.secondary_btn)
 
-            with dpg.group(horizontal=True):
-                dpg.add_text("Show:", color=PALETTE["muted"])
-                self.show_user_chk = dpg.add_checkbox(
-                    label="My msgs",
-                    default_value=True,
-                    callback=self.force_refresh,
-                )
-                self.show_sent_chk = dpg.add_checkbox(
-                    label="Sent to AI",
-                    default_value=True,
-                    callback=self.force_refresh,
-                )
-                self.show_prompts_chk = dpg.add_checkbox(
-                    label="Details",
-                    default_value=False,
-                    callback=self.force_refresh,
-                )
-
-            with dpg.group(horizontal=True):
-                dpg.add_text("Context:", color=PALETTE["muted"])
-                self.ctx_stmt = dpg.add_checkbox(label="Stmt", default_value=True)
-                self.ctx_samples = dpg.add_checkbox(label="Samples", default_value=True)
-                self.ctx_sols = dpg.add_checkbox(label="Sols", default_value=True)
-                self.ctx_scripts = dpg.add_checkbox(label="Scripts", default_value=True)
-
             dpg.add_separator()
-            self.feed = dpg.add_child_window(height=-108, border=False)
 
-            dpg.add_separator()
-            self.input_box = dpg.add_input_text(
-                multiline=True,
-                height=54,
-                width=-1,
-                hint="Ask AI about this problem, tests, or failing solutions...",
-            )
-            with dpg.group(horizontal=True):
-                self.send_btn = dpg.add_button(
-                    label="Send to AI",
-                    callback=self._handle_send,
+            # Front Face: Live Trace & Chat Feed + Prompt Input
+            with dpg.group(show=True) as self.chat_face:
+                self.feed = dpg.add_child_window(height=-108, border=False)
+
+                dpg.add_separator()
+                self.input_box = dpg.add_input_text(
+                    multiline=True,
+                    height=54,
+                    width=-1,
+                    hint="Ask AI about this problem, tests, or failing solutions...",
                 )
-                dpg.bind_item_theme(self.send_btn, themes.primary_btn)
-                self.msg_count_text = dpg.add_text("0 messages", color=PALETTE["muted"])
+                with dpg.group(horizontal=True):
+                    self.send_btn = dpg.add_button(
+                        label="Send to AI",
+                        callback=self._handle_send,
+                    )
+                    dpg.bind_item_theme(self.send_btn, themes.primary_btn)
+                    self.msg_count_text = dpg.add_text("0 messages", color=PALETTE["muted"])
+
+            # Back Face: Full Chat & Trace Settings Inside the Same Card
+            with dpg.child_window(
+                height=-1, border=False, show=False
+            ) as self.settings_face:
+                dpg.bind_item_theme(self.settings_face, themes.transparent_child)
+                with dpg.child_window(
+                    height=84, border=True, no_scrollbar=True, no_scroll_with_mouse=True
+                ) as self.options_hdr:
+                    dpg.bind_item_theme(self.options_hdr, themes.hero_card)
+                    oh = dpg.add_text(
+                        "Chat & Trace Preferences", color=PALETTE["text"]
+                    )
+                    if themes.heading_font is not None:
+                        dpg.bind_item_font(oh, themes.heading_font)
+                    dpg.add_text(
+                        "Changes apply live to the chat feed & AI context.",
+                        color=PALETTE["muted"],
+                        wrap=310,
+                    )
+
+                with dpg.child_window(
+                    height=180, border=True, no_scrollbar=True, no_scroll_with_mouse=True
+                ) as self.options_vis_card:
+                    dpg.bind_item_theme(self.options_vis_card, themes.card_child)
+                    vh = dpg.add_text("Trace & Message Visibility", color=PALETTE["teal"])
+                    if themes.heading_font is not None:
+                        dpg.bind_item_font(vh, themes.heading_font)
+                    self.show_user_chk = dpg.add_checkbox(
+                        label="Show My Messages (You)",
+                        default_value=True,
+                        callback=self.force_refresh,
+                    )
+                    self.show_sent_chk = dpg.add_checkbox(
+                        label="Show Sent to AI Prompts",
+                        default_value=True,
+                        callback=self.force_refresh,
+                    )
+                    self.show_prompts_chk = dpg.add_checkbox(
+                        label="Show Details & Thinking Traces",
+                        default_value=False,
+                        callback=self.force_refresh,
+                    )
+
+                with dpg.child_window(
+                    height=226, border=True, no_scrollbar=True, no_scroll_with_mouse=True
+                ) as self.options_ctx_card:
+                    dpg.bind_item_theme(self.options_ctx_card, themes.card_child)
+                    with dpg.table(
+                        header_row=False,
+                        policy=dpg.mvTable_SizingStretchProp,
+                        borders_innerH=False,
+                        borders_outerH=False,
+                        borders_innerV=False,
+                        borders_outerV=False,
+                    ):
+                        dpg.add_table_column(init_width_or_weight=1.0)
+                        dpg.add_table_column(width_fixed=True)
+                        with dpg.table_row():
+                            ch = dpg.add_text(
+                                "Attached AI Context", color=PALETTE["accent"]
+                            )
+                            if themes.heading_font is not None:
+                                dpg.bind_item_font(ch, themes.heading_font)
+                            sel_all_btn = dpg.add_button(
+                                label="All",
+                                callback=self._select_all_context,
+                            )
+                            dpg.bind_item_theme(sel_all_btn, themes.subtle_btn)
+
+                    self.ctx_stmt = dpg.add_checkbox(
+                        label="Problem Statement", default_value=True
+                    )
+                    self.ctx_samples = dpg.add_checkbox(
+                        label="Sample Input / Output Tests", default_value=True
+                    )
+                    self.ctx_sols = dpg.add_checkbox(
+                        label="Dumped CF Solutions", default_value=True
+                    )
+                    self.ctx_scripts = dpg.add_checkbox(
+                        label="Generator / Checker Scripts", default_value=True
+                    )
+
+                dpg.add_spacer(height=4)
+                with dpg.group(horizontal=True):
+                    rst_btn = dpg.add_button(
+                        label="Reset Defaults",
+                        callback=self._reset_options_defaults,
+                    )
+                    dpg.bind_item_theme(rst_btn, themes.secondary_btn)
+                    if on_clear is not None:
+                        clr_face_btn = dpg.add_button(
+                            label="Clear Feed",
+                            callback=self._handle_clear,
+                        )
+                        dpg.bind_item_theme(clr_face_btn, themes.secondary_btn)
+                dpg.add_spacer(height=4)
+                back_btn = dpg.add_button(
+                    label="Back to Chat",
+                    width=-1,
+                    callback=self._close_options,
+                )
+                dpg.bind_item_theme(back_btn, themes.primary_btn)
 
         self._last_flow: ProblemFlowState | None = None
 
     def apply_zoom(self, scale: float) -> None:
         self._zoom_scale = scale
         icon_px = max(16, round(18 * scale))
-        for btn in (self.dock_btn, self.collapse_btn):
+        for btn in (self.dock_btn, self.collapse_btn, self.options_btn):
             if btn is not None and dpg.does_item_exist(btn):
                 dpg.configure_item(btn, width=icon_px, height=icon_px)
+        dpg.configure_item(self.options_hdr, height=max(72, round(84 * scale)))
+        dpg.configure_item(self.options_vis_card, height=max(154, round(180 * scale)))
+        dpg.configure_item(self.options_ctx_card, height=max(192, round(226 * scale)))
         dpg.configure_item(self.feed, height=-max(90, round(108 * scale)))
         dpg.configure_item(self.input_box, height=max(44, round(54 * scale)))
         if self._last_flow is not None:
             self.render_flow(self._last_flow, force=True)
+
+    def _toggle_options(self) -> None:
+        self.toggle_options()
+
+    def _close_options(self) -> None:
+        self.toggle_options(False)
+
+    def _select_all_context(self) -> None:
+        for chk in (self.ctx_stmt, self.ctx_samples, self.ctx_sols, self.ctx_scripts):
+            dpg.set_value(chk, True)
+
+    def _reset_options_defaults(self) -> None:
+        dpg.set_value(self.show_user_chk, True)
+        dpg.set_value(self.show_sent_chk, True)
+        dpg.set_value(self.show_prompts_chk, False)
+        self._select_all_context()
+        self.force_refresh()
+
+    def toggle_options(self, force_open: bool | None = None) -> None:
+        self.options_open = (
+            bool(force_open) if force_open is not None else not self.options_open
+        )
+        dpg.configure_item(self.chat_face, show=not self.options_open)
+        dpg.configure_item(self.settings_face, show=self.options_open)
+        dpg.configure_item(
+            self.header_title,
+            default_value="Chat Settings" if self.options_open else "Agent Trace & Chat",
+        )
+        dpg.bind_item_theme(
+            self.options_btn,
+            self.themes.icon_btn_active if self.options_open else self.themes.icon_btn,
+        )
 
     def _handle_clear(self) -> None:
         self._expanded_indices.clear()
@@ -324,7 +452,8 @@ class AgentChatPanel:
 
         if visible_count == 0:
             dpg.add_text(
-                "No messages matching current filter.\nRun an AI step, ask a question below, or toggle Show filters above.",
+                "No messages matching current filter.\n"
+                "Run an AI step, ask a question below, or open Chat Settings (gear icon) above.",
                 parent=self.feed,
                 color=PALETTE["muted"],
                 wrap=335,

@@ -10,7 +10,10 @@ import dearpygui.dearpygui as dpg
 from ai_bridge.backends import list_backends
 from ai_bridge.models import (
     THINKING_LEVELS,
+    ApiKeyEntry,
     ModelProfile,
+    backend_requires_api_key,
+    backend_uses_api_key,
     infer_backend_for_model,
 )
 
@@ -85,12 +88,13 @@ _PROTOCOL_FILTERS: tuple[tuple[str, str], ...] = (
 
 _SUBTABS: tuple[tuple[SystemSubtab, str], ...] = (
     ("models", "AI Models & Protocols"),
+    ("credentials", "AI Credentials & Retries"),
     ("settings", "App, Rate-Limit & PC^2 Settings"),
 )
 
 
 class SystemView:
-    """Fourth workflow stage: configure AI models/protocols and app/PC^2 settings."""
+    """Fourth workflow stage: AI models, multi-key vault + retries, and app/PC^2 settings."""
 
     def __init__(
         self,
@@ -101,6 +105,8 @@ class SystemView:
         self.ctrl = controller
         self.themes = themes
         self._model_rows: list[int | str] = []
+        self._key_rows: list[int | str] = []
+        self._key_combo_map: dict[str, str] = {"Auto (First Key)": ""}
         self._node_chks: dict[str, int | str] = {}
         self._subtab_btns: dict[SystemSubtab, int | str] = {}
         self._subtab_panels: dict[SystemSubtab, int | str] = {}
@@ -114,6 +120,11 @@ class SystemView:
         self._models_sig: tuple[object, ...] = ()
         self._synced_output_dir: str = self.ctrl.serialize_output_dir()
         self._synced_pc2_dir: str = self.ctrl.config.pc2_dir
+        self._synced_retry_sig: tuple[int, int, float] = (
+            self.ctrl.config.ai_max_api_retries,
+            self.ctrl.config.ai_busy_retry_attempts,
+            float(self.ctrl.config.ai_busy_retry_initial_delay_s),
+        )
 
         with dpg.group(parent=parent) as self.root:
             # Top Modern Sub-Navigation Pill Strip
@@ -132,7 +143,7 @@ class SystemView:
                         self._subtab_btns[tab_key] = btn
                     dpg.add_spacer(width=20)
                     dpg.add_text(
-                        "Gemini Web runs zero-key via your Chrome tab; switch protocols anytime.",
+                        "Manage AI protocols, multi-key API vault + retry policies, and workspace / PC^2 settings.",
                         color=PALETTE["muted"],
                     )
 
@@ -256,11 +267,12 @@ class SystemView:
                             borders_innerH=True,
                             borders_outerH=True,
                         )
-                        dpg.add_table_column(parent=self.models_table, label="Status", init_width_or_weight=0.10)
-                        dpg.add_table_column(parent=self.models_table, label="Profile Name", init_width_or_weight=0.31)
-                        dpg.add_table_column(parent=self.models_table, label="Protocol", init_width_or_weight=0.14)
-                        dpg.add_table_column(parent=self.models_table, label="Model ID", init_width_or_weight=0.25)
-                        dpg.add_table_column(parent=self.models_table, label="Actions", init_width_or_weight=0.20)
+                        dpg.add_table_column(parent=self.models_table, label="Status", init_width_or_weight=0.08)
+                        dpg.add_table_column(parent=self.models_table, label="Profile Name", init_width_or_weight=0.22)
+                        dpg.add_table_column(parent=self.models_table, label="Protocol", init_width_or_weight=0.12)
+                        dpg.add_table_column(parent=self.models_table, label="Model ID", init_width_or_weight=0.19)
+                        dpg.add_table_column(parent=self.models_table, label="API Key", init_width_or_weight=0.14)
+                        dpg.add_table_column(parent=self.models_table, label="Actions", init_width_or_weight=0.25)
 
                     # Add / Edit Model Studio Card
                     with dpg.child_window(width=465, border=True) as self.form_card:
@@ -277,7 +289,7 @@ class SystemView:
                             )
                             dpg.bind_item_theme(rst_btn, themes.subtle_btn)
 
-                        # Section 1: Google Catalog Discovery
+                        # Google Catalog Discovery (compact single header + row)
                         dpg.add_text("Google Live Catalog Import", color=PALETTE["teal"])
                         with dpg.group(horizontal=True):
                             self.catalog_combo = dpg.add_combo(
@@ -295,7 +307,6 @@ class SystemView:
                             )
                             dpg.bind_item_theme(load_btn, themes.secondary_btn)
 
-                        dpg.add_separator()
                         dpg.add_text("Profile Identity & Protocol", color=PALETTE["accent"])
                         backend_names = [b.name for b in list_backends()]
                         with dpg.table(
@@ -349,35 +360,71 @@ class SystemView:
                                         default_value="", hint="e.g. v1beta", width=-1
                                     )
 
-                        dpg.add_separator()
-                        dpg.add_text("Endpoint & Credentials (Optional)", color=PALETTE["muted"])
-                        with dpg.table(
-                            header_row=False,
-                            policy=dpg.mvTable_SizingStretchSame,
-                            borders_innerH=False,
-                            borders_outerH=False,
-                            borders_innerV=False,
-                            borders_outerV=False,
-                        ):
-                            dpg.add_table_column()
-                            dpg.add_table_column()
-                            with dpg.table_row():
-                                with dpg.group():
-                                    dpg.add_text("Base URL (OpenAI)", color=PALETTE["muted"])
-                                    self.form_base_url = dpg.add_input_text(
-                                        default_value="", hint="https://api.openai.com/v1", width=-1
+                        with dpg.group(show=False) as self.form_endpoint_section:
+                            dpg.add_separator()
+                            dpg.add_text("Custom Endpoint", color=PALETTE["muted"])
+                            dpg.add_text("Base URL (OpenAI)", color=PALETTE["muted"])
+                            self.form_base_url = dpg.add_input_text(
+                                default_value="", hint="https://api.openai.com/v1", width=-1
+                            )
+
+                        with dpg.group(show=False) as self.form_api_section:
+                            dpg.add_separator()
+                            with dpg.table(
+                                header_row=False,
+                                policy=dpg.mvTable_SizingStretchProp,
+                                borders_innerH=False,
+                                borders_outerH=False,
+                                borders_innerV=False,
+                                borders_outerV=False,
+                            ):
+                                dpg.add_table_column(init_width_or_weight=1.0)
+                                dpg.add_table_column(width_fixed=True)
+                                with dpg.table_row():
+                                    dpg.add_text(
+                                        "API Credentials (Auto = #1 First Key)",
+                                        color=PALETTE["accent"],
                                     )
-                                with dpg.group():
-                                    dpg.add_text("Profile API Key", color=PALETTE["muted"])
-                                    with dpg.group(horizontal=True):
-                                        self.form_api_key = dpg.add_input_text(
-                                            default_value="", password=True, width=-72
+                                    mk_btn = dpg.add_button(
+                                        label="Manage Keys ->",
+                                        callback=self._open_credentials_subtab,
+                                    )
+                                    dpg.bind_item_theme(mk_btn, themes.subtle_btn)
+
+                            with dpg.table(
+                                header_row=False,
+                                policy=dpg.mvTable_SizingStretchSame,
+                                borders_innerH=False,
+                                borders_outerH=False,
+                                borders_innerV=False,
+                                borders_outerV=False,
+                            ):
+                                dpg.add_table_column()
+                                dpg.add_table_column()
+                                with dpg.table_row():
+                                    with dpg.group():
+                                        dpg.add_text("Assigned Key", color=PALETTE["muted"])
+                                        self.form_api_key_combo = dpg.add_combo(
+                                            items=["Auto (First Key)"],
+                                            default_value="Auto (First Key)",
+                                            width=-1,
                                         )
-                                        dpg.add_checkbox(
-                                            label="Show",
-                                            default_value=False,
-                                            callback=self._on_toggle_profile_key_vis,
+                                    with dpg.group():
+                                        dpg.add_text(
+                                            "Inline Override (Opt)", color=PALETTE["muted"]
                                         )
+                                        with dpg.group(horizontal=True):
+                                            self.form_api_key = dpg.add_input_text(
+                                                default_value="",
+                                                hint="Optional key",
+                                                password=True,
+                                                width=-74,
+                                            )
+                                            dpg.add_checkbox(
+                                                label="Show",
+                                                default_value=False,
+                                                callback=self._on_toggle_profile_key_vis,
+                                            )
 
                         with dpg.group(horizontal=True):
                             sa_btn = dpg.add_button(
@@ -396,8 +443,339 @@ class SystemView:
                             )
                             dpg.bind_item_theme(tst_btn, themes.success_btn)
 
+                        self._sync_api_key_combo_items()
+                        self._sync_form_visibility()
+
             # ════════════════════════════════════════════════════════════════
-            # Subpage B: Application, Anti-Block Rate-Limit & PC^2 Settings
+            # Subpage B: AI Credentials Vault & Retries
+            # ════════════════════════════════════════════════════════════════
+            with dpg.group(show=False) as cred_panel:
+                self._subtab_panels["credentials"] = cred_panel
+
+                # Header Action Strip
+                with dpg.child_window(
+                    height=52, border=True, no_scrollbar=True, no_scroll_with_mouse=True
+                ) as self.cred_hdr:
+                    dpg.bind_item_theme(self.cred_hdr, themes.card_child)
+                    with dpg.table(
+                        header_row=False,
+                        policy=dpg.mvTable_SizingStretchProp,
+                        borders_innerH=False,
+                        borders_outerH=False,
+                        borders_innerV=False,
+                        borders_outerV=False,
+                    ):
+                        dpg.add_table_column(init_width_or_weight=1.0)
+                        dpg.add_table_column(width_fixed=True)
+                        with dpg.table_row():
+                            with dpg.group(horizontal=True):
+                                ch = dpg.add_text(
+                                    "AI Credentials Vault & Retry Policy",
+                                    color=PALETTE["text"],
+                                )
+                                if themes.heading_font is not None:
+                                    dpg.bind_item_font(ch, themes.heading_font)
+                                dpg.add_spacer(width=12)
+                                self.cred_status = dpg.add_text(
+                                    "Manage multiple API keys and retry pacing",
+                                    color=PALETTE["muted"],
+                                )
+                            with dpg.group(horizontal=True):
+                                cm_btn = dpg.add_button(
+                                    label="Manage Models ->",
+                                    callback=self._open_models_subtab,
+                                )
+                                dpg.bind_item_theme(cm_btn, themes.subtle_btn)
+                                sr_hdr_btn = dpg.add_button(
+                                    label="Save Retry Policy",
+                                    callback=self._save_retry_policy_from_inputs,
+                                )
+                                dpg.bind_item_theme(sr_hdr_btn, themes.primary_btn)
+
+                # Active Model Showcase Box (shared status summary & quick Test Chat)
+                with dpg.child_window(
+                    height=84,
+                    border=True,
+                    no_scrollbar=True,
+                    no_scroll_with_mouse=True,
+                ) as self.settings_active_box:
+                    dpg.bind_item_theme(self.settings_active_box, themes.hero_card)
+                    with dpg.table(
+                        header_row=False,
+                        policy=dpg.mvTable_SizingStretchProp,
+                        borders_innerH=False,
+                        borders_outerH=False,
+                        borders_innerV=False,
+                        borders_outerV=False,
+                    ):
+                        dpg.add_table_column(init_width_or_weight=1.0)
+                        dpg.add_table_column(width_fixed=True)
+                        with dpg.table_row():
+                            with dpg.group():
+                                with dpg.group(horizontal=True):
+                                    s_badge = dpg.add_text(
+                                        "ACTIVE MODEL",
+                                        color=PALETTE["accent"],
+                                    )
+                                    if themes.small_font is not None:
+                                        dpg.bind_item_font(s_badge, themes.small_font)
+                                    dpg.add_text("|", color=PALETTE["border"])
+                                    self.settings_active_name_txt = dpg.add_text(
+                                        "Gemini Web (Browser Tab)",
+                                        color=PALETTE["text"],
+                                    )
+                                    if themes.heading_font is not None:
+                                        dpg.bind_item_font(
+                                            self.settings_active_name_txt,
+                                            themes.heading_font,
+                                        )
+                                    dpg.add_spacer(width=6)
+                                    self.settings_active_status_txt = dpg.add_text(
+                                        "READY",
+                                        color=PALETTE["success"],
+                                    )
+                                    if themes.small_font is not None:
+                                        dpg.bind_item_font(
+                                            self.settings_active_status_txt,
+                                            themes.small_font,
+                                        )
+
+                                with dpg.group(horizontal=True):
+                                    dpg.add_text("ID:", color=PALETTE["subtle"])
+                                    self.settings_active_model_txt = dpg.add_text(
+                                        "gemini-web",
+                                        color=PALETTE["text"],
+                                    )
+                                    if themes.mono_font is not None:
+                                        dpg.bind_item_font(
+                                            self.settings_active_model_txt,
+                                            themes.mono_font,
+                                        )
+                                    dpg.add_text("|", color=PALETTE["border"])
+                                    dpg.add_text("Protocol:", color=PALETTE["subtle"])
+                                    self.settings_active_proto_txt = dpg.add_text(
+                                        "Gemini Web",
+                                        color=PALETTE["teal"],
+                                    )
+                                    dpg.add_text("|", color=PALETTE["border"])
+                                    self.settings_active_route_txt = dpg.add_text(
+                                        "Zero-key Chrome session",
+                                        color=PALETTE["muted"],
+                                    )
+
+                            test_set_btn = dpg.add_button(
+                                label="Test Chat",
+                                callback=self._test_active_model,
+                            )
+                            dpg.bind_item_theme(test_set_btn, themes.success_btn)
+
+                # Two-Pane Vault (Left) + Key Editor & Retry Policy (Right)
+                with dpg.group(horizontal=True):
+                    # Left Pane: Saved API Keys Vault
+                    with dpg.child_window(
+                        width=-475, border=True
+                    ) as self.cred_vault_card:
+                        dpg.bind_item_theme(self.cred_vault_card, themes.card_child)
+                        vh = dpg.add_text(
+                            "API Key Vault (#1 = Auto Default Key)",
+                            color=PALETTE["accent"],
+                        )
+                        if themes.heading_font is not None:
+                            dpg.bind_item_font(vh, themes.heading_font)
+                        dpg.add_text(
+                            "Add multiple API keys. Models set to 'Auto (First Key)' use #1 (matching provider), "
+                            "or choose a specific key per model in AI Models.",
+                            color=PALETTE["muted"],
+                            wrap=620,
+                        )
+                        dpg.add_spacer(height=4)
+
+                        self.api_keys_table = dpg.add_table(
+                            header_row=True,
+                            resizable=True,
+                            scrollY=True,
+                            policy=dpg.mvTable_SizingStretchProp,
+                            borders_innerH=True,
+                            borders_outerH=True,
+                        )
+                        dpg.add_table_column(
+                            parent=self.api_keys_table, label="Priority", init_width_or_weight=0.14
+                        )
+                        dpg.add_table_column(
+                            parent=self.api_keys_table, label="Key Name", init_width_or_weight=0.27
+                        )
+                        dpg.add_table_column(
+                            parent=self.api_keys_table, label="Provider", init_width_or_weight=0.13
+                        )
+                        dpg.add_table_column(
+                            parent=self.api_keys_table, label="API Key", init_width_or_weight=0.22
+                        )
+                        dpg.add_table_column(
+                            parent=self.api_keys_table, label="Actions", init_width_or_weight=0.24
+                        )
+
+                    # Right Column: Key Editor + Retry Policy
+                    with dpg.group():
+                        with dpg.child_window(
+                            width=465, height=280, border=True
+                        ) as self.cred_form_card:
+                            dpg.bind_item_theme(self.cred_form_card, themes.card_child)
+                            with dpg.group(horizontal=True):
+                                kfh = dpg.add_text(
+                                    "Add / Edit API Key", color=PALETTE["text"]
+                                )
+                                if themes.heading_font is not None:
+                                    dpg.bind_item_font(kfh, themes.heading_font)
+                                dpg.add_spacer(width=12)
+                                krst_btn = dpg.add_button(
+                                    label="New / Reset",
+                                    callback=self._reset_key_form,
+                                )
+                                dpg.bind_item_theme(krst_btn, themes.subtle_btn)
+
+                            with dpg.table(
+                                header_row=False,
+                                policy=dpg.mvTable_SizingStretchSame,
+                                borders_innerH=False,
+                                borders_outerH=False,
+                                borders_innerV=False,
+                                borders_outerV=False,
+                            ):
+                                dpg.add_table_column()
+                                dpg.add_table_column()
+                                with dpg.table_row():
+                                    with dpg.group():
+                                        dpg.add_text("Key Label", color=PALETTE["muted"])
+                                        self.key_form_name = dpg.add_input_text(
+                                            default_value="",
+                                            hint="e.g. Primary Gemini",
+                                            width=-1,
+                                        )
+                                    with dpg.group():
+                                        dpg.add_text("Provider", color=PALETTE["muted"])
+                                        self.key_form_provider = dpg.add_combo(
+                                            items=["gemini", "openai", "all"],
+                                            default_value="gemini",
+                                            width=-1,
+                                        )
+                                with dpg.table_row():
+                                    with dpg.group():
+                                        dpg.add_text(
+                                            "Key ID (Opt)", color=PALETTE["muted"]
+                                        )
+                                        self.key_form_id = dpg.add_input_text(
+                                            default_value="",
+                                            hint="(auto slug)",
+                                            width=-1,
+                                        )
+                                    with dpg.group():
+                                        dpg.add_text(
+                                            "API Key Secret", color=PALETTE["muted"]
+                                        )
+                                        with dpg.group(horizontal=True):
+                                            self.key_form_secret = dpg.add_input_text(
+                                                default_value="",
+                                                hint="AIza... / sk-...",
+                                                password=True,
+                                                width=-74,
+                                            )
+                                            dpg.add_checkbox(
+                                                label="Show",
+                                                default_value=False,
+                                                callback=self._on_toggle_key_form_vis,
+                                            )
+
+                            with dpg.group(horizontal=True):
+                                sk_btn = dpg.add_button(
+                                    label="Save Key",
+                                    callback=self._on_save_api_key,
+                                )
+                                dpg.bind_item_theme(sk_btn, themes.primary_btn)
+                                sk1_btn = dpg.add_button(
+                                    label="Save as #1 First",
+                                    callback=self._on_save_api_key_first,
+                                )
+                                dpg.bind_item_theme(sk1_btn, themes.success_btn)
+                                self.key_form_make_first = dpg.add_checkbox(
+                                    label="Make #1 First",
+                                    default_value=False,
+                                )
+
+                            self.key_form_feedback = dpg.add_text(
+                                "Antigravity SDK, Gemini Live & Interactions require a key.",
+                                color=PALETTE["muted"],
+                                wrap=430,
+                            )
+
+                        with dpg.child_window(
+                            width=465, border=True
+                        ) as self.cred_retry_card:
+                            dpg.bind_item_theme(self.cred_retry_card, themes.card_child)
+                            with dpg.group(horizontal=True):
+                                rh = dpg.add_text(
+                                    "AI Retry & Busy Backoff",
+                                    color=PALETTE["blue"],
+                                )
+                                if themes.heading_font is not None:
+                                    dpg.bind_item_font(rh, themes.heading_font)
+                                dpg.add_spacer(width=8)
+                                sr_btn = dpg.add_button(
+                                    label="Save Retry Policy",
+                                    callback=self._save_retry_policy_from_inputs,
+                                )
+                                dpg.bind_item_theme(sr_btn, themes.primary_btn)
+                            dpg.add_text(
+                                "Attempts & initial backoff when backends return 429 or busy.",
+                                color=PALETTE["muted"],
+                            )
+                            with dpg.table(
+                                header_row=False,
+                                policy=dpg.mvTable_SizingStretchSame,
+                                borders_innerH=False,
+                                borders_outerH=False,
+                                borders_innerV=False,
+                                borders_outerV=False,
+                            ):
+                                dpg.add_table_column()
+                                dpg.add_table_column()
+                                dpg.add_table_column()
+                                with dpg.table_row():
+                                    with dpg.group():
+                                        dpg.add_text(
+                                            "Max API Retries", color=PALETTE["muted"]
+                                        )
+                                        self.cfg_api_retries = dpg.add_input_int(
+                                            default_value=self.ctrl.config.ai_max_api_retries,
+                                            min_value=0,
+                                            step=0,
+                                            width=-1,
+                                        )
+                                    with dpg.group():
+                                        dpg.add_text(
+                                            "Busy Attempts", color=PALETTE["muted"]
+                                        )
+                                        self.cfg_busy_attempts = dpg.add_input_int(
+                                            default_value=self.ctrl.config.ai_busy_retry_attempts,
+                                            min_value=1,
+                                            step=0,
+                                            width=-1,
+                                        )
+                                    with dpg.group():
+                                        dpg.add_text(
+                                            "Busy Delay (s)", color=PALETTE["muted"]
+                                        )
+                                        self.cfg_busy_delay = dpg.add_input_float(
+                                            default_value=self.ctrl.config.ai_busy_retry_initial_delay_s,
+                                            min_value=0.5,
+                                            step=0.0,
+                                            format="%.1f",
+                                            width=-1,
+                                        )
+
+                            dpg.add_spacer(height=2)
+
+            # ════════════════════════════════════════════════════════════════
+            # Subpage C: Application, Anti-Block Rate-Limit & PC^2 Settings
             # ════════════════════════════════════════════════════════════════
             with dpg.group(show=False) as settings_panel:
                 self._subtab_panels["settings"] = settings_panel
@@ -431,6 +809,11 @@ class SystemView:
                                     "Synced with config.json", color=PALETTE["muted"]
                                 )
                             with dpg.group(horizontal=True):
+                                cred_link_btn = dpg.add_button(
+                                    label="AI Credentials ->",
+                                    callback=self._open_credentials_subtab,
+                                )
+                                dpg.bind_item_theme(cred_link_btn, themes.subtle_btn)
                                 save_all_btn = dpg.add_button(
                                     label="Save All Settings to config.json",
                                     callback=self.save_settings_from_inputs,
@@ -441,9 +824,9 @@ class SystemView:
                 with dpg.child_window(border=False) as set_scroll:
                     dpg.bind_item_theme(set_scroll, themes.transparent_child)
 
-                    # Full-Width Top Card: Workspace Directory & Dump Files
+                    # Full-Width Top Card: Workspace Directory
                     with dpg.child_window(
-                        height=154,
+                        height=102,
                         border=True,
                         no_scrollbar=True,
                         no_scroll_with_mouse=True,
@@ -451,14 +834,14 @@ class SystemView:
                         dpg.bind_item_theme(self.c_ws, themes.card_child)
                         with dpg.group(horizontal=True):
                             wsh = dpg.add_text(
-                                "Workspace Directory & Dump Files",
+                                "Workspace Directory",
                                 color=PALETTE["teal"],
                             )
                             if themes.heading_font is not None:
                                 dpg.bind_item_font(wsh, themes.heading_font)
                             dpg.add_spacer(width=14)
                             dpg.add_text(
-                                "Folder for downloaded contests and saved file / cache options.",
+                                "Folder for downloaded contests and generated problem files.",
                                 color=PALETTE["muted"],
                             )
 
@@ -497,55 +880,6 @@ class SystemView:
                                         open_out_btn, themes.secondary_btn
                                     )
 
-                        dpg.add_separator()
-                        with dpg.table(
-                            header_row=False,
-                            policy=dpg.mvTable_SizingStretchSame,
-                            borders_innerH=False,
-                            borders_outerH=False,
-                            borders_innerV=False,
-                            borders_outerV=False,
-                        ):
-                            for _ in range(6):
-                                dpg.add_table_column()
-                            with dpg.table_row():
-                                self.opt_html = dpg.add_checkbox(
-                                    label="HTML",
-                                    default_value=self.ctrl.config.save_html,
-                                    user_data="save_html",
-                                    callback=self._on_opt_changed,
-                                )
-                                self.opt_md = dpg.add_checkbox(
-                                    label="Markdown",
-                                    default_value=self.ctrl.config.save_markdown,
-                                    user_data="save_markdown",
-                                    callback=self._on_opt_changed,
-                                )
-                                self.opt_samples = dpg.add_checkbox(
-                                    label="Samples",
-                                    default_value=self.ctrl.config.save_samples,
-                                    user_data="save_samples",
-                                    callback=self._on_opt_changed,
-                                )
-                                self.opt_attach = dpg.add_checkbox(
-                                    label="Attachments",
-                                    default_value=self.ctrl.config.download_attachments,
-                                    user_data="download_attachments",
-                                    callback=self._on_opt_changed,
-                                )
-                                self.opt_img = dpg.add_checkbox(
-                                    label="Images",
-                                    default_value=self.ctrl.config.download_images,
-                                    user_data="download_images",
-                                    callback=self._on_opt_changed,
-                                )
-                                self.opt_cache = dpg.add_checkbox(
-                                    label="Step Cache",
-                                    default_value=self.ctrl.config.use_cache,
-                                    user_data="use_cache",
-                                    callback=self._on_opt_changed,
-                                )
-
                     with dpg.table(
                         header_row=False,
                         policy=dpg.mvTable_SizingStretchSame,
@@ -557,394 +891,158 @@ class SystemView:
                         dpg.add_table_column()
                         dpg.add_table_column()
                         with dpg.table_row():
-                            # LEFT COLUMN CARDS
-                            with dpg.group():
-                                # Card 1: AI Credentials, Active Model Summary & Retry Policy
-                                with dpg.child_window(
-                                    height=386, border=True
-                                ) as self.c_ai:
-                                    c_ai = self.c_ai
-                                    dpg.bind_item_theme(c_ai, themes.card_child)
-                                    with dpg.table(
-                                        header_row=False,
-                                        policy=dpg.mvTable_SizingStretchProp,
-                                        borders_innerH=False,
-                                        borders_outerH=False,
-                                        borders_innerV=False,
-                                        borders_outerV=False,
-                                    ):
-                                        dpg.add_table_column(init_width_or_weight=1.0)
-                                        dpg.add_table_column(width_fixed=True)
-                                        with dpg.table_row():
-                                            h1 = dpg.add_text(
-                                                "AI Credentials & Retry Policy",
-                                                color=PALETTE["accent"],
+                            # LEFT CARD: Codeforces Solutions Dumper & Anti-Block Rate Limit
+                            with dpg.child_window(
+                                height=256, border=True
+                            ) as self.c_cf:
+                                dpg.bind_item_theme(self.c_cf, themes.card_child)
+                                h2 = dpg.add_text(
+                                    "Codeforces Solutions & Anti-Block Pacing",
+                                    color=PALETTE["teal"],
+                                )
+                                if themes.heading_font is not None:
+                                    dpg.bind_item_font(h2, themes.heading_font)
+                                dpg.add_text(
+                                    "Quota per verdict and request delay between CF fetches to prevent IP throttling.",
+                                    color=PALETTE["muted"],
+                                    wrap=520,
+                                )
+
+                                with dpg.table(
+                                    header_row=False,
+                                    policy=dpg.mvTable_SizingStretchSame,
+                                    borders_innerH=False,
+                                    borders_outerH=False,
+                                    borders_innerV=False,
+                                    borders_outerV=False,
+                                ):
+                                    for _ in range(5):
+                                        dpg.add_table_column()
+                                    with dpg.table_row():
+                                        with dpg.group():
+                                            dpg.add_text("AC Count", color=PALETTE["muted"])
+                                            self.cfg_ac = dpg.add_input_int(
+                                                default_value=self.ctrl.config.solutions_ac_count,
+                                                min_value=0,
+                                                step=0,
+                                                width=-1,
                                             )
-                                            if themes.heading_font is not None:
-                                                dpg.bind_item_font(
-                                                    h1, themes.heading_font
-                                                )
-                                            m_btn = dpg.add_button(
-                                                label="Manage Models ->",
-                                                callback=self._open_models_subtab,
+                                        with dpg.group():
+                                            dpg.add_text("WA Count", color=PALETTE["muted"])
+                                            self.cfg_wa = dpg.add_input_int(
+                                                default_value=self.ctrl.config.solutions_wa_count,
+                                                min_value=0,
+                                                step=0,
+                                                width=-1,
                                             )
-                                            dpg.bind_item_theme(
-                                                m_btn, themes.subtle_btn
+                                        with dpg.group():
+                                            dpg.add_text("TLE Count", color=PALETTE["muted"])
+                                            self.cfg_tle = dpg.add_input_int(
+                                                default_value=self.ctrl.config.solutions_tle_count,
+                                                min_value=0,
+                                                step=0,
+                                                width=-1,
+                                            )
+                                        with dpg.group():
+                                            dpg.add_text("RE Count", color=PALETTE["muted"])
+                                            self.cfg_re = dpg.add_input_int(
+                                                default_value=self.ctrl.config.solutions_re_count,
+                                                min_value=0,
+                                                step=0,
+                                                width=-1,
+                                            )
+                                        with dpg.group():
+                                            dpg.add_text("Delay (s)", color=PALETTE["teal"])
+                                            self.cfg_req_delay = dpg.add_input_float(
+                                                default_value=self.ctrl.config.solutions_request_delay_s,
+                                                min_value=0.0,
+                                                step=0.0,
+                                                format="%.2f",
+                                                width=-1,
                                             )
 
-                                    # Styled Active Model Showcase Box inside Settings
-                                    with dpg.child_window(
-                                        height=84,
-                                        border=True,
-                                        no_scrollbar=True,
-                                        no_scroll_with_mouse=True,
-                                    ) as self.settings_active_box:
-                                        dpg.bind_item_theme(
-                                            self.settings_active_box, themes.hero_card
+                                dpg.add_text(
+                                    "Language Filter (comma-separated, e.g. cpp,py — blank = all)",
+                                    color=PALETTE["muted"],
+                                )
+                                self.cfg_langs = dpg.add_input_text(
+                                    default_value=self.ctrl.config.solution_languages,
+                                    width=-1,
+                                )
+
+                            # RIGHT CARD: PC^2 Judge Engine & Repair Bounds
+                            with dpg.child_window(
+                                height=256, border=True
+                            ) as self.c_pc2:
+                                dpg.bind_item_theme(self.c_pc2, themes.card_child)
+                                h4 = dpg.add_text(
+                                    "PC^2 Judge Engine & Auto-Repair",
+                                    color=PALETTE["accent"],
+                                )
+                                if themes.heading_font is not None:
+                                    dpg.bind_item_font(h4, themes.heading_font)
+                                dpg.add_text(
+                                    "Installation path for PC^2 CLI and verification bounds during AI generator repair.",
+                                    color=PALETTE["muted"],
+                                    wrap=520,
+                                )
+                                dpg.add_text("PC^2 Directory", color=PALETTE["muted"])
+                                with dpg.table(
+                                    header_row=False,
+                                    policy=dpg.mvTable_SizingStretchProp,
+                                    borders_innerH=False,
+                                    borders_outerH=False,
+                                    borders_innerV=False,
+                                    borders_outerV=False,
+                                ):
+                                    dpg.add_table_column(init_width_or_weight=1.0)
+                                    dpg.add_table_column(width_fixed=True)
+                                    with dpg.table_row():
+                                        self.cfg_pc2_dir = dpg.add_input_text(
+                                            default_value=self.ctrl.config.pc2_dir,
+                                            width=-1,
                                         )
-                                        with dpg.table(
-                                            header_row=False,
-                                            policy=dpg.mvTable_SizingStretchProp,
-                                            borders_innerH=False,
-                                            borders_outerH=False,
-                                            borders_innerV=False,
-                                            borders_outerV=False,
-                                        ):
-                                            dpg.add_table_column(init_width_or_weight=1.0)
-                                            dpg.add_table_column(width_fixed=True)
-                                            with dpg.table_row():
-                                                with dpg.group():
-                                                    with dpg.group(horizontal=True):
-                                                        s_badge = dpg.add_text(
-                                                            "ACTIVE MODEL",
-                                                            color=PALETTE["accent"],
-                                                        )
-                                                        if themes.small_font is not None:
-                                                            dpg.bind_item_font(
-                                                                s_badge, themes.small_font
-                                                            )
-                                                        dpg.add_text("|", color=PALETTE["border"])
-                                                        self.settings_active_name_txt = dpg.add_text(
-                                                            "Gemini Web (Browser Tab)",
-                                                            color=PALETTE["text"],
-                                                        )
-                                                        if themes.heading_font is not None:
-                                                            dpg.bind_item_font(
-                                                                self.settings_active_name_txt,
-                                                                themes.heading_font,
-                                                            )
-                                                        dpg.add_spacer(width=6)
-                                                        self.settings_active_status_txt = dpg.add_text(
-                                                            "READY",
-                                                            color=PALETTE["success"],
-                                                        )
-                                                        if themes.small_font is not None:
-                                                            dpg.bind_item_font(
-                                                                self.settings_active_status_txt,
-                                                                themes.small_font,
-                                                            )
+                                        open_pc2_btn = dpg.add_button(
+                                            label="Open Dir",
+                                            callback=self._open_pc2_dir,
+                                        )
+                                        dpg.bind_item_theme(
+                                            open_pc2_btn, themes.secondary_btn
+                                        )
 
-                                                    with dpg.group(horizontal=True):
-                                                        dpg.add_text("ID:", color=PALETTE["subtle"])
-                                                        self.settings_active_model_txt = dpg.add_text(
-                                                            "gemini-web",
-                                                            color=PALETTE["text"],
-                                                        )
-                                                        if themes.mono_font is not None:
-                                                            dpg.bind_item_font(
-                                                                self.settings_active_model_txt,
-                                                                themes.mono_font,
-                                                            )
-                                                        dpg.add_text("|", color=PALETTE["border"])
-                                                        dpg.add_text("Protocol:", color=PALETTE["subtle"])
-                                                        self.settings_active_proto_txt = dpg.add_text(
-                                                            "Gemini Web",
-                                                            color=PALETTE["teal"],
-                                                        )
-                                                        dpg.add_text("|", color=PALETTE["border"])
-                                                        self.settings_active_route_txt = dpg.add_text(
-                                                            "Zero-key Chrome session",
-                                                            color=PALETTE["muted"],
-                                                        )
-
-                                                test_set_btn = dpg.add_button(
-                                                    label="Test Chat",
-                                                    callback=self._test_active_model,
-                                                )
-                                                dpg.bind_item_theme(
-                                                    test_set_btn, themes.success_btn
-                                                )
-
-                                    dpg.add_text(
-                                        "Global Gemini API key (unused for Gemini Web / Antigravity) and retry backoff.",
-                                        color=PALETTE["muted"],
-                                    )
-                                    dpg.add_text("Global Gemini API Key", color=PALETTE["muted"])
-                                    with dpg.table(
-                                        header_row=False,
-                                        policy=dpg.mvTable_SizingStretchProp,
-                                        borders_innerH=False,
-                                        borders_outerH=False,
-                                        borders_innerV=False,
-                                        borders_outerV=False,
-                                    ):
-                                        dpg.add_table_column(init_width_or_weight=1.0)
-                                        dpg.add_table_column(width_fixed=True)
-                                        with dpg.table_row():
-                                            self.cfg_api_key = dpg.add_input_text(
-                                                default_value=self.ctrl.config.gemini_api_key,
-                                                password=True,
+                                with dpg.table(
+                                    header_row=False,
+                                    policy=dpg.mvTable_SizingStretchSame,
+                                    borders_innerH=False,
+                                    borders_outerH=False,
+                                    borders_innerV=False,
+                                    borders_outerV=False,
+                                ):
+                                    dpg.add_table_column()
+                                    dpg.add_table_column()
+                                    with dpg.table_row():
+                                        with dpg.group():
+                                            dpg.add_text("Max AC Verify (1-4)", color=PALETTE["muted"])
+                                            self.cfg_max_ac = dpg.add_input_int(
+                                                default_value=self.ctrl.config.max_ac_for_verify,
+                                                min_value=1,
+                                                max_value=4,
+                                                step=0,
                                                 width=-1,
                                             )
-                                            dpg.add_checkbox(
-                                                label="Show",
-                                                default_value=False,
-                                                callback=self._on_toggle_global_key_vis,
-                                            )
-
-                                    with dpg.table(
-                                        header_row=False,
-                                        policy=dpg.mvTable_SizingStretchSame,
-                                        borders_innerH=False,
-                                        borders_outerH=False,
-                                        borders_innerV=False,
-                                        borders_outerV=False,
-                                    ):
-                                        dpg.add_table_column()
-                                        dpg.add_table_column()
-                                        dpg.add_table_column()
-                                        with dpg.table_row():
-                                            with dpg.group():
-                                                dpg.add_text("Max API Retries", color=PALETTE["muted"])
-                                                self.cfg_api_retries = dpg.add_input_int(
-                                                    default_value=self.ctrl.config.ai_max_api_retries,
-                                                    min_value=0,
-                                                    step=0,
-                                                    width=-1,
-                                                )
-                                            with dpg.group():
-                                                dpg.add_text("Busy Attempts", color=PALETTE["muted"])
-                                                self.cfg_busy_attempts = dpg.add_input_int(
-                                                    default_value=self.ctrl.config.ai_busy_retry_attempts,
-                                                    min_value=1,
-                                                    step=0,
-                                                    width=-1,
-                                                )
-                                            with dpg.group():
-                                                dpg.add_text("Busy Delay (s)", color=PALETTE["muted"])
-                                                self.cfg_busy_delay = dpg.add_input_float(
-                                                    default_value=self.ctrl.config.ai_busy_retry_initial_delay_s,
-                                                    min_value=0.5,
-                                                    step=0.0,
-                                                    format="%.1f",
-                                                    width=-1,
-                                                )
-
-                                # Card 2: Codeforces Solutions Dumper & Anti-Block Rate Limit
-                                with dpg.child_window(
-                                    height=276, border=True
-                                ) as self.c_cf:
-                                    c_cf = self.c_cf
-                                    dpg.bind_item_theme(c_cf, themes.card_child)
-                                    h2 = dpg.add_text(
-                                        "Codeforces Solutions & Anti-Block Pacing",
-                                        color=PALETTE["teal"],
-                                    )
-                                    if themes.heading_font is not None:
-                                        dpg.bind_item_font(h2, themes.heading_font)
-                                    dpg.add_text(
-                                        "Quota per verdict and request delay between CF fetches to prevent IP throttling.",
-                                        color=PALETTE["muted"],
-                                    )
-
-                                    with dpg.table(
-                                        header_row=False,
-                                        policy=dpg.mvTable_SizingStretchSame,
-                                        borders_innerH=False,
-                                        borders_outerH=False,
-                                        borders_innerV=False,
-                                        borders_outerV=False,
-                                    ):
-                                        for _ in range(5):
-                                            dpg.add_table_column()
-                                        with dpg.table_row():
-                                            with dpg.group():
-                                                dpg.add_text("AC Count", color=PALETTE["muted"])
-                                                self.cfg_ac = dpg.add_input_int(
-                                                    default_value=self.ctrl.config.solutions_ac_count,
-                                                    min_value=0,
-                                                    step=0,
-                                                    width=-1,
-                                                )
-                                            with dpg.group():
-                                                dpg.add_text("WA Count", color=PALETTE["muted"])
-                                                self.cfg_wa = dpg.add_input_int(
-                                                    default_value=self.ctrl.config.solutions_wa_count,
-                                                    min_value=0,
-                                                    step=0,
-                                                    width=-1,
-                                                )
-                                            with dpg.group():
-                                                dpg.add_text("TLE Count", color=PALETTE["muted"])
-                                                self.cfg_tle = dpg.add_input_int(
-                                                    default_value=self.ctrl.config.solutions_tle_count,
-                                                    min_value=0,
-                                                    step=0,
-                                                    width=-1,
-                                                )
-                                            with dpg.group():
-                                                dpg.add_text("RE Count", color=PALETTE["muted"])
-                                                self.cfg_re = dpg.add_input_int(
-                                                    default_value=self.ctrl.config.solutions_re_count,
-                                                    min_value=0,
-                                                    step=0,
-                                                    width=-1,
-                                                )
-                                            with dpg.group():
-                                                dpg.add_text("Delay (s)", color=PALETTE["teal"])
-                                                self.cfg_req_delay = dpg.add_input_float(
-                                                    default_value=self.ctrl.config.solutions_request_delay_s,
-                                                    min_value=0.0,
-                                                    step=0.0,
-                                                    format="%.2f",
-                                                    width=-1,
-                                                )
-
-                                    dpg.add_text(
-                                        "Language Filter (comma-separated, e.g. cpp,py — blank = all)",
-                                        color=PALETTE["muted"],
-                                    )
-                                    self.cfg_langs = dpg.add_input_text(
-                                        default_value=self.ctrl.config.solution_languages,
-                                        width=-1,
-                                    )
-
-                            # RIGHT COLUMN CARDS
-                            with dpg.group():
-                                # Card 3: Chrome Extension Bridge
-                                with dpg.child_window(
-                                    height=386, border=True
-                                ) as self.c_br:
-                                    c_br = self.c_br
-                                    dpg.bind_item_theme(c_br, themes.card_child)
-                                    h3 = dpg.add_text(
-                                        "Chrome Extension Bridge",
-                                        color=PALETTE["blue"],
-                                    )
-                                    if themes.heading_font is not None:
-                                        dpg.bind_item_font(h3, themes.heading_font)
-                                    dpg.add_text(
-                                        "Local WebSocket server connecting the Chrome extension for authenticated Codeforces fetches.",
-                                        color=PALETTE["muted"],
-                                    )
-                                    with dpg.table(
-                                        header_row=False,
-                                        policy=dpg.mvTable_SizingStretchSame,
-                                        borders_innerH=False,
-                                        borders_outerH=False,
-                                        borders_innerV=False,
-                                        borders_outerV=False,
-                                    ):
-                                        dpg.add_table_column()
-                                        dpg.add_table_column()
-                                        with dpg.table_row():
-                                            with dpg.group():
-                                                dpg.add_text("Bridge Host", color=PALETTE["muted"])
-                                                self.cfg_host = dpg.add_input_text(
-                                                    default_value=self.ctrl.config.bridge_host,
-                                                    width=-1,
-                                                )
-                                            with dpg.group():
-                                                dpg.add_text("Bridge Port", color=PALETTE["muted"])
-                                                self.cfg_port = dpg.add_input_int(
-                                                    default_value=self.ctrl.config.bridge_port,
-                                                    min_value=1,
-                                                    step=0,
-                                                    width=-1,
-                                                )
-
-                                    dpg.add_separator()
-                                    self.bridge_endpoint_txt = dpg.add_text(
-                                        "", color=PALETTE["text"]
-                                    )
-                                    dpg.add_text(
-                                        "Restart the desktop studio if you change Host or Port.",
-                                        color=PALETTE["muted"],
-                                    )
-
-                                # Card 4: PC^2 Judge Engine & Repair Bounds
-                                with dpg.child_window(
-                                    height=276, border=True
-                                ) as self.c_pc2:
-                                    c_pc2 = self.c_pc2
-                                    dpg.bind_item_theme(c_pc2, themes.card_child)
-                                    h4 = dpg.add_text(
-                                        "PC^2 Judge Engine & Auto-Repair",
-                                        color=PALETTE["accent"],
-                                    )
-                                    if themes.heading_font is not None:
-                                        dpg.bind_item_font(h4, themes.heading_font)
-                                    dpg.add_text(
-                                        "Installation path for PC^2 CLI and verification bounds during AI generator repair.",
-                                        color=PALETTE["muted"],
-                                    )
-                                    dpg.add_text("PC^2 Directory", color=PALETTE["muted"])
-                                    with dpg.table(
-                                        header_row=False,
-                                        policy=dpg.mvTable_SizingStretchProp,
-                                        borders_innerH=False,
-                                        borders_outerH=False,
-                                        borders_innerV=False,
-                                        borders_outerV=False,
-                                    ):
-                                        dpg.add_table_column(init_width_or_weight=1.0)
-                                        dpg.add_table_column(width_fixed=True)
-                                        with dpg.table_row():
-                                            self.cfg_pc2_dir = dpg.add_input_text(
-                                                default_value=self.ctrl.config.pc2_dir,
+                                        with dpg.group():
+                                            dpg.add_text("Max Repair Cycles (0-5)", color=PALETTE["muted"])
+                                            self.cfg_repairs = dpg.add_input_int(
+                                                default_value=self.ctrl.config.max_repair_cycles,
+                                                min_value=0,
+                                                max_value=5,
+                                                step=0,
                                                 width=-1,
                                             )
-                                            open_pc2_btn = dpg.add_button(
-                                                label="Open Dir",
-                                                callback=self._open_pc2_dir,
-                                            )
-                                            dpg.bind_item_theme(
-                                                open_pc2_btn, themes.secondary_btn
-                                            )
-
-                                    with dpg.table(
-                                        header_row=False,
-                                        policy=dpg.mvTable_SizingStretchSame,
-                                        borders_innerH=False,
-                                        borders_outerH=False,
-                                        borders_innerV=False,
-                                        borders_outerV=False,
-                                    ):
-                                        dpg.add_table_column()
-                                        dpg.add_table_column()
-                                        with dpg.table_row():
-                                            with dpg.group():
-                                                dpg.add_text("Max AC Verify (1-4)", color=PALETTE["muted"])
-                                                self.cfg_max_ac = dpg.add_input_int(
-                                                    default_value=self.ctrl.config.max_ac_for_verify,
-                                                    min_value=1,
-                                                    max_value=4,
-                                                    step=0,
-                                                    width=-1,
-                                                )
-                                            with dpg.group():
-                                                dpg.add_text("Max Repair Cycles (0-5)", color=PALETTE["muted"])
-                                                self.cfg_repairs = dpg.add_input_int(
-                                                    default_value=self.ctrl.config.max_repair_cycles,
-                                                    min_value=0,
-                                                    max_value=5,
-                                                    step=0,
-                                                    width=-1,
-                                                )
 
                     # Full-Width Bottom Card: Categorized Workflow Pipeline Nodes
                     with dpg.child_window(
-                        height=282, border=True
+                        height=-1, border=True
                     ) as self.c_nodes:
                         c_nodes = self.c_nodes
                         dpg.bind_item_theme(c_nodes, themes.card_child)
@@ -973,6 +1071,7 @@ class SystemView:
 
                         with dpg.table(
                             header_row=True,
+                            height=-1,
                             policy=dpg.mvTable_SizingStretchSame,
                             borders_innerH=False,
                             borders_outerH=True,
@@ -1109,14 +1208,18 @@ class SystemView:
         dpg.configure_item(self.hero, height=max(74, round(86 * scale)))
         dpg.configure_item(self.form_card, width=form_w)
         dpg.configure_item(self.list_card, width=-(form_w + 10))
-        dpg.configure_item(self.set_hdr, height=max(48, round(58 * scale)))
-        dpg.configure_item(self.c_ws, height=max(132, round(154 * scale)))
+        dpg.configure_item(self.cred_hdr, height=max(44, round(52 * scale)))
         dpg.configure_item(self.settings_active_box, height=max(72, round(84 * scale)))
-        for card_id in (self.c_ai, self.c_br):
-            dpg.configure_item(card_id, height=max(330, round(386 * scale)))
+        dpg.configure_item(self.cred_vault_card, width=-(form_w + 10))
+        dpg.configure_item(
+            self.cred_form_card, width=form_w, height=max(240, round(280 * scale))
+        )
+        dpg.configure_item(self.cred_retry_card, width=form_w)
+        dpg.configure_item(self.set_hdr, height=max(48, round(58 * scale)))
+        dpg.configure_item(self.c_ws, height=max(88, round(102 * scale)))
         for card_id in (self.c_cf, self.c_pc2):
-            dpg.configure_item(card_id, height=max(236, round(276 * scale)))
-        dpg.configure_item(self.c_nodes, height=max(236, round(282 * scale)))
+            dpg.configure_item(card_id, height=max(220, round(256 * scale)))
+        dpg.configure_item(self.c_nodes, height=-1)
         dpg.configure_item(self.test_chat_hdr, height=max(70, round(82 * scale)))
         dpg.configure_item(self.test_chat_input, height=max(48, round(58 * scale)))
         dpg.configure_item(self.test_chat_feed, height=-max(98, round(118 * scale)))
@@ -1125,8 +1228,14 @@ class SystemView:
 
     # ── Tab & Filter Handlers ─────────────────────────────────────────────────
 
-    def set_subtab(self, subtab: Literal["models", "settings"] | str) -> None:
-        key: SystemSubtab = "settings" if subtab == "settings" else "models"
+    def set_subtab(self, subtab: Literal["models", "credentials", "settings"] | str) -> None:
+        key: SystemSubtab = (
+            "credentials"
+            if subtab == "credentials"
+            else "settings"
+            if subtab == "settings"
+            else "models"
+        )
         self.active_subtab = key
         for k, panel in self._subtab_panels.items():
             dpg.configure_item(panel, show=(k == key))
@@ -1139,7 +1248,7 @@ class SystemView:
     def _on_subtab_clicked(
         self, _sender: int | str, _app_data: Any, user_data: Any
     ) -> None:
-        if user_data in {"models", "settings"}:
+        if user_data in {"models", "credentials", "settings"}:
             self.ctrl.open_system_tab(user_data)
             self.set_subtab(user_data)
 
@@ -1203,8 +1312,92 @@ class SystemView:
     def _on_toggle_profile_key_vis(self, _sender: int | str, app_data: Any) -> None:
         dpg.configure_item(self.form_api_key, password=not bool(app_data))
 
-    def _on_toggle_global_key_vis(self, _sender: int | str, app_data: Any) -> None:
-        dpg.configure_item(self.cfg_api_key, password=not bool(app_data))
+    def _on_toggle_key_form_vis(self, _sender: int | str, app_data: Any) -> None:
+        dpg.configure_item(self.key_form_secret, password=not bool(app_data))
+
+    def _sync_form_visibility(self) -> None:
+        backend = str(dpg.get_value(self.form_backend) or "").strip()
+        dpg.configure_item(
+            self.form_endpoint_section, show=(backend == "openai_compatible")
+        )
+        dpg.configure_item(self.form_api_section, show=backend_uses_api_key(backend))
+
+    def _sync_api_key_combo_items(self, selected_key_id: str | None = None) -> None:
+        current_label = str(dpg.get_value(self.form_api_key_combo) or "Auto (First Key)")
+        target_id = (
+            selected_key_id.strip()
+            if selected_key_id is not None
+            else self._key_combo_map.get(current_label, "")
+        )
+        mapping: dict[str, str] = {"Auto (First Key)": ""}
+        items: list[str] = ["Auto (First Key)"]
+        selected_label = "Auto (First Key)"
+        for entry in self.ctrl.config.api_keys:
+            base = f"{entry.name} [{entry.id}]"
+            label = base
+            suffix = 2
+            while label in mapping:
+                label = f"{base} ({suffix})"
+                suffix += 1
+            mapping[label] = entry.id
+            items.append(label)
+            if target_id and entry.id == target_id:
+                selected_label = label
+        self._key_combo_map = mapping
+        dpg.configure_item(self.form_api_key_combo, items=items)
+        dpg.set_value(self.form_api_key_combo, selected_label)
+
+    @staticmethod
+    def _mask_api_key(secret: str) -> str:
+        clean = secret.strip()
+        if not clean:
+            return "(empty)"
+        if len(clean) >= 10:
+            return f"{clean[:4]}...{clean[-4:]}"
+        return "•" * len(clean)
+
+    def _resolve_first_vault_key(self, backend: str) -> ApiKeyEntry | None:
+        want = {"openai", "all"} if backend == "openai_compatible" else {"gemini", "all", ""}
+        for entry in self.ctrl.config.api_keys:
+            if entry.key.strip() and entry.provider.strip().lower() in want:
+                return entry
+        for entry in self.ctrl.config.api_keys:
+            if entry.key.strip():
+                return entry
+        return None
+
+    def _has_usable_key_for_profile(self, prof: ModelProfile) -> bool:
+        if not backend_uses_api_key(prof.backend):
+            return True
+        if prof.api_key.strip():
+            return True
+        if prof.api_key_id.strip():
+            for entry in self.ctrl.config.api_keys:
+                if (
+                    entry.id == prof.api_key_id or entry.name == prof.api_key_id
+                ) and entry.key.strip():
+                    return True
+        return bool(
+            self._resolve_first_vault_key(prof.backend)
+            or self.ctrl.config.gemini_api_key.strip()
+        )
+
+    def _resolve_key_source_label(self, prof: ModelProfile) -> str:
+        if not backend_uses_api_key(prof.backend):
+            return "No key"
+        if prof.api_key.strip():
+            return "Inline key"
+        if prof.api_key_id.strip():
+            for idx, entry in enumerate(self.ctrl.config.api_keys, start=1):
+                if entry.id == prof.api_key_id or entry.name == prof.api_key_id:
+                    return f"#{idx} {entry.name}"
+        first = self._resolve_first_vault_key(prof.backend)
+        if first is not None:
+            idx = self.ctrl.config.api_keys.index(first) + 1
+            return f"Auto (#{idx} {first.name})"
+        if self.ctrl.config.gemini_api_key.strip():
+            return "Global key"
+        return "KEY NEEDED" if backend_requires_api_key(prof.backend) else "Optional"
 
     def _reset_model_form(self) -> None:
         dpg.set_value(self.form_id, "")
@@ -1214,6 +1407,8 @@ class SystemView:
         dpg.set_value(self.form_thinking, "")
         dpg.set_value(self.form_base_url, "")
         dpg.set_value(self.form_api_key, "")
+        self._sync_api_key_combo_items("")
+        self._sync_form_visibility()
 
     def _test_active_model(self) -> None:
         self.open_model_test_chat(self.ctrl.active_profile())
@@ -1225,16 +1420,140 @@ class SystemView:
         self.ctrl.open_system_tab("models")
         self.set_subtab("models")
 
-    def _on_opt_changed(
-        self, _sender: int | str, app_data: Any, user_data: Any
+    def _open_credentials_subtab(self) -> None:
+        self.ctrl.open_system_tab("credentials")
+        self.set_subtab("credentials")
+
+    def _reset_key_form(self) -> None:
+        dpg.set_value(self.key_form_id, "")
+        dpg.set_value(self.key_form_name, "")
+        dpg.set_value(self.key_form_provider, "gemini")
+        dpg.set_value(self.key_form_secret, "")
+        dpg.set_value(self.key_form_make_first, False)
+        dpg.configure_item(
+            self.key_form_feedback,
+            default_value="Enter a label and API key secret, then click Save Key.",
+            color=PALETTE["muted"],
+        )
+
+    def _next_api_key_id(self, name: str) -> str:
+        existing = {entry.id for entry in self.ctrl.config.api_keys}
+        slug = "".join(
+            ch if (ch.isalnum() or ch in "-_") else "-"
+            for ch in name.strip().lower()
+        ).strip("-_")
+        if slug and slug not in existing:
+            return slug
+        idx = len(self.ctrl.config.api_keys) + 1
+        while f"key-{idx}" in existing:
+            idx += 1
+        return f"key-{idx}"
+
+    def _save_api_key_from_form(self, *, force_first: bool = False) -> ApiKeyEntry | None:
+        name = str(dpg.get_value(self.key_form_name) or "").strip()
+        secret = str(dpg.get_value(self.key_form_secret) or "").strip()
+        if not secret:
+            dpg.configure_item(
+                self.key_form_feedback,
+                default_value="API key secret is required.",
+                color=PALETTE["error"],
+            )
+            return None
+        raw_id = str(dpg.get_value(self.key_form_id) or "").strip()
+        key_id = raw_id or self._next_api_key_id(name or "key")
+        provider = str(dpg.get_value(self.key_form_provider) or "gemini").strip().lower()
+        make_first = force_first or bool(dpg.get_value(self.key_form_make_first))
+        entry = ApiKeyEntry(
+            id=key_id,
+            name=name or key_id,
+            key=secret,
+            provider=provider if provider in {"gemini", "openai", "all"} else "gemini",
+        )
+        saved = self.ctrl.save_api_key_entry(entry, make_first=make_first)
+        dpg.set_value(self.key_form_id, saved.id)
+        dpg.configure_item(
+            self.key_form_feedback,
+            default_value=f"Saved key '{saved.name}' [{saved.id}].",
+            color=PALETTE["success"],
+        )
+        dpg.configure_item(
+            self.cred_status,
+            default_value=f"Saved '{saved.name}' to API Vault",
+            color=PALETTE["success"],
+        )
+        self.refresh(force=True)
+        return saved
+
+    def _on_save_api_key(self) -> None:
+        self._save_api_key_from_form(force_first=False)
+
+    def _on_save_api_key_first(self) -> None:
+        self._save_api_key_from_form(force_first=True)
+
+    def _on_promote_api_key(
+        self, _sender: int | str, _app_data: Any, user_data: Any
     ) -> None:
         if isinstance(user_data, str) and user_data:
-            self.ctrl.set_dump_option(user_data, bool(app_data))
+            self.ctrl.promote_api_key_first(user_data)
             dpg.configure_item(
-                self.settings_status,
-                default_value=f"Saved to {self.ctrl.config_path.name}",
+                self.cred_status,
+                default_value=f"Promoted '{user_data}' as #1 First Key",
                 color=PALETTE["success"],
             )
+            self.refresh(force=True)
+
+    def _on_edit_api_key(
+        self, _sender: int | str, _app_data: Any, user_data: Any
+    ) -> None:
+        if not isinstance(user_data, str) or not user_data:
+            return
+        entry = next((k for k in self.ctrl.config.api_keys if k.id == user_data), None)
+        if entry is None:
+            return
+        dpg.set_value(self.key_form_id, entry.id)
+        dpg.set_value(self.key_form_name, entry.name)
+        dpg.set_value(self.key_form_provider, entry.provider)
+        dpg.set_value(self.key_form_secret, entry.key)
+        dpg.set_value(
+            self.key_form_make_first,
+            bool(self.ctrl.config.api_keys and self.ctrl.config.api_keys[0].id == entry.id),
+        )
+        dpg.configure_item(
+            self.key_form_feedback,
+            default_value=f"Editing '{entry.name}' [{entry.id}].",
+            color=PALETTE["blue"],
+        )
+
+    def _on_delete_api_key(
+        self, _sender: int | str, _app_data: Any, user_data: Any
+    ) -> None:
+        if isinstance(user_data, str) and user_data:
+            self.ctrl.delete_api_key_entry(user_data)
+            dpg.configure_item(
+                self.cred_status,
+                default_value=f"Removed key '{user_data}' from vault",
+                color=PALETTE["warn"],
+            )
+            self.refresh(force=True)
+
+    def _save_retry_policy_from_inputs(self) -> None:
+        retries = max(0, int(dpg.get_value(self.cfg_api_retries) or 0))
+        attempts = max(1, int(dpg.get_value(self.cfg_busy_attempts) or 1))
+        delay = max(0.5, float(dpg.get_value(self.cfg_busy_delay) or 4.0))
+        self.ctrl.save_ai_retry_policy(
+            api_retries=retries, busy_attempts=attempts, busy_delay_sec=delay
+        )
+        self._synced_retry_sig = (
+            self.ctrl.config.ai_max_api_retries,
+            self.ctrl.config.ai_busy_retry_attempts,
+            float(self.ctrl.config.ai_busy_retry_initial_delay_s),
+        )
+        dpg.configure_item(
+            self.cred_status,
+            default_value=f"Saved retry policy to {self.ctrl.config_path.name}",
+            color=PALETTE["success"],
+        )
+        self.refresh(force=True)
 
     def _apply_output_dir(self) -> None:
         raw = str(dpg.get_value(self.cfg_output_dir) or "").strip() or "dumps"
@@ -1258,12 +1577,16 @@ class SystemView:
         if self.ctrl.config.pc2_dir != self._synced_pc2_dir:
             dpg.set_value(self.cfg_pc2_dir, self.ctrl.config.pc2_dir)
             self._synced_pc2_dir = self.ctrl.config.pc2_dir
-        dpg.set_value(self.opt_html, self.ctrl.config.save_html)
-        dpg.set_value(self.opt_md, self.ctrl.config.save_markdown)
-        dpg.set_value(self.opt_samples, self.ctrl.config.save_samples)
-        dpg.set_value(self.opt_attach, self.ctrl.config.download_attachments)
-        dpg.set_value(self.opt_img, self.ctrl.config.download_images)
-        dpg.set_value(self.opt_cache, self.ctrl.config.use_cache)
+        cur_retry = (
+            self.ctrl.config.ai_max_api_retries,
+            self.ctrl.config.ai_busy_retry_attempts,
+            float(self.ctrl.config.ai_busy_retry_initial_delay_s),
+        )
+        if cur_retry != self._synced_retry_sig:
+            dpg.set_value(self.cfg_api_retries, cur_retry[0])
+            dpg.set_value(self.cfg_busy_attempts, cur_retry[1])
+            dpg.set_value(self.cfg_busy_delay, cur_retry[2])
+            self._synced_retry_sig = cur_retry
 
     def _open_configured_output_dir(self) -> None:
         raw = str(dpg.get_value(self.cfg_output_dir) or "dumps").strip() or "dumps"
@@ -1308,6 +1631,7 @@ class SystemView:
             cur_id = str(dpg.get_value(self.form_model_id) or "").strip()
             if not cur_id or cur_id in {"gemini-web", "gemini-4-hydrogen-medium", "default"}:
                 dpg.set_value(self.form_model_id, "Auto")
+        self._sync_form_visibility()
 
     def _load_catalog_selection(self) -> None:
         model_id = str(dpg.get_value(self.catalog_combo) or "").strip()
@@ -1328,6 +1652,7 @@ class SystemView:
         dpg.set_value(self.form_backend, backend)
         dpg.set_value(self.form_api_ver, api_ver)
         dpg.set_value(self.form_thinking, thinking)
+        self._sync_form_visibility()
 
     def _profile_from_form(self) -> ModelProfile:
         model_id = str(dpg.get_value(self.form_model_id) or "").strip()
@@ -1336,6 +1661,15 @@ class SystemView:
         pid = str(dpg.get_value(self.form_id) or "").strip() or model_id
         name = str(dpg.get_value(self.form_name) or "").strip() or model_id
         backend = str(dpg.get_value(self.form_backend) or "gemini_web").strip()
+        uses_key = backend_uses_api_key(backend)
+        combo_label = str(dpg.get_value(self.form_api_key_combo) or "Auto (First Key)")
+        api_key_id = self._key_combo_map.get(combo_label, "") if uses_key else ""
+        api_key = str(dpg.get_value(self.form_api_key) or "").strip() if uses_key else ""
+        base_url = (
+            str(dpg.get_value(self.form_base_url) or "").strip()
+            if backend == "openai_compatible"
+            else ""
+        )
         return ModelProfile(
             id=pid,
             name=name,
@@ -1343,8 +1677,9 @@ class SystemView:
             model_id=model_id,
             api_version=str(dpg.get_value(self.form_api_ver) or "").strip(),
             thinking_level=str(dpg.get_value(self.form_thinking) or "").strip().upper(),
-            base_url=str(dpg.get_value(self.form_base_url) or "").strip(),
-            api_key=str(dpg.get_value(self.form_api_key) or "").strip(),
+            base_url=base_url,
+            api_key=api_key,
+            api_key_id=api_key_id,
             enabled=True,
         )
 
@@ -1375,6 +1710,8 @@ class SystemView:
         dpg.set_value(self.form_thinking, prof.thinking_level)
         dpg.set_value(self.form_base_url, prof.base_url)
         dpg.set_value(self.form_api_key, prof.api_key)
+        self._sync_api_key_combo_items(prof.api_key_id)
+        self._sync_form_visibility()
 
     def _profile_summary(
         self, prof: ModelProfile
@@ -1382,8 +1719,8 @@ class SystemView:
         """Compute display protocol, color, readiness status, and route hint for a profile."""
         proto_col = _BACKEND_COLORS.get(prof.backend, PALETTE["muted"])
         proto_lbl = _BACKEND_LABELS.get(prof.backend, prof.backend)
-        needs_key = prof.backend in {"genai_live", "genai_standard"} and not (
-            prof.api_key.strip() or self.ctrl.config.gemini_api_key.strip()
+        needs_key = backend_requires_api_key(prof.backend) and not (
+            self._has_usable_key_for_profile(prof)
         )
         status_lbl = "KEY NEEDED" if needs_key else "READY"
         status_col = PALETTE["warn"] if needs_key else PALETTE["success"]
@@ -1401,12 +1738,12 @@ class SystemView:
             route_parts.append("Local codex CLI (zero-key)")
         elif prof.backend == "qoder_cli":
             route_parts.append("Local qodercli CLI (zero-key)")
-        elif prof.backend == "antigravity":
-            route_parts.append("Local Antigravity agent")
-        elif prof.backend in {"genai_live", "genai_standard"}:
-            route_parts.append("Profile key" if prof.api_key.strip() else "Global key")
+        elif prof.backend in {"antigravity", "genai_live", "genai_standard"}:
+            route_parts.append(self._resolve_key_source_label(prof))
         else:
-            route_parts.append(prof.base_url or "OpenAI-compatible endpoint")
+            endpoint = prof.base_url or "OpenAI-compatible endpoint"
+            key_lbl = self._resolve_key_source_label(prof)
+            route_parts.append(f"{endpoint} ({key_lbl})")
         return proto_lbl, proto_col, status_lbl, status_col, " · ".join(route_parts)
 
     def _sync_test_chat_header(self, prof: ModelProfile) -> None:
@@ -1652,25 +1989,11 @@ class SystemView:
 
     def save_settings_from_inputs(self) -> None:
         c = self.ctrl.config
-        c.gemini_api_key = str(dpg.get_value(self.cfg_api_key) or "").strip()
-        c.bridge_host = str(dpg.get_value(self.cfg_host) or "127.0.0.1").strip()
-        c.bridge_port = int(dpg.get_value(self.cfg_port) or 8765)
         raw_out = str(dpg.get_value(self.cfg_output_dir) or "dumps").strip() or "dumps"
         p_out = Path(raw_out)
         resolved_out = p_out if p_out.is_absolute() else (REPO_ROOT / p_out)
         dir_changed = resolved_out.resolve() != self.ctrl.output_dir.resolve()
         self.ctrl.output_dir = resolved_out
-        c.save_html = bool(dpg.get_value(self.opt_html))
-        c.save_markdown = bool(dpg.get_value(self.opt_md))
-        c.save_samples = bool(dpg.get_value(self.opt_samples))
-        c.download_attachments = bool(dpg.get_value(self.opt_attach))
-        c.download_images = bool(dpg.get_value(self.opt_img))
-        c.use_cache = bool(dpg.get_value(self.opt_cache))
-        c.ai_max_api_retries = max(0, int(dpg.get_value(self.cfg_api_retries) or 20))
-        c.ai_busy_retry_attempts = max(1, int(dpg.get_value(self.cfg_busy_attempts) or 8))
-        c.ai_busy_retry_initial_delay_s = max(
-            0.5, float(dpg.get_value(self.cfg_busy_delay) or 4.0)
-        )
         c.solutions_ac_count = max(0, int(dpg.get_value(self.cfg_ac) or 0))
         c.solutions_wa_count = max(0, int(dpg.get_value(self.cfg_wa) or 0))
         c.solutions_tle_count = max(0, int(dpg.get_value(self.cfg_tle) or 0))
@@ -1735,25 +2058,28 @@ class SystemView:
             self.settings_active_proto_txt, default_value=proto_lbl, color=proto_col
         )
         dpg.configure_item(self.settings_active_route_txt, default_value=short_route)
-        ext_state = "Connected" if self.ctrl.extension_connected else "Waiting"
-        dpg.configure_item(
-            self.bridge_endpoint_txt,
-            default_value=(
-                f"Live Endpoint: ws://{self.ctrl.runtime.server.host}:"
-                f"{self.ctrl.runtime.server.actual_port}/ws  |  Extension: {ext_state}"
-            ),
-            color=PALETTE["success"] if self.ctrl.extension_connected else PALETTE["muted"],
-        )
 
         sig = (
             active.id,
             self._protocol_filter,
-            tuple((m.id, m.name, m.backend, m.model_id) for m in self.ctrl.config.models),
-            tuple(bool(getattr(self.ctrl.config, k, True)) for _cols in _NODE_COLUMNS for k, _lbl in _cols[1]),
+            self.ctrl.config.gemini_api_key,
+            tuple(
+                (m.id, m.name, m.backend, m.model_id, m.api_key_id, bool(m.api_key.strip()))
+                for m in self.ctrl.config.models
+            ),
+            tuple(
+                (k.id, k.name, k.provider, k.key) for k in self.ctrl.config.api_keys
+            ),
+            tuple(
+                bool(getattr(self.ctrl.config, k, True))
+                for _cols in _NODE_COLUMNS
+                for k, _lbl in _cols[1]
+            ),
         )
         if not force and sig == self._models_sig:
             return
         self._models_sig = sig
+        self._sync_api_key_combo_items()
 
         for attr, chk in self._node_chks.items():
             dpg.set_value(chk, bool(getattr(self.ctrl.config, attr, True)))
@@ -1768,6 +2094,14 @@ class SystemView:
                 continue
             is_act = prof.id == active.id
             b_col = _BACKEND_COLORS.get(prof.backend, PALETTE["muted"])
+            key_lbl = self._resolve_key_source_label(prof)
+            key_col = (
+                PALETTE["warn"]
+                if key_lbl == "KEY NEEDED"
+                else PALETTE["muted"]
+                if not backend_uses_api_key(prof.backend)
+                else PALETTE["teal"]
+            )
             with dpg.table_row(parent=self.models_table) as row_id:
                 self._model_rows.append(row_id)
                 use_btn = dpg.add_button(
@@ -1785,6 +2119,10 @@ class SystemView:
                 )
                 dpg.add_text(prof.backend, color=b_col)
                 dpg.add_text(prof.model_id, color=PALETTE["muted"])
+                short_key_lbl = (
+                    key_lbl if len(key_lbl) <= 15 else f"{key_lbl[:13]}.."
+                )
+                dpg.add_text(short_key_lbl, color=key_col)
                 with dpg.group(horizontal=True):
                     t_btn = dpg.add_button(
                         label="Test",
@@ -1803,5 +2141,44 @@ class SystemView:
                     )
                     dpg.bind_item_theme(t_btn, self.themes.secondary_btn)
                     dpg.bind_item_theme(e_btn, self.themes.secondary_btn)
-                    d_btn_theme = self.themes.danger_btn
-                    dpg.bind_item_theme(d_btn, d_btn_theme)
+                    dpg.bind_item_theme(d_btn, self.themes.danger_btn)
+
+        for r in self._key_rows:
+            if dpg.does_item_exist(r):
+                dpg.delete_item(r)
+        self._key_rows.clear()
+
+        for idx, entry in enumerate(self.ctrl.config.api_keys, start=1):
+            is_first = idx == 1
+            with dpg.table_row(parent=self.api_keys_table) as row_id:
+                self._key_rows.append(row_id)
+                dpg.add_text(
+                    "#1 (First)" if is_first else f"#{idx}",
+                    color=PALETTE["success"] if is_first else PALETTE["muted"],
+                )
+                dpg.add_text(
+                    f"{entry.name} [{entry.id}]",
+                    color=PALETTE["text"] if is_first else (218, 216, 210, 255),
+                )
+                dpg.add_text(entry.provider, color=PALETTE["teal"])
+                dpg.add_text(self._mask_api_key(entry.key), color=PALETTE["muted"])
+                with dpg.group(horizontal=True):
+                    if not is_first:
+                        p_btn = dpg.add_button(
+                            label="Set #1",
+                            user_data=entry.id,
+                            callback=self._on_promote_api_key,
+                        )
+                        dpg.bind_item_theme(p_btn, self.themes.success_btn)
+                    ke_btn = dpg.add_button(
+                        label="Edit",
+                        user_data=entry.id,
+                        callback=self._on_edit_api_key,
+                    )
+                    kd_btn = dpg.add_button(
+                        label="Del",
+                        user_data=entry.id,
+                        callback=self._on_delete_api_key,
+                    )
+                    dpg.bind_item_theme(ke_btn, self.themes.secondary_btn)
+                    dpg.bind_item_theme(kd_btn, self.themes.danger_btn)

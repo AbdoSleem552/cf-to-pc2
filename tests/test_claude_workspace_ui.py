@@ -474,6 +474,23 @@ def test_agent_chat_send_shows_user_sent_and_details_toggles(
         app.ctrl.open_problem_in_workbench("A")
         panel = app.workbench_view.chat_panel
 
+        # Card flips between Chat face and Settings face inside the same sidebar panel
+        assert panel.options_open is False
+        assert bool(dpg.get_item_configuration(panel.chat_face)["show"]) is True
+        assert bool(dpg.get_item_configuration(panel.settings_face)["show"]) is False
+        assert str(dpg.get_value(panel.header_title)) == "Agent Trace & Chat"
+        assert not hasattr(panel, "options_win")
+        dpg.run_callbacks([[dpg.get_item_callback(panel.options_btn), panel.options_btn, None, None]])
+        assert panel.options_open is True
+        assert bool(dpg.get_item_configuration(panel.chat_face)["show"]) is False
+        assert bool(dpg.get_item_configuration(panel.settings_face)["show"]) is True
+        assert str(dpg.get_value(panel.header_title)) == "Chat Settings"
+        dpg.run_callbacks([[dpg.get_item_callback(panel.options_btn), panel.options_btn, None, None]])
+        assert panel.options_open is False
+        assert bool(dpg.get_item_configuration(panel.chat_face)["show"]) is True
+        assert bool(dpg.get_item_configuration(panel.settings_face)["show"]) is False
+        assert str(dpg.get_value(panel.header_title)) == "Agent Trace & Chat"
+
         dpg.set_value(panel.input_box, "Why did WA2 pass?")
         panel._handle_send()
         assert str(dpg.get_value(panel.input_box)) == ""
@@ -826,23 +843,35 @@ def test_import_clean_flow_settings_workspace_and_active_model_format(
         assert app.ctrl.selected_indices == {"A", "B"}
         assert bool(dpg.get_value(iv.select_all_chk)) is True
 
-        # Workspace dir & dump options live in Settings and persist cleanly to config.json
+        # Workspace dir lives in Settings while Bridge card & dump checkboxes are removed
         _fire(app.header.nav_buttons["settings"])
         assert app.ctrl.active_stage == "system"
         assert app.system_view.active_subtab == "settings"
+        for removed_sv_attr in (
+            "opt_html",
+            "opt_md",
+            "opt_samples",
+            "opt_attach",
+            "opt_img",
+            "opt_cache",
+            "cfg_host",
+            "cfg_port",
+            "bridge_endpoint_txt",
+            "c_br",
+            "c_ai",
+        ):
+            assert not hasattr(sv, removed_sv_attr)
 
         custom_ws = tmp_path / "custom_dumps"
         dpg.set_value(sv.cfg_output_dir, str(custom_ws))
-        _fire(sv.opt_html, False)
-        _fire(sv.opt_img, True)
         sv.save_settings_from_inputs()
         assert app.ctrl.output_dir.resolve() == custom_ws.resolve()
-        assert app.ctrl.config.save_html is False
-        assert app.ctrl.config.download_images is True
 
         saved_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         assert Path(saved_cfg["output_dir"]).resolve() == custom_ws.resolve()
-        assert saved_cfg["save_html"] is False
+        assert saved_cfg["bridge_host"] == "127.0.0.1"
+        assert saved_cfg["bridge_port"] == 8765
+        assert saved_cfg["save_html"] is True
         assert saved_cfg["download_images"] is True
 
         # Active Model card in both AI Models and Settings shows structured fields
@@ -1045,11 +1074,118 @@ def test_linux_dpi_detection_font_fallback_and_icon_scaling(
         w_after = int(dpg.get_item_configuration(app.header.fs_btn)["width"])
         gw_after = int(dpg.get_item_configuration(app.workbench_view.graph.zoom_in_btn)["width"])
         cw_after = int(dpg.get_item_configuration(app.workbench_view.dock_chat_btn)["width"])
+        opt_after = int(dpg.get_item_configuration(app.workbench_view.chat_panel.options_btn)["width"])
 
         assert w_after > w_before
         assert gw_after > gw_before
         assert cw_after > w_before - 2
+        assert opt_after > w_before - 2
         assert abs(app.workbench_view.graph._ui_scale - 1.4) < 0.01
+    finally:
+        app.close()
+        gc.collect()
+
+
+def test_separated_credentials_tab_multi_keys_and_model_form_visibility(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import dearpygui.dearpygui as dpg
+
+    from python_app.config import load_config
+    from python_app.dpg_ui import DearPyGuiStudioApp
+
+    def _fire(item_id: int | str, app_data: object = None) -> None:
+        cb = dpg.get_item_callback(item_id)
+        ud = dpg.get_item_user_data(item_id)
+        dpg.run_callbacks([[cb, item_id, app_data, ud]])
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    cfg_path = tmp_path / "config.json"
+    app = DearPyGuiStudioApp(
+        host="127.0.0.1",
+        port=0,
+        default_output_dir=tmp_path,
+        config_path=cfg_path,
+        headless=True,
+    )
+    try:
+        sv = app.system_view
+
+        # Separated Credentials & Retries subtab switches cleanly
+        _fire(sv._subtab_btns["credentials"])
+        assert app.ctrl.system_subtab == "credentials"
+        assert sv.active_subtab == "credentials"
+        assert bool(dpg.get_item_configuration(sv._subtab_panels["credentials"])["show"]) is True
+        assert bool(dpg.get_item_configuration(sv._subtab_panels["settings"])["show"]) is False
+
+        # Antigravity SDK protocol requires an API key (KEY NEEDED when vault is empty)
+        app.ctrl.select_model_profile("gemini-4-hydrogen")
+        sv.refresh(force=True)
+        assert str(dpg.get_value(sv.hero_status_txt)) == "KEY NEEDED"
+        assert str(dpg.get_value(sv.settings_active_status_txt)) == "KEY NEEDED"
+
+        # Add 2 API keys via the Credentials vault form -> Antigravity becomes READY using #1
+        dpg.set_value(sv.key_form_id, "key-primary")
+        dpg.set_value(sv.key_form_name, "Primary")
+        dpg.set_value(sv.key_form_provider, "gemini")
+        dpg.set_value(sv.key_form_secret, "AIza-first-key-1111")
+        sv._on_save_api_key()
+
+        dpg.set_value(sv.key_form_id, "key-backup")
+        dpg.set_value(sv.key_form_name, "Backup")
+        dpg.set_value(sv.key_form_provider, "gemini")
+        dpg.set_value(sv.key_form_secret, "AIza-second-key-2222")
+        sv._on_save_api_key()
+
+        assert [k.id for k in app.ctrl.config.api_keys] == ["key-primary", "key-backup"]
+        assert len(sv._key_rows) == 2
+        assert str(dpg.get_value(sv.hero_status_txt)) == "READY"
+        assert "Primary" in str(dpg.get_value(sv.hero_hint_txt))
+
+        # Promote backup key to #1 First Key and verify active route switches automatically
+        sv._on_promote_api_key(0, None, "key-backup")
+        assert [k.id for k in app.ctrl.config.api_keys] == ["key-backup", "key-primary"]
+        assert "Backup" in str(dpg.get_value(sv.hero_hint_txt))
+
+        # Retry policy saves cleanly from Credentials tab
+        dpg.set_value(sv.cfg_api_retries, 7)
+        dpg.set_value(sv.cfg_busy_attempts, 5)
+        dpg.set_value(sv.cfg_busy_delay, 2.5)
+        sv._save_retry_policy_from_inputs()
+        reloaded = load_config(cfg_path)
+        assert reloaded.ai_max_api_retries == 7
+        assert reloaded.ai_busy_retry_attempts == 5
+        assert reloaded.ai_busy_retry_initial_delay_s == 2.5
+
+        # Switch back to AI Models studio: zero-key models hide API key controls cleanly
+        _fire(sv._subtab_btns["models"])
+        for free_id in (
+            "gemini-web",
+            "agy-gemini-4-hydrogen-medium",
+            "codex-gpt-5.6-luna",
+            "qoder-qwen4-max",
+        ):
+            sv.edit_model(free_id)
+            assert bool(dpg.get_item_configuration(sv.form_api_section)["show"]) is False
+            assert bool(dpg.get_item_configuration(sv.form_endpoint_section)["show"]) is False
+
+        # Key-required model shows Vault combo; assigning key-primary persists to disk
+        sv.edit_model("gemini-4-hydrogen")
+        assert bool(dpg.get_item_configuration(sv.form_api_section)["show"]) is True
+        primary_label = next(
+            lbl for lbl, kid in sv._key_combo_map.items() if kid == "key-primary"
+        )
+        dpg.set_value(sv.form_api_key_combo, primary_label)
+        saved = sv.save_form_model(activate=True)
+        assert saved is not None
+        assert saved.api_key_id == "key-primary"
+        reloaded_after = load_config(cfg_path)
+        reloaded_h = next(
+            m for m in reloaded_after.models if m.id == "gemini-4-hydrogen"
+        )
+        assert reloaded_h.api_key_id == "key-primary"
     finally:
         app.close()
         gc.collect()

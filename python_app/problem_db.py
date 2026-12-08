@@ -519,17 +519,28 @@ class ProblemDatabase:
         running: bool = False,
         include_submissions: bool = True,
         create_zip: bool = True,
+        on_progress: Callable[[float, str], None] | None = None,
     ) -> dict[str, Any]:
         """Generate a multi-problem PC^2 CDP from selected DB entries."""
         if not entry_ids:
             raise ValueError("Select at least one problem from the DB first.")
 
+        def _emit(pct: float, msg: str) -> None:
+            if on_progress is not None:
+                on_progress(max(0.0, min(1.0, float(pct))), msg)
+
+        _emit(0.02, f"Checking {len(entry_ids)} selected problem(s)...")
         entries_map = self._load_entries_map()
         specs: list[ContestProblemSpec] = []
+        total = len(entry_ids)
         for idx, eid in enumerate(entry_ids):
             entry = entries_map.get(eid)
             if entry is None:
                 raise KeyError(f"Problem DB entry not found: {eid}")
+            _emit(
+                0.02 + 0.10 * ((idx + 1) / total),
+                f"Checking readiness for {entry.title} ({idx + 1}/{total})...",
+            )
             # Refresh metadata from disk before export to verify files are intact.
             fresh = inspect_problem_dir_for_db(
                 entry.entry_dir(self.db_dir),
@@ -562,6 +573,7 @@ class ProblemDatabase:
             running=running,
             include_submissions=include_submissions,
             create_zip=create_zip,
+            on_progress=lambda p, m: _emit(0.12 + 0.88 * p, m),
         )
 
 
