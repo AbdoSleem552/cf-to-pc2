@@ -1,17 +1,18 @@
 name: Build & Release App (Windows & Linux)
 
 on:
-  push:
-    branches: [ main, master ]
-    tags: [ "v*" ]
-  pull_request:
-    branches: [ main, master ]
   workflow_dispatch:
     inputs:
       version:
         description: "Release version tag (e.g. v2.0.0). Leave empty to auto-increment from pyproject.toml (starts at v2.0.0, then v2.0.1...)."
         required: false
+        type: string
         default: ""
+      create_release:
+        description: "Publish GitHub Release with built artifacts (uncheck to build artifacts only)."
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -52,28 +53,13 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
+          cache: "pip"
+          cache-dependency-path: "requirements*.txt"
 
       - name: Install dependencies and build tools
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements-dev.txt
-
-      - name: Lint with ruff
-        run: python -m ruff check ai_bridge python_app pc2_bridge scripts tests examples
-
-      - name: Typecheck with mypy
-        run: python -m mypy
-
-      - name: Run extension tests
-        run: node --test tests/extension/test_extension_utils.js
-
-      - name: Run pytest suite
-        run: python -m pytest -v
 
       - name: Build single-file EXE
         run: |
@@ -112,37 +98,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install OpenGL runtime and Xvfb system dependencies
+      - name: Install OpenGL runtime dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgl1 libgl1-mesa-dri xvfb
+          sudo apt-get install -y libgl1 libgl1-mesa-dri
 
       - name: Set up Python 3.13
         uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
+          cache: "pip"
+          cache-dependency-path: "requirements*.txt"
 
       - name: Install dependencies and build tools
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements-dev.txt
-
-      - name: Lint with ruff
-        run: python -m ruff check ai_bridge python_app pc2_bridge scripts tests examples
-
-      - name: Typecheck with mypy
-        run: python -m mypy
-
-      - name: Run extension tests
-        run: node --test tests/extension/test_extension_utils.js
-
-      - name: Run pytest suite
-        run: xvfb-run -a python -m pytest -v
 
       - name: Build single-file Linux binary
         run: |
@@ -181,7 +152,7 @@ jobs:
 
   release:
     needs: [resolve-version, build-windows, build-linux]
-    if: github.event_name != 'pull_request'
+    if: ${{ inputs.create_release }}
     runs-on: ubuntu-latest
     steps:
       - name: Download build artifacts

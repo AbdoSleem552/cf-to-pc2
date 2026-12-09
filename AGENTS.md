@@ -44,7 +44,7 @@ Run from repo root (`d:\cf-to-pc2`). Never start or probe long-running live PC²
 | Headless bridge / CLI | `python -m python_app serve` · `python -m python_app -i` · `python -m python_app --help` |
 | Standalone PC² CLI | `python -m pc2_bridge --help` |
 
-*PyInstaller builds (`build_app.ps1`, `build_app.sh`, `cf-to-pc2.spec`, `.github/workflows/build.yml`)* bundle `prompts/` and `assets/` into `python_app/main.py`.
+*CI checks run automatically in `.github/workflows/tests.yml`; manual GitHub releases run in `.github/workflows/build.yml`. Local/CI PyInstaller builds (`build_app.ps1`, `build_app.sh`, `cf-to-pc2.spec`)* bundle `prompts/` and `assets/` into `python_app/main.py`.
 
 ---
 

@@ -102,7 +102,8 @@ cf-to-pc2/
 ├── CONTRIBUTING.md               # Local setup, quality gates & coding conventions
 ├── examples/                     # Standalone bridge, Antigravity & Gemini Live scripts
 ├── tests/                        # Grouped suites: ai/, bridge/, pipeline/, pc2/, library/, ui/, extension/
-├── .github/workflows/build.yml   # Windows + Linux + extension.zip CI/CD release
+├── .github/workflows/tests.yml   # Automated CI checks (ruff, mypy, Node & pytest on Win/Linux)
+├── .github/workflows/build.yml   # Manual Windows + Linux + extension.zip build & release
 ├── build_app.ps1 / build_app.sh  # Local single-file binary + extension.zip builders
 └── config.example.json           # Default configuration template
 ```
@@ -125,7 +126,7 @@ cf-to-pc2/
 
 ## Building Locally
 
-Versions are driven from `[project].version` in [pyproject.toml](pyproject.toml) (currently `2.0.0`) — local builds use that exact version, and GitHub Actions automatically starts each new `major.minor` series at `.0` (`v2.0.0`, `v2.0.1`, …) based on existing git tags.
+Versions are driven from `[project].version` in [pyproject.toml](pyproject.toml) (currently `2.0.0`) — local builds use that exact version, and manual GitHub Actions builds ([build.yml](.github/workflows/build.yml) via **Actions → Run workflow**) automatically start each new `major.minor` series at `.0` (`v2.0.0`, `v2.0.1`, …) based on existing git tags (while [tests.yml](.github/workflows/tests.yml) runs CI checks automatically on pushes and PRs).
 
 **Windows:**
 
