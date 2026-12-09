@@ -1,6 +1,6 @@
 # AI Prompts Directory
 
-This folder stores reusable instruction prompts loaded by the Antigravity Python SDK integration ([ai_agent.py](../python_app/ai_agent.py)).
+This folder stores reusable instruction prompts loaded by `ai_bridge.load_prompt` and executed via `python_app.ai` ([generation.py](../python_app/ai/generation.py)).
 
 ## Available Prompts
 
@@ -44,7 +44,7 @@ python examples/detect_problem_type_ai.py dumps/106733/A
 Add any new `.md` file in `prompts/` (for example `generate_tests.md` or `write_checker.md`) and load it with:
 
 ```python
-from python_app.ai_agent import load_prompt, run_prompt_with_agent
+from python_app.ai import load_prompt, run_prompt_with_agent
 
 instructions = load_prompt("detect_problem_type")
 ```
