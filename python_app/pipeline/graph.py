@@ -8,13 +8,13 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from ..cf_parser import (
+from ..bridge import CodeforcesBridgeServer
+from ..cf import (
     DetectedContest,
     DetectedProblem,
     ParsedTarget,
     sanitize_filename,
 )
-from ..server import CodeforcesBridgeServer
 from .cache import (
     is_cached_step_valid,
     load_problem_step_cache,

@@ -2,21 +2,19 @@
 
 **Codeforces Browser Bridge, AI Test-Suite Generator, and PC² Contest Automation**
 
-CF → PC² Studio pairs a Chromium Manifest V3 extension (`extension/`) with a cross-platform Python desktop studio (`python_app/`) and a standalone PC² judge runner (`pc2_bridge/`). It dumps Codeforces contests, gyms, groups, and single problems using your live browser session, generates and repairs test suites with AI, verifies AC/WA/TLE/RE solutions against PC², and exports ready-to-import PC² Contest Data Packages (CDPs).
+CF → PC² Studio pairs a Chromium Manifest V3 extension (`extension/`) with a layered cross-platform Python desktop studio (`python_app/`), a standalone AI protocol package (`ai_bridge/`), and a standalone PC² judge runner (`pc2_bridge/`). It dumps Codeforces contests, gyms, groups, and single problems using your live browser session, generates and repairs test suites with AI, verifies AC/WA/TLE/RE solutions against PC², and exports ready-to-import PC² Contest Data Packages (CDPs).
 
 ---
 
 ## Highlights
 
-- **Zero-Key Default AI (`gemini_web`):** Uses **Gemini Web (Browser Tab)** as the default model—automatically opening or reusing a `gemini.google.com` tab through the Chrome extension, pasting prompts reliably even when backgrounded, and streaming complete responses back.
-- **Modular AI Protocol Layer (`ai_bridge/protocols/`):** Standalone outer AI package with unified `ModelBackend` interface supporting both live and non-live protocols:
-  - `gemini_web` — Gemini Web via Chrome Extension (default, no API key required)
-  - `genai_live` — Google Gemini Live (`v1beta` bidirectional WebSocket)
-  - `genai_standard` — Google Gemini Interactions API (streaming)
-  - `antigravity` — Antigravity Agent (workspace tools)
-  - `openai_compatible` — Any OpenAI-compatible local or cloud endpoint
+- **Zero-Key Default AI (`gemini_web`) & Local CLI Backends:** Uses **Gemini Web (Browser Tab)** out of the box—no API key required—plus zero-key local CLI protocols (`antigravity_cli`, `codex_cli`, `qoder_cli`, `opencode_cli`) and API backends (`genai_live`, `genai_standard`, `antigravity`, `openai_compatible`).
 - **5-Branch Problem Pipeline:** Automated DAG workflow supporting **Standard**, **Custom Checker**, **Interactive**, **Communication**, and **Output-Only** problems, with disk caching, **Start From Step**, **Stop**, and automatic generator-repair cycles when WA/TLE/RE solutions pass.
-- **4-Stage Dear PyGui Studio (`python_app/dpg_ui/` + `python_app/app_state.py`):** GPU-accelerated dark studio with a clear step-by-step workflow (**`1. Import`** -> **`2. Workbench`** [interactive Node Editor + Step Inspector + Docs + Streaming AI Chat] -> **`3. Contest & Export`** -> **`4. System`**) backed by a framework-agnostic reactive `StudioController`.
+- **Guided Dear PyGui Studio (`python_app/ui/` + `python_app/studio/`):**
+  - Clear 3-step workflow stepper (**`1 · Import`** › **`2 · Workbench`** › **`3 · Export`**) separated from global **`Models`** & **`Settings`** utilities.
+  - Interactive **Getting Started Checklist** with live extension/model readiness and one-click example sources.
+  - **Workbench** combining an interactive Node Graph, Step Inspector, Statement/Scripts viewer, and streaming Problem AI Chat.
+  - Safe confirmation modals for destructive actions, busy-aware controls, 50-item notification history, and keyboard shortcuts (`Ctrl+1/2/3`, `Ctrl+M`, `Ctrl+,`, `Ctrl+=/−/0`, `F1`, `F11`).
 - **PC² Bridge & CDP Builder (`pc2_bridge/`):** Compiles and runs AC/WA/TLE/RE submissions in PC², validates float tolerances (`EPS`) and special judges, and builds multi-problem PC² CDPs.
 - **Cross-Platform Releases:** Automated Windows (`cf-to-pc2.exe`, `.zip`), Linux (`cf-to-pc2-linux`, `.tar.gz`), and `extension.zip` release artifacts via GitHub Actions.
 
@@ -31,7 +29,7 @@ CF → PC² Studio pairs a Chromium Manifest V3 extension (`extension/`) with a 
    - **Linux:** `cf-to-pc2-<version>-linux.tar.gz` (or standalone `cf-to-pc2-linux`)
    - **Browser Extension:** `extension.zip` (also bundled inside the release archives)
 2. Extract `extension.zip`, open `chrome://extensions` (or `edge://extensions`), enable **Developer mode**, and click **Load unpacked** on the `extension/` folder.
-3. Run `cf-to-pc2.exe` (Windows) or `./cf-to-pc2` (Linux), open `https://codeforces.com` and `https://gemini.google.com` in Chrome, and verify the extension badge shows **ON** (green).
+3. Run `cf-to-pc2.exe` (Windows) or `./cf-to-pc2` (Linux), open `https://codeforces.com` and `https://gemini.google.com` in Chrome, and verify the header pill shows **● Extension connected**.
 
 ### Option 2: Run from Source
 
@@ -60,7 +58,7 @@ python -m python_app -i
 
 ```text
 cf-to-pc2/
-├── extension/                    # Chrome / Edge MV3 extension
+├── extension/                    # Chrome / Edge Manifest V3 extension
 │   ├── manifest.json
 │   ├── background.js             # WebSocket bridge, keepalive, tab management
 │   ├── content.js                # Same-origin Codeforces fetch + CSRF/handle reader
@@ -68,36 +66,60 @@ cf-to-pc2/
 │   ├── request_utils.js          # URL validation, payload encoding, fetch wrapper
 │   └── popup.html / .css / .js
 ├── ai_bridge/                    # Standalone AI protocol & prompt package
-│   ├── models.py                 # ModelProfile, BACKEND_LABELS, THINKING_LEVELS
-│   ├── base.py                   # Global ModelBackend interface & registry
+│   ├── models.py                 # ModelProfile, ApiKeyEntry, BACKEND_LABELS, THINKING_LEVELS
+│   ├── base.py                   # ModelBackend interface & global registry
 │   ├── backends.py               # Protocol facade, Google catalog & profile tester
 │   ├── client.py                 # Prompt loader & quota/busy error classifiers
 │   ├── prompts.py                # Problem & suite prompt builders
 │   ├── code_extract.py           # JSON/Python extractors & local PDF parser
-│   └── protocols/                # Separated protocols (gemini_web, genai_live, genai_standard, antigravity, openai_compatible)
+│   └── protocols/                # gemini_web, genai_live, gemini_interactions, antigravity*, codex, qoder, opencode, openai
 ├── pc2_bridge/                   # Standalone PC^2 CDP builder & judge runner
 │   ├── cdp.py                    # Single & multi-problem CDP builder
+│   ├── jar_bridge.py             # Java validator bridge compiler
 │   ├── validator.py              # CLICS special-judge, comm & interactive runner
 │   ├── runner.py                 # Sequential PC^2 execution engine
 │   └── __main__.py               # CLI (`python -m pc2_bridge`)
-├── python_app/                   # Desktop Dear PyGui app, bridge server & workflow engine
-│   ├── app_state.py              # Framework-agnostic StudioController & AsyncBridgeRuntime
-│   ├── services/                 # Backend pipeline & contest controllers (UI-free)
-│   ├── cf/                       # Codeforces URL, HTML & status parsers
-│   ├── pipeline/                 # DAG models, disk cache & cyclic branched runner
-│   ├── verifier/                 # Output comparator (standard / EPS) & verdict checks
-│   ├── dpg_ui/                   # 4-stage Dear PyGui studio (views/, components/, theme.py, app.py)
-│   ├── server.py                 # CodeforcesBridgeServer (async WebSocket + HTTP)
-│   ├── client.py                 # CodeforcesBridgeClient (sync HTTP client)
-│   ├── config.py                 # AppConfig & config.json persistence
-│   └── main.py                   # GUI & CLI entrypoint
-├── prompts/                      # System prompt templates for problem types & repair
-├── tests/                        # Pytest & Node.js extension test suites
+├── python_app/                   # Layered desktop studio, workflow engine & CLI
+│   ├── core/                     # paths.py, config.py, errors.py, system.py
+│   ├── bridge/                   # protocol.py, server.py (WS+HTTP), client.py
+│   ├── cf/                       # Codeforces URL/HTML/status parsers & solutions.py fetcher
+│   ├── pipeline/                 # models.py, cache.py, default_steps.py, graph.py, runner.py
+│   ├── ai/                       # generation.py, chat.py, steps.py
+│   ├── verifier/                 # specs.py, standard.py, interactive.py, pc2_checks.py, steps.py
+│   ├── library/                  # problem_db.py (saved problem library & contest export)
+│   ├── services/                 # UI-free pipeline_controller.py & contest_service.py
+│   ├── studio/                   # runtime.py (AsyncBridgeRuntime) & controller.py (StudioController)
+│   ├── cli/                      # parser.py & commands.py
+│   ├── ui/                       # Dear PyGui studio
+│   │   ├── app.py                # Viewport, event bindings & keyboard shortcuts
+│   │   ├── widgets.py            # card(), toolbar_row(), status_badge(), empty_state(), ConfirmDialog
+│   │   ├── theme/                # palette.py, display.py, icons.py, fonts.py, themes.py
+│   │   ├── components/           # header_bar.py, node_graph.py, chat_panel.py, notifications.py
+│   │   └── views/                # import_view.py, workbench_view.py, export_view.py, system/
+│   └── main.py                   # GUI & CLI entrypoint (`python -m python_app`)
+├── prompts/                      # Markdown system prompts for problem types & repair
+├── docs/ARCHITECTURE.md          # Layer rules & step-by-step extension recipes
+├── CONTRIBUTING.md               # Local setup, quality gates & coding conventions
+├── examples/                     # Standalone bridge, Antigravity & Gemini Live scripts
+├── tests/                        # Grouped suites: ai/, bridge/, pipeline/, pc2/, library/, ui/, extension/
 ├── .github/workflows/build.yml   # Windows + Linux + extension.zip CI/CD release
-├── build_app.ps1                 # Local Windows EXE + extension.zip builder
-├── build_app.sh                  # Local Linux binary + extension.zip builder
+├── build_app.ps1 / build_app.sh  # Local single-file binary + extension.zip builders
 └── config.example.json           # Default configuration template
 ```
+
+---
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl + 1` / `2` / `3` | Switch between **1 · Import**, **2 · Workbench**, and **3 · Export** |
+| `Ctrl + M` | Open **Models** (AI protocols & profiles) |
+| `Ctrl + ,` | Open **Settings** (workspace, pacing & PC²) |
+| `Ctrl + =` / `-` / `0` | Zoom UI in, out, or reset to `100%` (also `Ctrl + Mouse Wheel`) |
+| `F1` | Toggle Keyboard Shortcuts overlay |
+| `F11` | Toggle application fullscreen |
+| `Esc` | Close active dialog / overlay or exit Node Graph fullscreen |
 
 ---
 
@@ -131,14 +153,6 @@ cf = CodeforcesBridgeClient("http://127.0.0.1:8765")
 
 res = cf.request("/api/user.info", method="GET", data={"handles": "tourist"})
 print(res.status, res.json)
-
-res = cf.request(
-    endpoint="/data/customtest",
-    method="POST",
-    data={"action": "check", "sourceCode": "int main(){}", "programTypeId": "54"},
-    data_type="form",
-    include_csrf=True,
-)
 ```
 
 ### PC² Automation Commands
@@ -153,11 +167,15 @@ python -m pc2_bridge --help
 
 ---
 
-## Development & Tests
+## Contributing & Tests
+
+Install dev dependencies (`pip install -r requirements-dev.txt`) and run all checks:
 
 ```bash
-python -m ruff check python_app pc2_bridge tests
-python -m mypy python_app pc2_bridge
-node --test tests/test_extension_utils.js
+python -m ruff check ai_bridge python_app pc2_bridge tests examples
+python -m mypy
+node --test tests/extension/test_extension_utils.js
 python -m pytest -v
 ```
+
+See **[CONTRIBUTING.md](CONTRIBUTING.md)** and **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for layer rules and recipes on adding new AI protocols, pipeline steps, and UI views.

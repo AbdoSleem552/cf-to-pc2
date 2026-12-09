@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from python_app.ai_agent import (
+from python_app.ai import (
     PROMPTS_DIR,
     build_problem_analysis_message,
     build_test_generator_message,
@@ -22,16 +22,16 @@ from python_app.ai_agent import (
     make_generate_tests_pipeline_step,
     run_prompt_with_agent,
 )
-from python_app.cf_parser import DetectedContest, DetectedProblem, ParsedTarget
-from python_app.config import (
+from python_app.bridge import CodeforcesBridgeServer
+from python_app.cf import DetectedContest, DetectedProblem, ParsedTarget
+from python_app.core import (
     AppConfig,
     load_config,
     resolve_gemini_api_key,
     resolve_gemini_model,
     save_config,
 )
-from python_app.dumper import DumpOptions, ProblemContext, ProblemFlowState, SkipStep
-from python_app.server import CodeforcesBridgeServer
+from python_app.pipeline import DumpOptions, ProblemContext, ProblemFlowState, SkipStep
 
 
 def test_prompts_directory_contains_detect_problem_type() -> None:
@@ -111,7 +111,7 @@ async def test_detect_problem_type_with_ai_and_pipeline_step(tmp_path: Path) -> 
     )
 
     with patch(
-        "python_app.ai_agent.run_prompt_with_agent",
+        "python_app.ai.generation.run_prompt_with_agent",
         new=AsyncMock(return_value=fake_ai_reply),
     ) as mock_run:
         res: dict[str, Any] = await detect_problem_type_with_ai(prob_dir)
@@ -231,7 +231,7 @@ async def test_run_prompt_retries_on_busy_model_and_emits_live_chat(
 
     monkeypatch.setenv("GEMINI_API_KEY", "dummy-key")
     monkeypatch.setenv("GEMINI_MODEL", "gemini-4-hydrogen")
-    monkeypatch.setattr("python_app.config.CONFIG_PATH", tmp_path / "missing_cfg.json")
+    monkeypatch.setattr("python_app.core.config.CONFIG_PATH", tmp_path / "missing_cfg.json")
     attempts = 0
 
     class _FakeResponse:
@@ -349,7 +349,7 @@ print("Generated 2 tests")
 ```"""
 
     with patch(
-        "python_app.ai_agent.run_prompt_with_agent",
+        "python_app.ai.generation.run_prompt_with_agent",
         new=AsyncMock(return_value=fake_generator_reply),
     ):
         res = await generate_standard_tests_with_ai(prob_dir)
@@ -423,7 +423,7 @@ out.mkdir(parents=True, exist_ok=True)
 
     events: list[tuple[str, str, bool]] = []
     mock_run = AsyncMock(side_effect=[prose_only, valid_reply])
-    with patch("python_app.ai_agent.run_prompt_with_agent", new=mock_run):
+    with patch("python_app.ai.generation.run_prompt_with_agent", new=mock_run):
         res = await generate_standard_tests_with_ai(
             prob_dir,
             on_chat_event=lambda r, t, a: events.append((r, t, a)),

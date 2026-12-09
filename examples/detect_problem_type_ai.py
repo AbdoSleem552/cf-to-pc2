@@ -17,8 +17,8 @@ from google.antigravity.types import (
     RetryConfig,
 )
 
-from python_app.ai_agent import build_problem_analysis_message, load_prompt
-from python_app.config import load_config, resolve_gemini_api_key, resolve_gemini_model
+from python_app.ai import build_problem_analysis_message, load_prompt
+from python_app.core import load_config, resolve_gemini_api_key, resolve_gemini_model
 
 
 async def main() -> None:

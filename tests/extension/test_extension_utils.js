@@ -2,7 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const utils = require("../extension/request_utils.js");
+const utils = require("../../extension/request_utils.js");
 
 test("isAllowedCodeforcesUrl permits codeforces HTTPS origins and blocks others", () => {
   assert.equal(utils.isAllowedCodeforcesUrl("https://codeforces.com/api/user.info"), true);

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..cf_parser import is_valid_submission_source
+from ..cf import is_valid_submission_source
 
 SUPPORTED_PC2_EXTENSIONS = {".cpp", ".cc", ".cxx", ".c++", ".c", ".py", ".java"}
 NON_AC_REJECTION_VERDICTS = frozenset({"WA", "RE", "TLE"})

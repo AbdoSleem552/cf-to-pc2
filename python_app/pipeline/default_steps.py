@@ -5,13 +5,16 @@ import json
 import re
 from urllib.parse import unquote, urlparse
 
-from ..cf_parser import (
+from ..bridge import CodeforcesBridgeServer
+from ..cf import (
     DetectedProblem,
+    SolutionDumpConfig,
+    SolutionFetcher,
     is_cloudflare_or_login_wall,
     parse_problems_statements_html,
     sanitize_filename,
 )
-from ..models import BridgeError
+from ..core.errors import BridgeError
 from .models import PipelineStep, ProblemContext, SkipStep
 
 HTML_WRAPPER_TEMPLATE = """<!DOCTYPE html>
@@ -237,3 +240,47 @@ DEFAULT_STEPS: tuple[PipelineStep, ...] = (
     PipelineStep("save_samples", "Save Samples", _step_save_samples),
     PipelineStep("download_images", "Download Images", _step_download_images),
 )
+
+
+def make_dump_solutions_pipeline_step(
+    server: CodeforcesBridgeServer,
+    *,
+    config: SolutionDumpConfig | None = None,
+    fetcher: SolutionFetcher | None = None,
+) -> PipelineStep:
+    """Create a PipelineStep that dumps AC/WA/TLE/RE solutions into `<problem_dir>/solutions/`."""
+    shared_fetcher = fetcher or SolutionFetcher(server)
+
+    async def _step_dump_solutions(ctx: ProblemContext) -> str:
+        def _log(msg: str) -> None:
+            ctx.emit_chat("tool", msg, step_label="Dump Solutions")
+
+        res = await shared_fetcher.dump_solutions_for_problem(
+            ctx.contest,
+            ctx.target,
+            ctx.problem.index,
+            ctx.problem_dir,
+            config=config,
+            on_log=_log,
+        )
+        for rel in res["saved_files"]:
+            if rel not in ctx.flow.saved_files:
+                ctx.flow.saved_files.append(rel)
+
+        total = int(res["total"])
+        c = res["counts"]
+        summary = f"AC:{c['AC']} WA:{c['WA']} TLE:{c['TLE']} RE:{c['RE']}"
+        if total == 0:
+            raise SkipStep(
+                "No viewable AC/WA/TLE/RE sources found (enable Coach Mode on Gym if hidden)"
+            )
+
+        ctx.emit_chat(
+            "step",
+            f"Saved {total} solution(s) ({summary}) in solutions/",
+            step_label="Dump Solutions",
+            force_emit=True,
+        )
+        return summary
+
+    return PipelineStep("dump_solutions", "Dump Solutions", _step_dump_solutions)

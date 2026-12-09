@@ -22,7 +22,7 @@ from pc2_bridge.validator import (
     _compile_submission_for_local_exec,
     _run_interactive_testcase,
 )
-from python_app.ai_agent import (
+from python_app.ai import (
     extract_interactive_scripts,
     generate_interactive_suite_with_ai,
     is_daily_quota_exhausted_error,
@@ -31,15 +31,16 @@ from python_app.ai_agent import (
     make_interactive_setup_pipeline_step,
     run_prompt_with_agent,
 )
-from python_app.cf_parser import DetectedContest, DetectedProblem, ParsedTarget
-from python_app.dumper import (
+from python_app.bridge import CodeforcesBridgeServer
+from python_app.cf import DetectedContest, DetectedProblem, ParsedTarget
+from python_app.pipeline import (
     ContestDumper,
     DumpOptions,
     PipelineStep,
     ProblemFlowState,
     StepRecord,
 )
-from python_app.output_verifier import (
+from python_app.verifier import (
     make_check_bucket_pipeline_step,
     make_finish_pipeline_step,
     make_interactive_test_ac_pipeline_step,
@@ -47,13 +48,12 @@ from python_app.output_verifier import (
     make_run_ac_pc2_pipeline_step,
     make_verify_outputs_pipeline_step,
 )
-from python_app.output_verifier import (
+from python_app.verifier import (
     test_interactive_ac_for_problem as verify_interactive_ac_for_problem,
 )
-from python_app.output_verifier import (
+from python_app.verifier import (
     test_interactive_wrong_for_problem as verify_interactive_wrong_for_problem,
 )
-from python_app.server import CodeforcesBridgeServer
 
 
 def _sample_interactive_problem_dir(tmp_path: Path) -> Path:
@@ -216,7 +216,7 @@ async def test_run_prompt_fails_fast_on_daily_quota_without_sleeping(
 ) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "dummy-key")
     monkeypatch.setenv("GEMINI_MODEL", "gemini-4-hydrogen")
-    monkeypatch.setattr("python_app.config.CONFIG_PATH", tmp_path / "missing_cfg.json")
+    monkeypatch.setattr("python_app.core.config.CONFIG_PATH", tmp_path / "missing_cfg.json")
     prompts_dir = tmp_path / "prompts"
     prompts_dir.mkdir()
     (prompts_dir / "detect_problem_type.md").write_text("Detect type.", encoding="utf-8")
@@ -280,7 +280,7 @@ async def test_run_prompt_fails_fast_on_daily_quota_without_sleeping(
     chat_events: list[tuple[str, str, bool]] = []
     with (
         patch("google.antigravity.Agent", _FakeAgent),
-        patch("python_app.ai_agent.asyncio.sleep", side_effect=_fake_sleep),
+        patch("python_app.ai.generation.asyncio.sleep", side_effect=_fake_sleep),
         pytest.raises(RuntimeError, match="Daily API quota exhausted"),
     ):
         await run_prompt_with_agent(
@@ -345,7 +345,7 @@ async def test_generate_interactive_suite_with_ai_writes_scripts_and_inputs(
         "```\n"
     )
     with patch(
-        "python_app.ai_agent.run_prompt_with_agent",
+        "python_app.ai.generation.run_prompt_with_agent",
         new=AsyncMock(return_value=fake_reply),
     ):
         res = await generate_interactive_suite_with_ai(prob_dir)
@@ -650,7 +650,7 @@ async def test_branched_graph_routes_standard_and_interactive_to_end_with_cycles
     )
 
     with patch(
-        "python_app.ai_agent.generate_interactive_suite_with_ai",
+        "python_app.ai.generation.generate_interactive_suite_with_ai",
         side_effect=_fake_gen_int,
     ):
         done_flow = await dumper.run_problem_steps(
@@ -749,13 +749,13 @@ async def test_branched_graph_routes_standard_and_interactive_to_end_with_cycles
 
 
 def test_gui_branched_canvas_and_interactive_toggle(tmp_path: Path) -> None:
-    from python_app.config import PIPELINE_NODE_CONFIG_FIELDS
-    from python_app.dpg_ui import (
+    from python_app.core import PIPELINE_NODE_CONFIG_FIELDS
+    from python_app.services import build_pipeline_steps
+    from python_app.ui import (
         DearPyGuiStudioApp,
         WorkflowNodeGraph,
         build_studio_themes,
     )
-    from python_app.services import build_pipeline_steps
 
     dpg.create_context()
     try:

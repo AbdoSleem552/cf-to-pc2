@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 import dearpygui.dearpygui as dpg
 
-from ...dumper import ProblemFlowState, StepRecord, resolve_active_branch
+from ...pipeline import ProblemFlowState, StepRecord, resolve_active_branch
 from ..theme import PALETTE, STATUS_RGBA, ThemeHandles
 
 _TRUNK_KEYS: tuple[str, ...] = (

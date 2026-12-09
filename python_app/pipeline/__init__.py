@@ -1,3 +1,5 @@
+"""DAG pipeline models, disk step cache, default steps, and ContestDumper runner."""
+
 from .cache import (
     clear_contest_step_cache,
     is_cached_step_valid,
@@ -9,6 +11,7 @@ from .default_steps import (
     HTML_WRAPPER_TEMPLATE,
     filename_from_response,
     is_cf_host_url,
+    make_dump_solutions_pipeline_step,
     merge_statement,
 )
 from .graph import (
@@ -21,6 +24,7 @@ from .graph import (
     reset_downstream_for_cycle,
 )
 from .models import (
+    CHAT_DETAILS_MARKER,
     STEP_CACHE_FILENAME,
     ChatEntry,
     DumpOptions,
@@ -35,13 +39,16 @@ from .models import (
     is_pdf_only_problem_dir,
     resolve_active_branch,
 )
+from .runner import ContestDumper, _is_cached_step_valid
 
 __all__ = [
+    "CHAT_DETAILS_MARKER",
     "DEFAULT_STEPS",
     "HTML_WRAPPER_TEMPLATE",
     "STEP_BRANCH_MAP",
     "STEP_CACHE_FILENAME",
     "ChatEntry",
+    "ContestDumper",
     "DumpOptions",
     "GraphTransition",
     "PipelineEdge",
@@ -50,6 +57,7 @@ __all__ = [
     "ProblemFlowState",
     "SkipStep",
     "StepRecord",
+    "_is_cached_step_valid",
     "build_initial_problem_flows",
     "build_pipeline_edges",
     "cached_check_cycle_feedback",
@@ -62,6 +70,7 @@ __all__ = [
     "is_pdf_only_problem_dir",
     "is_step_valid_for_branch",
     "load_problem_step_cache",
+    "make_dump_solutions_pipeline_step",
     "merge_statement",
     "reset_downstream_for_cycle",
     "resolve_active_branch",

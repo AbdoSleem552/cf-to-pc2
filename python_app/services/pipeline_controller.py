@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..ai_agent import (
+from ..ai import (
     detect_problem_type_with_ai,
     extract_pdf_statement_with_ai,
     generate_communication_suite_with_ai,
@@ -25,14 +25,16 @@ from ..ai_agent import (
     make_pdf_extract_pipeline_step,
     update_generator_with_ai,
 )
-from ..cf_parser import DetectedContest, ParsedTarget
-from ..dumper import (
+from ..bridge import CodeforcesBridgeServer
+from ..cf import DetectedContest, ParsedTarget, SolutionDumpConfig, SolutionFetcher
+from ..pipeline import (
     PipelineStep,
     ProblemFlowState,
     SkipStep,
+    make_dump_solutions_pipeline_step,
     resolve_active_branch,
 )
-from ..output_verifier import (
+from ..verifier import (
     BUCKET_CHECK_SPECS,
     check_solutions_in_pc2_for_problem,
     format_bucket_check_detail,
@@ -58,12 +60,6 @@ from ..output_verifier import (
     test_output_only_ac_for_problem,
     test_output_only_wrong_for_problem,
     verify_ac_outputs_for_problem,
-)
-from ..server import CodeforcesBridgeServer
-from ..solutions_dumper import (
-    SolutionDumpConfig,
-    SolutionFetcher,
-    make_dump_solutions_pipeline_step,
 )
 
 ChatFn = Callable[[str, str, bool], None]

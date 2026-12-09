@@ -15,8 +15,8 @@ from pc2_bridge import (
     run_interactive_in_pc2,
 )
 
-from ..config import load_config
-from ..dumper import SkipStep
+from ..core.config import load_config
+from ..core.errors import SkipStep
 from .specs import (
     NON_AC_REJECTION_VERDICTS,
     classify_pc2_verdict,

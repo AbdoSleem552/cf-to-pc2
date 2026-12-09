@@ -8,7 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from ..dumper import SkipStep
+from ..core.errors import SkipStep
 from .specs import preview_text, resolve_problem_verification_mode
 
 

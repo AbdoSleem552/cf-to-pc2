@@ -14,16 +14,16 @@ from ai_bridge import (
     build_problem_chat_message,
     load_prompt,
 )
-from python_app.ai_agent import chat_with_ai_about_problem
-from python_app.cf_parser import DetectedAttachment, DetectedContest, DetectedProblem
-from python_app.config import (
+from python_app.ai import chat_with_ai_about_problem
+from python_app.cf import DetectedAttachment, DetectedContest, DetectedProblem
+from python_app.core import (
     PIPELINE_NODE_CONFIG_FIELDS,
     AppConfig,
     load_config,
     save_config,
 )
-from python_app.dpg_ui import AgentChatPanel, build_studio_themes
-from python_app.dumper import ProblemFlowState, StepRecord
+from python_app.pipeline import ProblemFlowState, StepRecord
+from python_app.ui import AgentChatPanel, build_studio_themes
 
 
 def test_problem_chat_prompt_and_selective_context(tmp_path: Path) -> None:
@@ -68,7 +68,7 @@ async def test_chat_with_ai_about_problem_streams_reply(tmp_path: Path) -> None:
     (prob_dir / "statement.md").write_text("# A\n", encoding="utf-8")
 
     with patch(
-        "python_app.ai_agent.run_prompt_with_agent",
+        "python_app.ai.generation.run_prompt_with_agent",
         new=AsyncMock(return_value="Consider $N = 1$ edge case.\n```python\nprint(1)\n```"),
     ) as mock_run:
         res = await chat_with_ai_about_problem(
@@ -134,7 +134,7 @@ def test_agent_chat_panel_collapsible_traces_and_markdown(tmp_path: Path) -> Non
 
 
 def test_fullscreen_docked_workspace_and_sidebar_toggles(tmp_path: Path) -> None:
-    from python_app.dpg_ui import DearPyGuiStudioApp
+    from python_app.ui import DearPyGuiStudioApp
 
     app: DearPyGuiStudioApp | None = DearPyGuiStudioApp(
         host="127.0.0.1",
@@ -180,7 +180,7 @@ def test_fullscreen_docked_workspace_and_sidebar_toggles(tmp_path: Path) -> None
         gc.collect()
 
 def test_all_nodes_default_on_and_persist_when_changed(tmp_path: Path) -> None:
-    from python_app.dpg_ui import DearPyGuiStudioApp
+    from python_app.ui import DearPyGuiStudioApp
 
     cfg_path = tmp_path / "config.json"
     cfg_path.write_text(
@@ -257,7 +257,7 @@ def test_all_nodes_default_on_and_persist_when_changed(tmp_path: Path) -> None:
 
 
 def test_single_window_pages_and_modern_settings_switches(tmp_path: Path) -> None:
-    from python_app.dpg_ui import DearPyGuiStudioApp
+    from python_app.ui import DearPyGuiStudioApp
 
     cfg_path = tmp_path / "config.json"
     app: DearPyGuiStudioApp | None = DearPyGuiStudioApp(
@@ -325,7 +325,7 @@ def test_dpg_callbacks_route_tabs_models_and_nodes_via_run_callbacks(
 ) -> None:
     import dearpygui.dearpygui as dpg
 
-    from python_app.dpg_ui import DearPyGuiStudioApp
+    from python_app.ui import DearPyGuiStudioApp
 
     def _fire(item_id: int | str, app_data: object = None) -> None:
         cb = dpg.get_item_callback(item_id)
@@ -416,7 +416,7 @@ def test_agent_chat_send_shows_user_sent_and_details_toggles(
 
     import dearpygui.dearpygui as dpg
 
-    from python_app.dpg_ui import DearPyGuiStudioApp
+    from python_app.ui import DearPyGuiStudioApp
 
     def _feed_text(panel: AgentChatPanel) -> str:
         return "\n".join(
@@ -444,7 +444,7 @@ def test_agent_chat_send_shows_user_sent_and_details_toggles(
         on_chat_event("model", "Here is the explanation.", True)
         return {"reply": "Here is the explanation.", "char_count": 24}
 
-    monkeypatch.setattr("python_app.app_state.chat_with_ai_about_problem", _fake_chat)
+    monkeypatch.setattr("python_app.studio.controller.chat_with_ai_about_problem", _fake_chat)
 
     app: DearPyGuiStudioApp | None = DearPyGuiStudioApp(
         host="127.0.0.1",
@@ -536,7 +536,7 @@ def test_pipeline_graph_fullscreen_focus_links_and_viewport_bounds(
 ) -> None:
     import dearpygui.dearpygui as dpg
 
-    from python_app.dpg_ui import DearPyGuiStudioApp
+    from python_app.ui import DearPyGuiStudioApp
 
     app: DearPyGuiStudioApp | None = DearPyGuiStudioApp(
         host="127.0.0.1",
@@ -749,7 +749,7 @@ def test_import_clean_flow_settings_workspace_and_active_model_format(
 ) -> None:
     import dearpygui.dearpygui as dpg
 
-    from python_app.dpg_ui import DearPyGuiStudioApp
+    from python_app.ui import DearPyGuiStudioApp
 
     def _fire(item_id: int | str, app_data: object = None) -> None:
         dpg.run_callbacks(
@@ -927,7 +927,7 @@ def test_model_test_chat_sends_custom_message_and_renders_reply(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from python_app.dpg_ui import DearPyGuiStudioApp
+    from python_app.ui import DearPyGuiStudioApp
 
     cfg_path = tmp_path / "config.json"
     save_config(AppConfig(gemini_api_key=""), cfg_path)
@@ -965,7 +965,7 @@ def test_model_test_chat_sends_custom_message_and_renders_reply(
             "elapsed_ms": 42,
         }
 
-    monkeypatch.setattr("python_app.app_state.test_model_profile", _fake_test_profile)
+    monkeypatch.setattr("python_app.studio.controller.test_model_profile", _fake_test_profile)
     try:
         app.show_stage("system")
         sv = app.system_view
@@ -1022,8 +1022,8 @@ def test_linux_dpi_detection_font_fallback_and_icon_scaling(
 ) -> None:
     import sys
 
-    from python_app.dpg_ui import DearPyGuiStudioApp
-    from python_app.dpg_ui import theme as ui_theme
+    from python_app.ui import DearPyGuiStudioApp
+    from python_app.ui import theme as ui_theme
 
     # Verify explicit UI scale override and Linux Xft.dpi / GDK_SCALE / xrandr probes
     monkeypatch.setenv("CF_STUDIO_UI_SCALE", "1.5")
@@ -1099,8 +1099,8 @@ def test_separated_credentials_tab_multi_keys_and_model_form_visibility(
 ) -> None:
     import dearpygui.dearpygui as dpg
 
-    from python_app.config import load_config
-    from python_app.dpg_ui import DearPyGuiStudioApp
+    from python_app.core import load_config
+    from python_app.ui import DearPyGuiStudioApp
 
     def _fire(item_id: int | str, app_data: object = None) -> None:
         cb = dpg.get_item_callback(item_id)

@@ -12,7 +12,7 @@ from aiohttp import ContentTypeError, WSMsgType, web
 
 from ai_bridge.protocols.gemini_web import set_bridge_server
 
-from .models import (
+from .protocol import (
     BridgeError,
     ExtensionNotConnectedError,
     ExtensionRequest,

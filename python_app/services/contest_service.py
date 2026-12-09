@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from ..cf_parser import DetectedContest, DetectedProblem
-from ..dumper import ContestDumper, ProblemFlowState
-from ..problem_db import ProblemDatabase, ProblemDBEntry
+from ..cf import DetectedContest, DetectedProblem
+from ..library import ProblemDatabase, ProblemDBEntry
+from ..pipeline import ContestDumper, ProblemFlowState
 
 
 def ensure_problem_dir_seeded(

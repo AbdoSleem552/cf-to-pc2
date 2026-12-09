@@ -22,7 +22,7 @@ from pc2_bridge.validator import (
     _run_communication_testcase,
     _run_custom_checker_testcase,
 )
-from python_app.ai_agent import (
+from python_app.ai import (
     extract_local_pdf_text,
     extract_pdf_statement_with_ai,
     generate_communication_suite_with_ai,
@@ -34,9 +34,9 @@ from python_app.ai_agent import (
     make_output_only_setup_pipeline_step,
     make_pdf_extract_pipeline_step,
 )
-from python_app.cf_parser import DetectedContest, DetectedProblem
-from python_app.dpg_ui import DearPyGuiStudioApp, WorkflowNodeGraph
-from python_app.dumper import (
+from python_app.bridge import CodeforcesBridgeServer
+from python_app.cf import DetectedContest, DetectedProblem
+from python_app.pipeline import (
     ContestDumper,
     DumpOptions,
     ProblemFlowState,
@@ -44,7 +44,8 @@ from python_app.dumper import (
     load_problem_step_cache,
     resolve_active_branch,
 )
-from python_app.output_verifier import (
+from python_app.ui import DearPyGuiStudioApp, WorkflowNodeGraph
+from python_app.verifier import (
     make_checker_test_ac_pipeline_step,
     make_checker_test_wrong_pipeline_step,
     make_comm_test_ac_pipeline_step,
@@ -53,7 +54,6 @@ from python_app.output_verifier import (
     make_output_only_test_ac_pipeline_step,
     make_output_only_test_wrong_pipeline_step,
 )
-from python_app.server import CodeforcesBridgeServer
 
 
 def _write_fake_pdf(path: Path, body_text: str) -> None:
@@ -355,7 +355,7 @@ async def test_pdf_extract_routes_to_custom_checker_with_cycle_and_cache(
     )
 
     with patch(
-        "python_app.ai_agent.run_prompt_with_agent",
+        "python_app.ai.generation.run_prompt_with_agent",
         new=AsyncMock(
             side_effect=[
                 pdf_ai_reply,
@@ -434,7 +434,7 @@ async def test_comm_and_output_only_ai_suite_generators(tmp_path: Path) -> None:
     h_code = "import sys\nsys.exit(42)\n"
 
     with patch(
-        "python_app.ai_agent.run_prompt_with_agent",
+        "python_app.ai.generation.run_prompt_with_agent",
         new=AsyncMock(
             return_value=f"```python\n# file: generator.py\n{g_code}```\n```python\n# file: harness.py\n{h_code}```"
         ),
@@ -456,7 +456,7 @@ async def test_comm_and_output_only_ai_suite_generators(tmp_path: Path) -> None:
     (pdf_prob / "problem_type.json").write_text(json.dumps({"problem_type": "pdf_only"}), encoding="utf-8")
     _write_fake_pdf(tmp_path / "attachments" / "main.pdf", "Sample PDF content")
     with patch(
-        "python_app.ai_agent.run_prompt_with_agent",
+        "python_app.ai.generation.run_prompt_with_agent",
         new=AsyncMock(
             return_value=json.dumps(
                 {

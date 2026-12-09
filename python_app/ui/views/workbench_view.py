@@ -6,10 +6,12 @@ from typing import Any, Literal
 
 import dearpygui.dearpygui as dpg
 
-from ...app_state import StudioController, open_path_in_os
-from ...cf_parser import DetectedProblem
-from ...dumper import ProblemFlowState, resolve_active_branch
-from ...pipeline import is_step_valid_for_branch
+from ...cf import DetectedProblem
+from ...pipeline import (
+    ProblemFlowState,
+    is_step_valid_for_branch,
+    resolve_active_branch,
+)
 from ...services import (
     build_fallback_pipeline_steps,
     build_pipeline_steps,
@@ -18,8 +20,19 @@ from ...services import (
     format_problem_scripts,
     format_problem_statement,
 )
+from ...studio import StudioController, open_path_in_os
 from ..components import AgentChatPanel, WorkflowNodeGraph
-from ..theme import PALETTE, STATUS_RGBA, ThemeHandles
+from ..theme import PALETTE, ThemeHandles
+from ..widgets import (
+    STATUS_GLYPHS,
+    ConfirmDialog,
+    card,
+    format_status_badge,
+    heading_text,
+    set_item_enabled,
+    status_badge,
+    toolbar_row,
+)
 
 WorkbenchSubtab = Literal["pipeline", "statement", "scripts"]
 
@@ -38,9 +51,12 @@ class WorkbenchView:
         parent: int | str,
         controller: StudioController,
         themes: ThemeHandles,
+        *,
+        confirm_dialog: ConfirmDialog | None = None,
     ) -> None:
         self.ctrl = controller
         self.themes = themes
+        self._confirm = confirm_dialog
         self._rail_btns: dict[str, int | str] = {}
         self._step_rows: list[int | str] = []
         self._subtab_btns: dict[WorkbenchSubtab, int | str] = {}
@@ -60,49 +76,46 @@ class WorkbenchView:
             dpg.group(horizontal=True) as self.workspace_row,
         ):
             # Left Rail: Problem Switcher & Global Problem Actions
-            with dpg.child_window(
-                width=225, border=True, no_scrollbar=True, no_scroll_with_mouse=True
-            ) as self.left_rail:
-                rail = self.left_rail
-                dpg.bind_item_theme(rail, themes.card_child)
-                rh = dpg.add_text("Problems", color=PALETTE["text"])
-                if themes.heading_font is not None:
-                    dpg.bind_item_font(rh, themes.heading_font)
-                self.rail_contest_lbl = dpg.add_text("No contest loaded", color=PALETTE["muted"])
+            with card(themes, kind="card", width=235) as self.left_rail:
+                heading_text("Problems", themes)
+                self.rail_contest_lbl = dpg.add_text(
+                    "No contest loaded", color=PALETTE["muted"]
+                )
                 dpg.add_separator()
                 self.rail_list = dpg.add_child_window(height=-196, border=False)
                 dpg.add_separator()
 
-                run_btn = dpg.add_button(
+                self.run_btn = dpg.add_button(
                     label="Run Full Pipeline",
                     width=-1,
                     callback=self._run_full_graph,
                 )
-                dpg.bind_item_theme(run_btn, themes.primary_btn)
-                stop_btn = dpg.add_button(
+                dpg.bind_item_theme(self.run_btn, themes.primary_btn)
+                self.stop_btn = dpg.add_button(
                     label="Stop Active Run",
                     width=-1,
+                    enabled=False,
                     callback=self.ctrl.stop_active_task,
                 )
-                dpg.bind_item_theme(stop_btn, themes.danger_btn)
-                save_btn = dpg.add_button(
+                dpg.bind_item_theme(self.stop_btn, themes.danger_btn)
+                self.save_btn = dpg.add_button(
                     label="Save to Problem DB",
                     width=-1,
                     callback=self._save_to_db,
                 )
-                dpg.bind_item_theme(save_btn, themes.secondary_btn)
-                open_btn = dpg.add_button(
+                dpg.bind_item_theme(self.save_btn, themes.secondary_btn)
+                self.open_btn = dpg.add_button(
                     label="Open Problem Folder",
                     width=-1,
                     callback=self._open_active_folder,
                 )
-                dpg.bind_item_theme(open_btn, themes.secondary_btn)
-                clr_cache_btn = dpg.add_button(
+                dpg.bind_item_theme(self.open_btn, themes.secondary_btn)
+                self.clr_cache_btn = dpg.add_button(
                     label="Clear Step Cache",
                     width=-1,
-                    callback=self.ctrl.clear_problem_cache,
+                    callback=self._on_clear_cache_clicked,
                 )
-                dpg.bind_item_theme(clr_cache_btn, themes.secondary_btn)
+                dpg.bind_item_theme(self.clr_cache_btn, themes.secondary_btn)
 
             # Center Workspace: Active Banner + Segmented Sub-Tabs
             self.center_pane = dpg.add_child_window(
@@ -110,128 +123,96 @@ class WorkbenchView:
             )
             dpg.bind_item_theme(self.center_pane, themes.transparent_child)
             with dpg.group(parent=self.center_pane):
-                with dpg.child_window(
-                    height=60, border=True, no_scrollbar=True, no_scroll_with_mouse=True
-                ) as self.banner_card:
-                    dpg.bind_item_theme(self.banner_card, themes.card_child)
-                    with dpg.table(
-                        header_row=False,
-                        policy=dpg.mvTable_SizingStretchProp,
-                        borders_innerH=False,
-                        borders_outerH=False,
-                        borders_innerV=False,
-                        borders_outerV=False,
-                    ):
-                        dpg.add_table_column(init_width_or_weight=1.0)
-                        dpg.add_table_column(width_fixed=True)
-                        with dpg.table_row():
-                            with dpg.group(horizontal=True):
-                                self.problem_title_txt = dpg.add_text(
-                                    "Select a problem from 1. Import or the left rail",
-                                    color=PALETTE["text"],
-                                )
-                                if themes.heading_font is not None:
-                                    dpg.bind_item_font(self.problem_title_txt, themes.heading_font)
-                                dpg.add_spacer(width=12)
-                                self.branch_badge_txt = dpg.add_text("", color=PALETTE["teal"])
-                            with dpg.group(horizontal=True):
-                                self.dock_chat_btn = dpg.add_image_button(
-                                    themes.icons["dock_left"],
-                                    width=18,
-                                    height=18,
-                                    callback=self.toggle_chat_side,
-                                )
-                                dpg.bind_item_theme(self.dock_chat_btn, themes.icon_btn)
-                                with dpg.tooltip(self.dock_chat_btn):
-                                    dpg.add_text("Move Agent Chat Left / Right")
-                                self.toggle_chat_btn = dpg.add_image_button(
-                                    themes.icons["chevron_right"],
-                                    width=18,
-                                    height=18,
-                                    callback=self._toggle_chat,
-                                )
-                                dpg.bind_item_theme(self.toggle_chat_btn, themes.icon_btn)
-                                with dpg.tooltip(self.toggle_chat_btn):
-                                    dpg.add_text("Show / Hide Agent Chat")
+                with (
+                    card(themes, kind="card", height=60) as self.banner_card,
+                    toolbar_row(),
+                ):
+                    with dpg.group(horizontal=True):
+                        self.problem_title_txt = heading_text(
+                            "Select a problem from 1 · Import or the left rail",
+                            themes,
+                        )
+                        dpg.add_spacer(width=12)
+                        self.branch_badge_txt = dpg.add_text(
+                            "", color=PALETTE["teal"]
+                        )
+                    with dpg.group(horizontal=True):
+                        self.dock_chat_btn = dpg.add_image_button(
+                            themes.icons["dock_left"],
+                            width=18,
+                            height=18,
+                            callback=self.toggle_chat_side,
+                        )
+                        dpg.bind_item_theme(self.dock_chat_btn, themes.icon_btn)
+                        with dpg.tooltip(self.dock_chat_btn):
+                            dpg.add_text("Move Agent Chat Left / Right")
+                        self.toggle_chat_btn = dpg.add_image_button(
+                            themes.icons["chevron_right"],
+                            width=18,
+                            height=18,
+                            callback=self._toggle_chat,
+                        )
+                        dpg.bind_item_theme(self.toggle_chat_btn, themes.icon_btn)
+                        with dpg.tooltip(self.toggle_chat_btn):
+                            dpg.add_text("Show / Hide Agent Chat")
 
                 # Segmented Sub-Tab Strip (left) + Inline Graph Toolbar Controls (right)
-                with dpg.group() as self.subtab_strip, dpg.table(
-                    header_row=False,
-                    policy=dpg.mvTable_SizingStretchProp,
-                    borders_innerH=False,
-                    borders_outerH=False,
-                    borders_innerV=False,
-                    borders_outerV=False,
-                ):
-                    dpg.add_table_column(init_width_or_weight=1.0)
-                    dpg.add_table_column(width_fixed=True)
-                    with dpg.table_row():
-                        with dpg.group(horizontal=True):
-                            for key, lbl in _WB_SUBTABS:
-                                tbtn = dpg.add_button(
-                                    label=lbl,
-                                    user_data=key,
-                                    callback=self._on_subtab_clicked,
-                                )
-                                self._subtab_btns[key] = tbtn
-                        self.subtab_controls_slot = dpg.add_group(horizontal=True)
+                with dpg.group() as self.subtab_strip, toolbar_row():
+                    with dpg.group(horizontal=True):
+                        for key, lbl in _WB_SUBTABS:
+                            tbtn = dpg.add_button(
+                                label=lbl,
+                                user_data=key,
+                                callback=self._on_subtab_clicked,
+                            )
+                            self._subtab_btns[key] = tbtn
+                    self.subtab_controls_slot = dpg.add_group(horizontal=True)
 
                 # Sub-panel 1: Workflow Pipeline & Steps Ledger
                 with dpg.group() as pipe_panel:
                     self._subtab_panels["pipeline"] = pipe_panel
 
-                    # Compact Full-Screen Action Strip (visible only when Graph Full Screen is active)
-                    with dpg.child_window(
-                        height=54,
-                        border=True,
-                        no_scrollbar=True,
-                        no_scroll_with_mouse=True,
-                        show=False,
-                    ) as self.fs_bar:
-                        dpg.bind_item_theme(self.fs_bar, themes.subcard_child)
-                        with dpg.table(
-                            header_row=False,
-                            policy=dpg.mvTable_SizingStretchProp,
-                            borders_innerH=False,
-                            borders_outerH=False,
-                            borders_innerV=False,
-                            borders_outerV=False,
-                        ):
-                            dpg.add_table_column(init_width_or_weight=1.0)
-                            dpg.add_table_column(width_fixed=True)
-                            with dpg.table_row():
-                                with dpg.group(horizontal=True):
-                                    exit_fs_btn = dpg.add_button(
-                                        label="<- Exit Full Screen (Esc)",
-                                        callback=self._exit_graph_fullscreen,
-                                    )
-                                    dpg.bind_item_theme(exit_fs_btn, themes.secondary_btn)
-                                    dpg.add_spacer(width=10)
-                                    self.fs_status_txt = dpg.add_text(
-                                        "Full Screen Pipeline Graph", color=PALETTE["text"]
-                                    )
-                                    dpg.add_spacer(width=14)
-                                    fs_run_all = dpg.add_button(
-                                        label="Run Full Pipeline",
-                                        callback=self._run_full_graph,
-                                    )
-                                    dpg.bind_item_theme(fs_run_all, themes.primary_btn)
-                                    fs_run_one = dpg.add_button(
-                                        label="Run Selected",
-                                        callback=self._run_selected_step,
-                                    )
-                                    dpg.bind_item_theme(fs_run_one, themes.secondary_btn)
-                                    fs_start_here = dpg.add_button(
-                                        label="Start From Selected ->",
-                                        callback=self._start_from_selected_step,
-                                    )
-                                    dpg.bind_item_theme(fs_start_here, themes.primary_btn)
-                                    fs_stop = dpg.add_button(
-                                        label="Stop",
-                                        callback=self.ctrl.stop_active_task,
-                                    )
-                                    dpg.bind_item_theme(fs_stop, themes.danger_btn)
-                                self.fs_controls_slot = dpg.add_group(horizontal=True)
+                    with (
+                        card(
+                            themes, kind="subcard", height=54, show=False
+                        ) as self.fs_bar,
+                        toolbar_row(),
+                    ):
+                        with dpg.group(horizontal=True):
+                            exit_fs_btn = dpg.add_button(
+                                label="<- Exit Full Screen (Esc)",
+                                callback=self._exit_graph_fullscreen,
+                            )
+                            dpg.bind_item_theme(exit_fs_btn, themes.secondary_btn)
+                            dpg.add_spacer(width=10)
+                            self.fs_status_txt = dpg.add_text(
+                                "Full Screen Pipeline Graph", color=PALETTE["text"]
+                            )
+                            dpg.add_spacer(width=14)
+                            self.fs_run_all = dpg.add_button(
+                                label="Run Full Pipeline",
+                                callback=self._run_full_graph,
+                            )
+                            dpg.bind_item_theme(self.fs_run_all, themes.primary_btn)
+                            self.fs_run_one = dpg.add_button(
+                                label="Run Selected",
+                                callback=self._run_selected_step,
+                            )
+                            dpg.bind_item_theme(self.fs_run_one, themes.secondary_btn)
+                            self.fs_start_here = dpg.add_button(
+                                label="Start From Selected ->",
+                                callback=self._start_from_selected_step,
+                            )
+                            dpg.bind_item_theme(
+                                self.fs_start_here, themes.primary_btn
+                            )
+                            self.fs_stop = dpg.add_button(
+                                label="Stop",
+                                enabled=False,
+                                callback=self.ctrl.stop_active_task,
+                            )
+                            dpg.bind_item_theme(self.fs_stop, themes.danger_btn)
+                        self.fs_controls_slot = dpg.add_group(horizontal=True)
 
                     self.graph = WorkflowNodeGraph(
                         parent=pipe_panel,
@@ -248,31 +229,22 @@ class WorkbenchView:
                     )
 
                     # Collapsible Bottom Steps Ledger Drawer
-                    with dpg.child_window(border=True) as self.ledger_card:
-                        dpg.bind_item_theme(self.ledger_card, themes.card_child)
-                        with dpg.table(
-                            header_row=False,
-                            policy=dpg.mvTable_SizingStretchProp,
-                            borders_innerH=False,
-                            borders_outerH=False,
-                            borders_innerV=False,
-                            borders_outerV=False,
-                        ):
-                            dpg.add_table_column(init_width_or_weight=1.0)
-                            dpg.add_table_column(width_fixed=True)
-                            with dpg.table_row():
-                                self.steps_header_txt = dpg.add_text(
-                                    "Steps", color=PALETTE["text"]
-                                )
-                                self.steps_toggle_btn = dpg.add_image_button(
-                                    themes.icons["chevron_down"],
-                                    width=18,
-                                    height=18,
-                                    callback=self.toggle_steps_drawer,
-                                )
-                                dpg.bind_item_theme(self.steps_toggle_btn, themes.icon_btn)
-                                with dpg.tooltip(self.steps_toggle_btn):
-                                    dpg.add_text("Collapse / Expand Steps List")
+                    with card(
+                        themes, kind="card", scrollable=True
+                    ) as self.ledger_card:
+                        with toolbar_row():
+                            self.steps_header_txt = dpg.add_text(
+                                "Steps", color=PALETTE["text"]
+                            )
+                            self.steps_toggle_btn = dpg.add_image_button(
+                                themes.icons["chevron_down"],
+                                width=18,
+                                height=18,
+                                callback=self.toggle_steps_drawer,
+                            )
+                            dpg.bind_item_theme(self.steps_toggle_btn, themes.icon_btn)
+                            with dpg.tooltip(self.steps_toggle_btn):
+                                dpg.add_text("Collapse / Expand Steps List")
                         self.steps_table = dpg.add_table(
                             header_row=True,
                             resizable=True,
@@ -281,16 +253,31 @@ class WorkbenchView:
                             borders_innerH=True,
                             borders_outerH=True,
                         )
-                        dpg.add_table_column(parent=self.steps_table, label="Step", init_width_or_weight=0.28)
-                        dpg.add_table_column(parent=self.steps_table, label="Status", init_width_or_weight=0.14)
-                        dpg.add_table_column(parent=self.steps_table, label="Detail", init_width_or_weight=0.44)
-                        dpg.add_table_column(parent=self.steps_table, label="Select", init_width_or_weight=0.14)
+                        dpg.add_table_column(
+                            parent=self.steps_table,
+                            label="Step",
+                            init_width_or_weight=0.28,
+                        )
+                        dpg.add_table_column(
+                            parent=self.steps_table,
+                            label="Status",
+                            init_width_or_weight=0.16,
+                        )
+                        dpg.add_table_column(
+                            parent=self.steps_table,
+                            label="Detail",
+                            init_width_or_weight=0.42,
+                        )
+                        dpg.add_table_column(
+                            parent=self.steps_table,
+                            label="Select",
+                            init_width_or_weight=0.14,
+                        )
 
                 # Sub-panel 2: Statement & Samples
                 with dpg.group(show=False) as stmt_panel:
                     self._subtab_panels["statement"] = stmt_panel
-                    with dpg.child_window(height=340, border=True) as stmt_card:
-                        dpg.bind_item_theme(stmt_card, themes.card_child)
+                    with card(themes, kind="card", height=340, scrollable=True):
                         dpg.add_text("Problem Statement", color=PALETTE["accent"])
                         self.stmt_input = dpg.add_input_text(
                             multiline=True,
@@ -298,8 +285,7 @@ class WorkbenchView:
                             width=-1,
                             height=-1,
                         )
-                    with dpg.child_window(border=True) as samp_card:
-                        dpg.bind_item_theme(samp_card, themes.card_child)
+                    with card(themes, kind="card", scrollable=True):
                         dpg.add_text("Parsed Samples", color=PALETTE["teal"])
                         self.samples_input = dpg.add_input_text(
                             multiline=True,
@@ -313,9 +299,10 @@ class WorkbenchView:
                 # Sub-panel 3: Generated Scripts & Reports
                 with dpg.group(show=False) as scr_panel:
                     self._subtab_panels["scripts"] = scr_panel
-                    with dpg.child_window(height=340, border=True) as scr_card:
-                        dpg.bind_item_theme(scr_card, themes.card_child)
-                        dpg.add_text("Generated Python Scripts", color=PALETTE["accent"])
+                    with card(themes, kind="card", height=340, scrollable=True):
+                        dpg.add_text(
+                            "Generated Python Scripts", color=PALETTE["accent"]
+                        )
                         self.scripts_input = dpg.add_input_text(
                             multiline=True,
                             readonly=True,
@@ -324,9 +311,11 @@ class WorkbenchView:
                         )
                         if themes.mono_font is not None:
                             dpg.bind_item_font(self.scripts_input, themes.mono_font)
-                    with dpg.child_window(border=True) as info_card:
-                        dpg.bind_item_theme(info_card, themes.card_child)
-                        dpg.add_text("Files, Manifests & PC^2 Verification Reports", color=PALETTE["teal"])
+                    with card(themes, kind="card", scrollable=True):
+                        dpg.add_text(
+                            "Files, Manifests & PC^2 Verification Reports",
+                            color=PALETTE["teal"],
+                        )
                         self.files_input = dpg.add_input_text(
                             multiline=True,
                             readonly=True,
@@ -351,6 +340,32 @@ class WorkbenchView:
             )
 
         self.select_subtab("pipeline")
+        self.refresh_busy_state()
+
+    def refresh_busy_state(self) -> None:
+        """Enable Stop only while a background task is active; disable Run actions while busy."""
+        busy = bool(self.ctrl.busy)
+        has_prob = bool(self.ctrl.current_contest and self.ctrl.active_problem_index)
+        set_item_enabled(self.run_btn, (not busy) and has_prob)
+        set_item_enabled(self.stop_btn, busy)
+        set_item_enabled(self.save_btn, (not busy) and has_prob)
+        set_item_enabled(self.open_btn, has_prob)
+        set_item_enabled(self.clr_cache_btn, (not busy) and has_prob)
+        set_item_enabled(self.fs_run_all, (not busy) and has_prob)
+        set_item_enabled(self.fs_run_one, (not busy) and has_prob)
+        set_item_enabled(self.fs_start_here, (not busy) and has_prob)
+        set_item_enabled(self.fs_stop, busy)
+
+    def _on_clear_cache_clicked(self) -> None:
+        if self._confirm is not None:
+            self._confirm.ask(
+                title="Clear Step Cache?",
+                message="Clear cached step outputs for the active contest so steps re-run cleanly?",
+                confirm_label="Clear Cache",
+                on_confirm=self.ctrl.clear_problem_cache,
+            )
+        else:
+            self.ctrl.clear_problem_cache()
 
     def select_subtab(self, tab: WorkbenchSubtab) -> None:
         if tab not in self._subtab_panels:
@@ -404,7 +419,9 @@ class WorkbenchView:
             vh = int(dpg.get_viewport_client_height() or 0)
             if vh > 200:
                 reserve = round(380 * self._zoom_scale)
-                target = min(target, max(round(220 * self._zoom_scale), vh - reserve))
+                target = min(
+                    target, max(round(220 * self._zoom_scale), vh - reserve)
+                )
         return target
 
     def apply_zoom(self, scale: float, *, font_global_scale: float = 1.0) -> None:
@@ -413,7 +430,7 @@ class WorkbenchView:
         for btn in (self.dock_chat_btn, self.toggle_chat_btn, self.steps_toggle_btn):
             if dpg.does_item_exist(btn):
                 dpg.configure_item(btn, width=icon_px, height=icon_px)
-        dpg.configure_item(self.left_rail, width=max(180, round(225 * scale)))
+        dpg.configure_item(self.left_rail, width=max(190, round(235 * scale)))
         dpg.configure_item(self.rail_list, height=-max(155, round(196 * scale)))
         dpg.configure_item(self.banner_card, height=max(50, round(60 * scale)))
         dpg.configure_item(self.fs_bar, height=max(46, round(54 * scale)))
@@ -449,7 +466,11 @@ class WorkbenchView:
         )
 
     def _update_center_pane_width(self) -> None:
-        if self._graph_fullscreen or not self._chat_visible or self._chat_side == "left":
+        if (
+            self._graph_fullscreen
+            or not self._chat_visible
+            or self._chat_side == "left"
+        ):
             dpg.configure_item(self.center_pane, width=-1)
         else:
             dpg.configure_item(
@@ -471,7 +492,9 @@ class WorkbenchView:
         dpg.configure_item(self.toggle_chat_btn, texture_tag=self.themes.icons[chev])
 
     def toggle_chat_side(self) -> None:
-        new_side: Literal["right", "left"] = "left" if self._chat_side == "right" else "right"
+        new_side: Literal["right", "left"] = (
+            "left" if self._chat_side == "right" else "right"
+        )
         self.set_chat_side(new_side)
 
     def set_chat_side(self, side: Literal["right", "left"]) -> None:
@@ -528,7 +551,7 @@ class WorkbenchView:
         return prob, flow
 
     def _run_full_graph(self) -> None:
-        if self.ctrl.active_problem_index:
+        if not self.ctrl.busy and self.ctrl.active_problem_index:
             self.ctrl.run_problem_graph(self.ctrl.active_problem_index)
 
     def _can_start_from_step(self, step_key: str) -> bool:
@@ -548,12 +571,12 @@ class WorkbenchView:
 
     def _run_step(self, step_key: str) -> None:
         self.ctrl.selected_step_key = step_key
-        if self.ctrl.active_problem_index and step_key:
+        if not self.ctrl.busy and self.ctrl.active_problem_index and step_key:
             self.ctrl.run_single_step(self.ctrl.active_problem_index, step_key)
 
     def _start_from_step(self, step_key: str) -> None:
         self.ctrl.selected_step_key = step_key
-        if self.ctrl.active_problem_index and step_key:
+        if not self.ctrl.busy and self.ctrl.active_problem_index and step_key:
             self.ctrl.run_problem_graph(
                 self.ctrl.active_problem_index, force_from_key=step_key
             )
@@ -602,19 +625,21 @@ class WorkbenchView:
             dpg.configure_item(self.steps_header_txt, default_value="Steps")
             return
 
-        col = STATUS_RGBA.get(step.status, PALETTE["muted"])
+        badge_txt, col = format_status_badge(step.status, max_len=20)
         dpg.configure_item(
             self.steps_header_txt,
-            default_value=f"Steps  (Selected: {step.label} [{step.status.upper()}])",
+            default_value=f"Steps  ·  Selected: {step.label}  ({badge_txt})",
         )
         dpg.configure_item(
             self.fs_status_txt,
-            default_value=f"{self.ctrl.active_problem_index or '-'}: {step.label} [{step.status.upper()}]",
+            default_value=f"{self.ctrl.active_problem_index or '-'}: {step.label} ({badge_txt})",
             color=col,
         )
 
     def refresh(self, *, force: bool = False) -> None:
         self.graph.poll_node_selection()
+        self.refresh_busy_state()
+
         contest = self.ctrl.current_contest
         if contest is None:
             dpg.configure_item(self.rail_contest_lbl, default_value="No contest loaded")
@@ -624,15 +649,21 @@ class WorkbenchView:
                 self._rail_sig = ("empty",)
             dpg.configure_item(
                 self.problem_title_txt,
-                default_value="Detect or import a contest in 1. Import first.",
+                default_value="Detect or import a contest in 1 · Import first.",
             )
             self.chat_panel.render_flow(None, force=True)
             return
 
-        rail_statuses: list[tuple[str, str]] = []
+        rail_statuses: list[tuple[str, str, str]] = []
         for p in contest.problems:
             fl_r = self.ctrl.problem_flows.get(p.index)
-            rail_statuses.append((p.index, fl_r.overall_status if fl_r is not None else "pending"))
+            rail_statuses.append(
+                (
+                    p.index,
+                    fl_r.overall_status if fl_r is not None else "pending",
+                    fl_r.current_step_label if fl_r is not None else "",
+                )
+            )
         rail_sig = (
             contest.contest_id,
             self.ctrl.active_problem_index,
@@ -648,10 +679,15 @@ class WorkbenchView:
             self._rail_btns.clear()
             for prob in contest.problems:
                 flow_opt = self.ctrl.problem_flows.get(prob.index)
-                tag = flow_opt.overall_status[:3].upper() if flow_opt else "IDL"
+                overall = flow_opt.overall_status if flow_opt else "pending"
+                step_lbl = flow_opt.current_step_label if flow_opt else ""
+                glyph = STATUS_GLYPHS.get(overall.lower(), "○")
+                short_name = (
+                    prob.name if len(prob.name) <= 20 else f"{prob.name[:19]}…"
+                )
                 btn = dpg.add_button(
                     parent=self.rail_list,
-                    label=f"{prob.index} · {prob.name[:16]} [{tag}]",
+                    label=f"{glyph}  {prob.index} · {short_name}",
                     width=-1,
                     user_data=prob.index,
                     callback=self._on_open_rail_problem,
@@ -662,6 +698,14 @@ class WorkbenchView:
                     else self.themes.secondary_btn
                 )
                 dpg.bind_item_theme(btn, theme)
+                badge_txt, badge_col = format_status_badge(overall, step_lbl)
+                with dpg.tooltip(btn):
+                    dpg.add_text(
+                        f"{prob.index}. {prob.name}", color=PALETTE["text"]
+                    )
+                    dpg.add_text(badge_txt, color=badge_col)
+                    if prob.url:
+                        dpg.add_text(prob.url, color=PALETTE["muted"])
                 self._rail_btns[prob.index] = btn
 
         pair = self._active_pair()
@@ -700,11 +744,10 @@ class WorkbenchView:
                     dpg.delete_item(r)
             self._step_rows.clear()
             for step in flow.steps:
-                col = STATUS_RGBA.get(step.status, PALETTE["muted"])
                 with dpg.table_row(parent=self.steps_table) as row_id:
                     self._step_rows.append(row_id)
                     dpg.add_text(step.label, color=PALETTE["text"])
-                    dpg.add_text(step.status, color=col)
+                    status_badge(step.status, max_len=18)
                     detail_txt = (
                         ""
                         if (step.detail or "").strip().lower().startswith("cached")
@@ -712,7 +755,9 @@ class WorkbenchView:
                     )
                     dpg.add_text(detail_txt, color=PALETTE["muted"])
                     sel_btn = dpg.add_button(
-                        label="Selected" if step.key == self.ctrl.selected_step_key else "Inspect",
+                        label="Selected"
+                        if step.key == self.ctrl.selected_step_key
+                        else "Inspect",
                         user_data=step.key,
                         callback=self._on_ledger_select,
                     )

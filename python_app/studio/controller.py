@@ -1,15 +1,13 @@
-"""Framework-agnostic StudioController, reactive store, and async bridge runtime."""
+"""Framework-agnostic StudioController and reactive state store."""
 
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
+import datetime as dt
 import functools
 import logging
-import os
-import queue
-import threading
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -17,14 +15,21 @@ from ai_bridge.backends import list_google_models, test_model_profile
 from ai_bridge.models import ApiKeyEntry, ModelProfile
 from pc2_bridge.runner import verify_pc2_contest_load
 
-from .ai_agent import chat_with_ai_about_problem
-from .cf_parser import DetectedContest, DetectedProblem
-from .config import (
+from ..ai import chat_with_ai_about_problem
+from ..cf import (
+    DetectedContest,
+    DetectedProblem,
+    SolutionDumpConfig,
+    SolutionFetcher,
+)
+from ..core import (
     CONFIG_PATH,
     DUMP_OPTION_CONFIG_FIELDS,
     PIPELINE_NODE_CONFIG_FIELDS,
     REPO_ROOT,
     AppConfig,
+    SkipStep,
+    TaskCancelledError,
     load_config,
     remove_api_key,
     remove_model_profile,
@@ -34,22 +39,22 @@ from .config import (
     upsert_api_key,
     upsert_model_profile,
 )
-from .dumper import (
+from ..library import (
+    ProblemDatabase,
+    ProblemDBEntry,
+    add_problem_from_url_to_db,
+)
+from ..pipeline import (
     DEFAULT_STEPS,
-    ContestDumper,
     DumpOptions,
     ProblemFlowState,
-    SkipStep,
     StepRecord,
     clear_contest_step_cache,
+    is_step_valid_for_branch,
     resolve_active_branch,
     save_problem_step_cache,
 )
-from .models import BridgeError
-from .pipeline import is_step_valid_for_branch
-from .problem_db import ProblemDatabase, ProblemDBEntry, add_problem_from_url_to_db
-from .server import CodeforcesBridgeServer
-from .services import (
+from ..services import (
     PipelineRunConfig,
     build_fallback_pipeline_steps,
     build_pipeline_steps,
@@ -57,142 +62,23 @@ from .services import (
     ensure_problem_dir_seeded,
     save_contest_problems_to_db,
 )
-from .solutions_dumper import SolutionDumpConfig, SolutionFetcher
+from .runtime import AsyncBridgeRuntime
 
 logger = logging.getLogger("cf_bridge.studio")
 
 StageName = Literal["import", "workbench", "export", "system"]
 SystemSubtab = Literal["models", "credentials", "settings"]
+MAX_NOTIFICATION_HISTORY = 50
 
 
-class TaskCancelledError(RuntimeError):
-    """Raised when the user stops a running background task."""
+@dataclass(slots=True)
+class NotificationEntry:
+    """Single timestamped toast/notification record stored in Studio history."""
 
-
-class AsyncBridgeRuntime:
-    """Runs `CodeforcesBridgeServer` & background coroutines and queues UI callbacks."""
-
-    def __init__(self, host: str = "127.0.0.1", port: int = 8765) -> None:
-        self.host = host
-        self.port = port
-        self.server = CodeforcesBridgeServer(host=host, port=port)
-        self.dumper = ContestDumper(self.server)
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._ready = threading.Event()
-        self._startup_error: Exception | None = None
-        self._active_future: concurrent.futures.Future[Any] | None = None
-        self._ui_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
-        self._thread = threading.Thread(target=self._run, daemon=True)
-
-    def start(self) -> None:
-        if self._thread.is_alive():
-            return
-        self._thread.start()
-        self._ready.wait(timeout=5.0)
-        if self._startup_error is not None:
-            raise self._startup_error
-
-    def _run(self) -> None:
-        loop = asyncio.new_event_loop()
-        self._loop = loop
-        asyncio.set_event_loop(loop)
-        try:
-            loop.run_until_complete(self.server.start())
-        except OSError as exc:
-            self._startup_error = exc
-            self._ready.set()
-            return
-        self._ready.set()
-        try:
-            loop.run_forever()
-        finally:
-            try:
-                loop.run_until_complete(self.server.stop())
-            except RuntimeError as exc:
-                logger.debug("Loop stop error: %s", exc)
-            loop.close()
-
-    def enqueue_ui(self, fn: Callable[[], None]) -> None:
-        self._ui_queue.put(fn)
-
-    def drain_ui_events(self, max_events: int = 200) -> int:
-        processed = 0
-        while processed < max_events:
-            try:
-                fn = self._ui_queue.get_nowait()
-            except queue.Empty:
-                break
-            try:
-                fn()
-            except Exception:
-                logger.exception("UI callback failed")
-            processed += 1
-        return processed
-
-    def submit(
-        self,
-        coro: Coroutine[Any, Any, Any],
-        on_success: Callable[[Any], None],
-        on_error: Callable[[Exception], None],
-    ) -> None:
-        if self._loop is None:
-            on_error(RuntimeError("Background asyncio loop is not running."))
-            return
-        fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
-        self._active_future = fut
-
-        def _done(done_fut: Any) -> None:
-            if self._active_future is done_fut:
-                self._active_future = None
-            try:
-                res = done_fut.result()
-                self.enqueue_ui(functools.partial(on_success, res))
-            except (concurrent.futures.CancelledError, asyncio.CancelledError):
-                self.enqueue_ui(
-                    functools.partial(on_error, TaskCancelledError("Stopped by user."))
-                )
-            except (
-                BridgeError,
-                SkipStep,
-                ValueError,
-                OSError,
-                RuntimeError,
-                LookupError,
-            ) as exc:
-                self.enqueue_ui(functools.partial(on_error, exc))
-
-        fut.add_done_callback(_done)
-
-    def cancel_active(self) -> bool:
-        fut = self._active_future
-        if fut is None or fut.done():
-            return False
-        if self._loop is not None and self._loop.is_running():
-            self._loop.call_soon_threadsafe(fut.cancel)
-        else:
-            fut.cancel()
-        return True
-
-    def stop(self) -> None:
-        self.cancel_active()
-        if self._loop is not None and self._loop.is_running():
-            self._loop.call_soon_threadsafe(self._loop.stop)
-        if self._thread.is_alive():
-            self._thread.join(timeout=2.0)
-
-
-def open_path_in_os(target: Path) -> None:
-    """Open a local folder or file using the OS default handler (Win/macOS/Linux)."""
-    import subprocess
-    import sys
-
-    resolved = target.resolve()
-    if os.name == "nt":
-        os.startfile(str(resolved))  # type: ignore[attr-defined]
-    elif sys.platform == "darwin":
-        subprocess.Popen(["open", str(resolved)])
-    else:
-        subprocess.Popen(["xdg-open", str(resolved)])
+    timestamp: str
+    level: str
+    title: str
+    message: str
 
 
 class StudioController:
@@ -256,6 +142,7 @@ class StudioController:
         self.export_status_level: str = "muted"
 
         self.discovered_google_models: dict[str, dict[str, Any]] = {}
+        self.notification_history: list[NotificationEntry] = []
         self._listeners: dict[str, list[Callable[[Any], None]]] = {}
 
         if start_server:
@@ -274,7 +161,28 @@ class StudioController:
                 logger.exception("Listener error on topic %r", topic)
 
     def notify(self, title: str, message: str, *, level: str = "info") -> None:
-        self.emit("toast", {"title": title, "message": message, "level": level})
+        stamp = dt.datetime.now().astimezone().strftime("%H:%M:%S")
+        entry = NotificationEntry(
+            timestamp=stamp,
+            level=level,
+            title=title,
+            message=message,
+        )
+        self.notification_history.append(entry)
+        if len(self.notification_history) > MAX_NOTIFICATION_HISTORY:
+            del self.notification_history[:-MAX_NOTIFICATION_HISTORY]
+        payload = {
+            "timestamp": stamp,
+            "title": title,
+            "message": message,
+            "level": level,
+        }
+        self.emit("toast", payload)
+        self.emit("notifications", list(self.notification_history))
+
+    def clear_notifications(self) -> None:
+        self.notification_history.clear()
+        self.emit("notifications", [])
 
     def poll_tick(self) -> None:
         """Pump UI callbacks queued by background asyncio tasks and monitor extension."""

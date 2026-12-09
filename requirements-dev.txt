@@ -1,0 +1,8 @@
+# Development & build tooling (runtime deps live in requirements.txt)
+-r requirements.txt
+google-genai
+pytest
+pytest-asyncio
+ruff
+mypy
+pyinstaller

@@ -15,11 +15,11 @@ from pc2_bridge.cdp import (
     sanitize_cdp_short_name,
 )
 
-from .cf_parser import ParsedTarget, parse_contest_input, sanitize_filename
-from .verifier.specs import parse_epsilon, parse_time_limit_seconds
+from ..cf import ParsedTarget, parse_contest_input, sanitize_filename
+from ..verifier.specs import parse_epsilon, parse_time_limit_seconds
 
 if TYPE_CHECKING:
-    from .dumper import ContestDumper, DumpOptions, PipelineStep, ProblemFlowState
+    from ..pipeline import ContestDumper, DumpOptions, PipelineStep, ProblemFlowState
 
 _DB_INDEX_FILENAME = "db.json"
 _ENTRY_META_FILENAME = "db_entry.json"
@@ -589,7 +589,7 @@ async def add_problem_from_url_to_db(
     on_problem_update: Callable[[str, ProblemFlowState], None] | None = None,
 ) -> ProblemDBEntry:
     """Detect a Codeforces problem URL, run the preparation pipeline, and store it in DB."""
-    from .dumper import DEFAULT_STEPS, DumpOptions, resolve_active_branch
+    from ..pipeline import DEFAULT_STEPS, DumpOptions, resolve_active_branch
 
     target = parse_contest_input(source_url)
     contest = await dumper.detect_contest(source_url, on_progress=on_progress)

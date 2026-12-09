@@ -22,7 +22,7 @@ if [[ "$SKIP_TESTS" != "1" ]]; then
   python3 -m mypy ai_bridge python_app pc2_bridge
 
   echo "[3/4] Running extension and pytest suites..."
-  node --test tests/test_extension_utils.js
+  node --test tests/extension/test_extension_utils.js
   if command -v xvfb-run >/dev/null 2>&1 && [[ -z "${DISPLAY:-}" ]]; then
     xvfb-run -a python3 -m pytest -v
   else

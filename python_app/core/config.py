@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
-import sys
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -19,25 +17,13 @@ from ai_bridge.models import (
     infer_backend_for_model,
 )
 
-IS_FROZEN = bool(getattr(sys, "frozen", False))
-BUNDLE_ROOT = (
-    Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
-    if IS_FROZEN
-    else Path(__file__).resolve().parent.parent
+from .paths import (
+    BUNDLE_ROOT,
+    CONFIG_PATH,
+    IS_FROZEN,
+    REPO_ROOT,
+    resolve_python_executable,
 )
-REPO_ROOT = (
-    Path(sys.executable).resolve().parent
-    if IS_FROZEN
-    else Path(__file__).resolve().parent.parent
-)
-CONFIG_PATH = REPO_ROOT / "config.json"
-
-
-def resolve_python_executable() -> str:
-    """Return a runnable Python interpreter even when packaged as a frozen .exe."""
-    if not getattr(sys, "frozen", False):
-        return sys.executable
-    return shutil.which("python") or shutil.which("python3") or sys.executable
 
 _PLACEHOLDER_KEYS = {"", "YOUR_API_KEY", "YOUR_GEMINI_API_KEY", "PASTE_API_KEY_HERE"}
 

@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from pc2_bridge import PC2RunResult, SubmissionSpec
-from python_app.ai_agent import (
+from python_app.ai import (
     PROMPTS_DIR,
     build_generator_update_message,
     list_prompts,
@@ -15,21 +15,21 @@ from python_app.ai_agent import (
     make_generate_tests_pipeline_step,
     update_generator_with_ai,
 )
-from python_app.cf_parser import DetectedContest, DetectedProblem
-from python_app.config import AppConfig, load_config
-from python_app.dumper import (
+from python_app.bridge import CodeforcesBridgeServer
+from python_app.cf import DetectedContest, DetectedProblem
+from python_app.core import AppConfig, load_config
+from python_app.pipeline import (
     ContestDumper,
     DumpOptions,
     PipelineStep,
     SkipStep,
 )
-from python_app.output_verifier import (
+from python_app.verifier import (
     make_check_tle_pipeline_step,
     make_check_wa_pipeline_step,
     make_run_ac_pc2_pipeline_step,
     make_verify_outputs_pipeline_step,
 )
-from python_app.server import CodeforcesBridgeServer
 
 
 def test_update_generator_prompt_and_config_cycles(tmp_path: Path) -> None:
@@ -84,7 +84,7 @@ def test_build_generator_update_message_contains_old_generator_and_passing_solut
 async def test_update_generator_with_ai_regenerates_inputs_and_clears_stale_ans(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import python_app.ai_agent as ai_mod
+    import python_app.ai.generation as ai_mod
 
     prob_dir = tmp_path / "prob"
     inputs_dir = prob_dir / "inputs"
@@ -134,8 +134,8 @@ async def test_update_generator_with_ai_regenerates_inputs_and_clears_stale_ans(
 async def test_graph_cycles_when_wa_solution_passes_updates_generator_and_continues(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import python_app.ai_agent as ai_mod
-    import python_app.output_verifier as ov_mod
+    import python_app.ai.generation as ai_mod
+    import python_app.verifier.pc2_checks as ov_mod
 
     prob = DetectedProblem(
         index="A",
@@ -302,8 +302,8 @@ async def test_graph_cycles_when_wa_solution_passes_updates_generator_and_contin
 async def test_graph_cycle_respects_max_repair_cycles_cap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import python_app.ai_agent as ai_mod
-    import python_app.output_verifier as ov_mod
+    import python_app.ai.generation as ai_mod
+    import python_app.verifier.pc2_checks as ov_mod
 
     prob = DetectedProblem(
         index="B",
@@ -392,7 +392,7 @@ def test_modern_gui_renders_graph_canvas_and_cycle_badges(tmp_path: Path) -> Non
 
     import dearpygui.dearpygui as dpg
 
-    from python_app.dpg_ui import DearPyGuiStudioApp
+    from python_app.ui import DearPyGuiStudioApp
 
     app = DearPyGuiStudioApp(
         host="127.0.0.1",
@@ -453,7 +453,7 @@ def test_modern_gui_renders_graph_canvas_and_cycle_badges(tmp_path: Path) -> Non
 async def test_run_graph_skips_completed_disk_cached_steps_and_resumes_next(
     tmp_path: Path,
 ) -> None:
-    from python_app.dumper import ProblemFlowState, StepRecord
+    from python_app.pipeline import ProblemFlowState, StepRecord
 
     prob = DetectedProblem(
         index="A",
@@ -533,7 +533,7 @@ async def test_run_graph_skips_completed_disk_cached_steps_and_resumes_next(
 async def test_run_graph_triggers_cycle_from_cached_check_wa_warning(
     tmp_path: Path,
 ) -> None:
-    from python_app.dumper import ProblemFlowState
+    from python_app.pipeline import ProblemFlowState
 
     prob = DetectedProblem(
         index="A",
@@ -615,7 +615,7 @@ async def test_run_graph_triggers_cycle_from_cached_check_wa_warning(
 async def test_update_generator_accepts_user_hints_and_wrong_feedback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import python_app.ai_agent as ai_mod
+    import python_app.ai.generation as ai_mod
 
     prob_dir = tmp_path / "prob"
     prob_dir.mkdir(parents=True)
@@ -667,8 +667,8 @@ async def test_start_from_step_branch_validation_and_stop_cancellation(
     import asyncio
     import time
 
-    from python_app.app_state import AsyncBridgeRuntime, TaskCancelledError
     from python_app.pipeline import is_step_valid_for_branch
+    from python_app.studio import AsyncBridgeRuntime, TaskCancelledError
 
     prob_dir = tmp_path / "100" / "A"
     prob_dir.mkdir(parents=True)
@@ -709,7 +709,7 @@ async def test_start_from_step_branch_validation_and_stop_cancellation(
         PipelineStep("interactive_setup", "Interactive", lambda _c: _mk("interactive_setup"), branch="interactive"),
         PipelineStep("finish", "End", lambda _c: _mk("finish")),
     ]
-    from python_app.dumper import ProblemFlowState
+    from python_app.pipeline import ProblemFlowState
 
     # Refuses starting at interactive_setup on a standard problem
     with pytest.raises(ValueError, match="interactive"):

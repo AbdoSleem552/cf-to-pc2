@@ -1,4 +1,6 @@
-from .ai_agent import (
+"""Public API of `python_app` layered studio, pipeline, bridge, and verifier."""
+
+from .ai import (
     build_communication_runner_message,
     build_custom_checker_message,
     build_generator_update_message,
@@ -34,18 +36,28 @@ from .ai_agent import (
     test_model_profile,
     update_generator_with_ai,
 )
-from .cf_parser import (
+from .bridge import (
+    BridgeError,
+    CodeforcesBridgeClient,
+    CodeforcesBridgeServer,
+    ExtensionNotConnectedError,
+    ExtensionRequest,
+    ExtensionResponse,
+    ExtensionTimeoutError,
+)
+from .cf import (
     DetectedAttachment,
     DetectedContest,
     DetectedProblem,
     ParsedTarget,
     SampleTest,
+    SolutionDumpConfig,
+    SolutionFetcher,
     SubmissionCandidate,
     is_valid_submission_source,
     language_to_extension,
 )
-from .client import CodeforcesBridgeClient
-from .config import (
+from .core import (
     CONFIG_PATH,
     AppConfig,
     ModelProfile,
@@ -58,7 +70,13 @@ from .config import (
     save_config,
     upsert_model_profile,
 )
-from .dumper import (
+from .library import (
+    ProblemDatabase,
+    ProblemDBEntry,
+    add_problem_from_url_to_db,
+    inspect_problem_dir_for_db,
+)
+from .pipeline import (
     ChatEntry,
     ContestDumper,
     DumpOptions,
@@ -73,17 +91,11 @@ from .dumper import (
     is_interactive_problem_dir,
     is_pdf_only_problem_dir,
     load_problem_step_cache,
+    make_dump_solutions_pipeline_step,
     resolve_active_branch,
     save_problem_step_cache,
 )
-from .models import (
-    BridgeError,
-    ExtensionNotConnectedError,
-    ExtensionRequest,
-    ExtensionResponse,
-    ExtensionTimeoutError,
-)
-from .output_verifier import (
+from .verifier import (
     BUCKET_CHECK_SPECS,
     BucketCheckSpec,
     check_solutions_in_pc2_for_problem,
@@ -116,18 +128,6 @@ from .output_verifier import (
     test_output_only_ac_for_problem,
     test_output_only_wrong_for_problem,
     verify_ac_outputs_for_problem,
-)
-from .problem_db import (
-    ProblemDatabase,
-    ProblemDBEntry,
-    add_problem_from_url_to_db,
-    inspect_problem_dir_for_db,
-)
-from .server import CodeforcesBridgeServer
-from .solutions_dumper import (
-    SolutionDumpConfig,
-    SolutionFetcher,
-    make_dump_solutions_pipeline_step,
 )
 
 __all__ = [

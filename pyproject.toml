@@ -1,7 +1,48 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cf-to-pc2"
+version = "1.0.0"
+description = "Codeforces browser bridge, AI test-suite generator and PC^2 contest automation studio"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "aiohttp>=3.9.0",
+    "dearpygui>=2.0.0",
+    "lxml>=5.0.0",
+]
+
+[project.optional-dependencies]
+google = ["google-genai"]
+dev = [
+    "pytest",
+    "pytest-asyncio",
+    "ruff",
+    "mypy",
+    "pyinstaller",
+]
+
+[project.scripts]
+cf-to-pc2 = "python_app.main:main"
+pc2-bridge = "pc2_bridge.runner:main"
+
+[tool.setuptools.packages.find]
+include = ["python_app*", "ai_bridge*", "pc2_bridge*"]
+
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
 asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+target-version = "py311"
+extend-exclude = ["dumps", "problems_db", "pc2_contests", "build", "dist"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["ai_bridge", "python_app", "pc2_bridge"]
 
 [[tool.mypy.overrides]]
 module = ["lxml.*", "google.antigravity", "google.antigravity.*", "dearpygui", "dearpygui.*"]

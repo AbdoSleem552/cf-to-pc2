@@ -16,15 +16,15 @@ from pc2_bridge import (
     run_solutions_in_pc2,
 )
 from pc2_bridge.runner import save_run_outputs
-from python_app.cf_parser import DetectedProblem
-from python_app.dumper import (
+from python_app.cf import DetectedProblem
+from python_app.pipeline import (
     DumpOptions,
     ProblemFlowState,
     SkipStep,
     _is_cached_step_valid,
     load_problem_step_cache,
 )
-from python_app.output_verifier import (
+from python_app.verifier import (
     check_solutions_in_pc2_for_problem,
     classify_pc2_verdict,
     find_ac_solutions,
@@ -276,7 +276,7 @@ async def test_run_ac_for_problem_writes_summary_and_skips(
             )
         return res
 
-    import python_app.output_verifier as ov_mod
+    import python_app.verifier.pc2_checks as ov_mod
 
     monkeypatch.setattr(ov_mod, "run_solutions_in_pc2", _fake_pc2_runner)
     res = await run_ac_solutions_in_pc2_for_problem(prob_dir, max_ac=2)
@@ -383,7 +383,7 @@ def test_verify_outputs_float_averaging_and_eps_warning(tmp_path: Path) -> None:
 async def test_pipeline_step_wrappers_verify_outputs_with_warning_chat(
     tmp_path: Path,
 ) -> None:
-    from python_app.output_verifier import make_verify_outputs_pipeline_step
+    from python_app.verifier import make_verify_outputs_pipeline_step
 
     prob_dir = tmp_path / "pipe_prob"
     inputs_dir = prob_dir / "inputs"
@@ -426,8 +426,8 @@ async def test_pipeline_step_wrappers_verify_outputs_with_warning_chat(
 def test_gui_includes_pc2_and_verify_pipeline_steps_when_enabled(tmp_path: Path) -> None:
     import gc
 
-    from python_app.dpg_ui import DearPyGuiStudioApp
     from python_app.services import build_pipeline_steps
+    from python_app.ui import DearPyGuiStudioApp
 
     app = DearPyGuiStudioApp(
         host="127.0.0.1",
@@ -502,7 +502,7 @@ def test_classify_pc2_verdict_and_time_limit_parsing(tmp_path: Path) -> None:
 async def test_check_wa_tle_re_solutions_verdicts_warnings_and_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import python_app.output_verifier as ov_mod
+    import python_app.verifier.pc2_checks as ov_mod
     from pc2_bridge import PC2RunResult
 
     prob_dir = tmp_path / "check_prob"

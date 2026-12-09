@@ -6,7 +6,7 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-from .models import (
+from .protocol import (
     BridgeError,
     ExtensionNotConnectedError,
     ExtensionResponse,

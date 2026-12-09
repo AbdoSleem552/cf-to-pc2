@@ -9,22 +9,22 @@ from typing import Any
 
 import dearpygui.dearpygui as dpg
 
-from ..app_state import StageName, StudioController
-from ..config import BUNDLE_ROOT
-from .components import HeaderBar
+from ..core.paths import BUNDLE_ROOT
+from ..studio import StageName, StudioController
+from .components import HeaderBar, NotificationBar
 from .theme import (
-    PALETTE,
     build_studio_themes,
     detect_display_scale,
     detect_linux_work_area,
 )
 from .views import ExportView, ImportView, SystemView, WorkbenchView
+from .widgets import ConfirmDialog
 
 _ACTIVE_DPG_APP: DearPyGuiStudioApp | None = None
 
 
 class DearPyGuiStudioApp:
-    """4-stage Dear PyGui Studio driven by a reactive `StudioController`."""
+    """Studio desktop application driven by a reactive `StudioController`."""
 
     def __init__(
         self,
@@ -60,6 +60,7 @@ class DearPyGuiStudioApp:
             load_fonts=not headless,
             ui_scale=self._display_scale,
         )
+        self.confirm_dialog = ConfirmDialog(self.themes)
         self.stage_containers: dict[StageName, int | str] = {}
 
         with dpg.window(
@@ -94,34 +95,39 @@ class DearPyGuiStudioApp:
                     self.stage_containers["import"] = g_imp
 
                 with dpg.group(parent=self.stage_host) as g_wb:
-                    self.workbench_view = WorkbenchView(g_wb, self.ctrl, self.themes)
+                    self.workbench_view = WorkbenchView(
+                        g_wb,
+                        self.ctrl,
+                        self.themes,
+                        confirm_dialog=self.confirm_dialog,
+                    )
                     self.stage_containers["workbench"] = g_wb
 
                 with dpg.group(parent=self.stage_host) as g_exp:
-                    self.export_view = ExportView(g_exp, self.ctrl, self.themes)
+                    self.export_view = ExportView(
+                        g_exp,
+                        self.ctrl,
+                        self.themes,
+                        confirm_dialog=self.confirm_dialog,
+                    )
                     self.stage_containers["export"] = g_exp
 
                 with dpg.group(parent=self.stage_host) as g_sys:
-                    self.system_view = SystemView(g_sys, self.ctrl, self.themes)
+                    self.system_view = SystemView(
+                        g_sys,
+                        self.ctrl,
+                        self.themes,
+                        confirm_dialog=self.confirm_dialog,
+                    )
                     self.stage_containers["system"] = g_sys
 
-            # Persistent Footer Notification / Progress Strip
-            with dpg.child_window(
-                parent=self.primary_window,
-                height=46,
-                border=True,
-                no_scrollbar=True,
-                no_scroll_with_mouse=True,
-            ) as self.footer:
-                dpg.bind_item_theme(self.footer, self.themes.card_child)
-                with dpg.group(horizontal=True):
-                    self.progress_bar = dpg.add_progress_bar(
-                        default_value=0.0, width=210, height=20, overlay="Ready"
-                    )
-                    self.toast_text = dpg.add_text(
-                        "Load the Chrome extension (ws://127.0.0.1:8765/ws) and select a Codeforces source in 1. Import.",
-                        color=PALETTE["muted"],
-                    )
+            # Persistent Footer Notification / Progress Strip + History & Shortcuts Modals
+            self.notifications = NotificationBar(
+                self.primary_window, self.ctrl, self.themes
+            )
+            self.footer = self.notifications.root
+            self.progress_bar = self.notifications.progress_bar
+            self.toast_text = self.notifications.toast_text
 
         self._bind_controller_events()
         self.set_zoom(getattr(self.ctrl.config, "app_zoom", 1.0), persist=False)
@@ -130,35 +136,47 @@ class DearPyGuiStudioApp:
 
     def _bind_controller_events(self) -> None:
         self.ctrl.subscribe("stage", lambda stage: self.show_stage(stage))
-        self.ctrl.subscribe("system_subtab", lambda subtab: self._on_system_subtab(str(subtab)))
+        self.ctrl.subscribe(
+            "system_subtab", lambda subtab: self._on_system_subtab(str(subtab))
+        )
         self.ctrl.subscribe("status", lambda _p: self._on_status_changed())
         self.ctrl.subscribe("connection", lambda _c: self._on_connection_changed())
-        self.ctrl.subscribe("grabbed_url", lambda u: self.import_view.set_grabbed_url(str(u)))
+        self.ctrl.subscribe(
+            "grabbed_url", lambda u: self.import_view.set_grabbed_url(str(u))
+        )
         self.ctrl.subscribe("contest", lambda _c: self._refresh_contest_views())
         self.ctrl.subscribe("flows_rebuilt", lambda _f: self._refresh_contest_views())
-        self.ctrl.subscribe("active_problem", lambda _i: self.workbench_view.refresh(force=True))
+        self.ctrl.subscribe(
+            "active_problem", lambda _i: self.workbench_view.refresh(force=True)
+        )
         self.ctrl.subscribe("flow_updated", lambda _i: self._refresh_contest_views())
         self.ctrl.subscribe("chat_updated", lambda _i: self.workbench_view.refresh())
         self.ctrl.subscribe("db", lambda _d: self.export_view.refresh(force=True))
-        self.ctrl.subscribe("export_progress", lambda _p: self.export_view.refresh_progress())
+        self.ctrl.subscribe(
+            "export_progress", lambda _p: self.export_view.refresh_progress()
+        )
         self.ctrl.subscribe("models", lambda _m: self._refresh_model_views())
-        self.ctrl.subscribe("models_catalog", lambda items: self.system_view.update_catalog(items))
+        self.ctrl.subscribe(
+            "models_catalog", lambda items: self.system_view.update_catalog(items)
+        )
         self.ctrl.subscribe("config", lambda _c: self._on_config_changed())
         self.ctrl.subscribe("toast", lambda p: self._on_toast(p))
+        self.ctrl.subscribe(
+            "notifications", lambda _items: self.notifications.refresh_history()
+        )
 
     def _on_status_changed(self) -> None:
         self.header.refresh()
         self.import_view.refresh_busy_state()
+        self.workbench_view.refresh_busy_state()
         self.export_view.refresh_progress()
-        dpg.configure_item(
-            self.progress_bar,
-            default_value=max(0.0, min(1.0, self.ctrl.progress)),
-            overlay=self.ctrl.busy_text[:28],
-        )
+        self.notifications.update_progress(self.ctrl.progress, self.ctrl.busy_text)
 
     def _on_connection_changed(self) -> None:
         self.header.refresh()
+        self.import_view.refresh_onboarding()
         self.system_view.refresh()
+        self.notifications.refresh_default_hint_if_idle()
 
     def _refresh_contest_views(self) -> None:
         self.import_view.refresh()
@@ -166,29 +184,17 @@ class DearPyGuiStudioApp:
 
     def _refresh_model_views(self) -> None:
         self.header.refresh()
+        self.import_view.refresh_onboarding()
         self.system_view.refresh()
 
     def _on_config_changed(self) -> None:
         self.header.refresh()
+        self.import_view.refresh_onboarding()
         self.system_view.sync_config()
         self.system_view.refresh()
 
     def _on_toast(self, payload: dict[str, Any]) -> None:
-        level = str(payload.get("level") or "info")
-        title = str(payload.get("title") or "")
-        msg = str(payload.get("message") or "").replace("\n", " ")
-        col = (
-            PALETTE["error"]
-            if level == "error"
-            else PALETTE["warn"]
-            if level == "warn"
-            else PALETTE["success"]
-        )
-        dpg.configure_item(
-            self.toast_text,
-            default_value=f"[{title}] {msg}"[:160],
-            color=col,
-        )
+        self.notifications.show_toast(payload)
 
     def _on_system_subtab(self, subtab: str) -> None:
         if subtab in {"models", "credentials", "settings"}:
@@ -218,6 +224,7 @@ class DearPyGuiStudioApp:
         self.workbench_view.refresh(force=force)
         self.export_view.refresh(force=force)
         self.system_view.refresh(force=force)
+        self.notifications.refresh_default_hint_if_idle()
 
     @property
     def display_scale(self) -> float:
@@ -241,12 +248,8 @@ class DearPyGuiStudioApp:
         with contextlib.suppress(Exception):
             dpg.set_global_font_scale(font_global_scale)
         dpg.configure_item(self.stage_host, height=-max(46, round(52 * eff_scale)))
-        dpg.configure_item(self.footer, height=max(40, round(46 * eff_scale)))
-        dpg.configure_item(
-            self.progress_bar,
-            width=max(160, round(210 * eff_scale)),
-            height=max(16, round(20 * eff_scale)),
-        )
+        self.notifications.apply_zoom(eff_scale)
+        self.confirm_dialog.apply_zoom(eff_scale)
         self.header.set_zoom_scale(eff_scale, display_pct=round(clamped * 100))
         self.import_view.apply_zoom(eff_scale)
         self.workbench_view.apply_zoom(
@@ -276,6 +279,32 @@ class DearPyGuiStudioApp:
             dpg.toggle_viewport_fullscreen()
         self.header.set_fullscreen_state(self._fullscreen)
 
+    def trigger_shortcut(self, shortcut: str) -> bool:
+        """Execute a named keyboard shortcut (`ctrl+1`, `ctrl+m`, `ctrl+,`, `f1`, `esc`, ...)."""
+        norm = shortcut.strip().lower()
+        if norm == "ctrl+1":
+            self.ctrl.set_stage("import")
+            return True
+        if norm == "ctrl+2":
+            self.ctrl.set_stage("workbench")
+            return True
+        if norm == "ctrl+3":
+            self.ctrl.set_stage("export")
+            return True
+        if norm == "ctrl+m":
+            self.ctrl.open_system_tab("models")
+            return True
+        if norm == "ctrl+,":
+            self.ctrl.open_system_tab("settings")
+            return True
+        if norm == "f1":
+            self.notifications.toggle_shortcuts()
+            return True
+        if norm == "esc":
+            self._on_escape_key()
+            return True
+        return False
+
     def pump(self) -> None:
         """Process queued background tasks and refresh live status (handy in headless tests)."""
         self.ctrl.poll_tick()
@@ -298,10 +327,18 @@ class DearPyGuiStudioApp:
         if _ACTIVE_DPG_APP is self:
             _ACTIVE_DPG_APP = None
 
-    def _on_zoom_shortcut(self, direction: int) -> None:
-        if not (
+    @staticmethod
+    def _is_ctrl_down() -> bool:
+        return bool(
             dpg.is_key_down(dpg.mvKey_LControl) or dpg.is_key_down(dpg.mvKey_RControl)
-        ):
+        )
+
+    def _on_ctrl_shortcut(self, shortcut: str) -> None:
+        if self._is_ctrl_down():
+            self.trigger_shortcut(shortcut)
+
+    def _on_zoom_shortcut(self, direction: int) -> None:
+        if not self._is_ctrl_down():
             return
         if direction > 0:
             self.zoom_in()
@@ -311,9 +348,7 @@ class DearPyGuiStudioApp:
             self.reset_zoom()
 
     def _on_ctrl_wheel(self, _sender: int | str, app_data: Any) -> None:
-        if not (
-            dpg.is_key_down(dpg.mvKey_LControl) or dpg.is_key_down(dpg.mvKey_RControl)
-        ):
+        if not self._is_ctrl_down():
             return
         delta = float(app_data or 0.0)
         if delta > 0:
@@ -322,7 +357,13 @@ class DearPyGuiStudioApp:
             self.zoom_out()
 
     def _on_escape_key(self) -> None:
-        if self.workbench_view.is_graph_fullscreen:
+        if self.confirm_dialog.is_open:
+            self.confirm_dialog.cancel()
+        elif self.notifications.is_shortcuts_open:
+            self.notifications.close_shortcuts()
+        elif self.notifications.is_history_open:
+            self.notifications.close_history()
+        elif self.workbench_view.is_graph_fullscreen:
             self.workbench_view.set_graph_fullscreen(False)
 
     @staticmethod
@@ -396,10 +437,28 @@ class DearPyGuiStudioApp:
 
         with dpg.handler_registry():
             dpg.add_key_press_handler(
+                dpg.mvKey_F1, callback=lambda: self.trigger_shortcut("f1")
+            )
+            dpg.add_key_press_handler(
                 dpg.mvKey_F11, callback=lambda: self.toggle_fullscreen()
             )
             dpg.add_key_press_handler(
                 dpg.mvKey_Escape, callback=lambda: self._on_escape_key()
+            )
+            dpg.add_key_press_handler(
+                dpg.mvKey_1, callback=lambda: self._on_ctrl_shortcut("ctrl+1")
+            )
+            dpg.add_key_press_handler(
+                dpg.mvKey_2, callback=lambda: self._on_ctrl_shortcut("ctrl+2")
+            )
+            dpg.add_key_press_handler(
+                dpg.mvKey_3, callback=lambda: self._on_ctrl_shortcut("ctrl+3")
+            )
+            dpg.add_key_press_handler(
+                dpg.mvKey_M, callback=lambda: self._on_ctrl_shortcut("ctrl+m")
+            )
+            dpg.add_key_press_handler(
+                dpg.mvKey_Comma, callback=lambda: self._on_ctrl_shortcut("ctrl+,")
             )
             for plus_key in (dpg.mvKey_Plus, dpg.mvKey_Add):
                 dpg.add_key_press_handler(

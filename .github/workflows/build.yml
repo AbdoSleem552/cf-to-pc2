@@ -61,8 +61,7 @@ jobs:
       - name: Install dependencies and build tools
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
-          python -m pip install google-genai pytest pytest-asyncio ruff mypy pyinstaller
+          python -m pip install -r requirements-dev.txt
 
       - name: Lint with ruff
         run: python -m ruff check ai_bridge python_app pc2_bridge tests
@@ -71,7 +70,7 @@ jobs:
         run: python -m mypy ai_bridge python_app pc2_bridge
 
       - name: Run extension tests
-        run: node --test tests/test_extension_utils.js
+        run: node --test tests/extension/test_extension_utils.js
 
       - name: Run pytest suite
         run: python -m pytest -v
@@ -131,8 +130,7 @@ jobs:
       - name: Install dependencies and build tools
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
-          python -m pip install google-genai pytest pytest-asyncio ruff mypy pyinstaller
+          python -m pip install -r requirements-dev.txt
 
       - name: Lint with ruff
         run: python -m ruff check ai_bridge python_app pc2_bridge tests
@@ -141,7 +139,7 @@ jobs:
         run: python -m mypy ai_bridge python_app pc2_bridge
 
       - name: Run extension tests
-        run: node --test tests/test_extension_utils.js
+        run: node --test tests/extension/test_extension_utils.js
 
       - name: Run pytest suite
         run: xvfb-run -a python -m pytest -v

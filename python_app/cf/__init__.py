@@ -11,6 +11,7 @@ from .models import (
     language_to_extension,
     sanitize_filename,
 )
+from .solutions import TARGET_BUCKETS, SolutionDumpConfig, SolutionFetcher
 from .statement_parser import parse_contest_list_page, parse_problems_statements_html
 from .status_parser import (
     extract_status_submission_ids,
@@ -22,12 +23,15 @@ from .url_parser import is_cloudflare_or_login_wall, parse_contest_input
 
 __all__ = [
     "CF_BASE_URL",
+    "TARGET_BUCKETS",
     "VERDICT_TO_BUCKET",
     "DetectedAttachment",
     "DetectedContest",
     "DetectedProblem",
     "ParsedTarget",
     "SampleTest",
+    "SolutionDumpConfig",
+    "SolutionFetcher",
     "SubmissionCandidate",
     "extract_status_submission_ids",
     "is_cloudflare_or_login_wall",

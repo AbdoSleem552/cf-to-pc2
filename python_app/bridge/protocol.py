@@ -4,17 +4,11 @@ import base64
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-
-class BridgeError(Exception):
-    """Base error for Codeforces extension bridge failures."""
-
-
-class ExtensionNotConnectedError(BridgeError):
-    """Raised when no browser extension is currently connected."""
-
-
-class ExtensionTimeoutError(BridgeError):
-    """Raised when the extension did not respond within the timeout."""
+from ..core.errors import (
+    BridgeError,
+    ExtensionNotConnectedError,
+    ExtensionTimeoutError,
+)
 
 
 @dataclass
@@ -91,3 +85,12 @@ class ExtensionResponse:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+__all__ = [
+    "BridgeError",
+    "ExtensionNotConnectedError",
+    "ExtensionRequest",
+    "ExtensionResponse",
+    "ExtensionTimeoutError",
+]

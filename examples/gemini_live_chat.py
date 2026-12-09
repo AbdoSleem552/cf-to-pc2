@@ -1,11 +1,17 @@
+"""Minimal interactive Gemini Live chat (text in, transcribed audio out).
+
+Usage:  set GEMINI_API_KEY=... ; python examples/gemini_live_chat.py
+"""
+
 import asyncio
 import os
+
 from google import genai
 from google.genai import types
 
 # SDK 3.0+ defaults to v1; Live API requires v1beta
 client = genai.Client(
-    api_key='AIzaSyDDhGr2kUAe5AbSUTsVvjmNMVuFoj2hhD0',
+    api_key=os.environ.get("GEMINI_API_KEY", ""),
     http_options={"api_version": "v1beta"},
 )
 

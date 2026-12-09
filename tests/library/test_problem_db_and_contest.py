@@ -14,13 +14,13 @@ import pytest
 
 from pc2_bridge.cdp import ContestProblemSpec, build_multi_problem_cdp
 from pc2_bridge.runner import verify_pc2_contest_load, wait_for_verdicts
-from python_app.cf_parser import DetectedContest, DetectedProblem
-from python_app.dumper import ContestDumper, DumpOptions, ProblemFlowState
-from python_app.problem_db import (
+from python_app.cf import DetectedContest, DetectedProblem
+from python_app.library import (
     ProblemDatabase,
     add_problem_from_url_to_db,
     inspect_problem_dir_for_db,
 )
+from python_app.pipeline import ContestDumper, DumpOptions, ProblemFlowState
 
 
 def _make_standard_problem(
@@ -487,7 +487,7 @@ def test_verify_pc2_contest_load_and_wait_for_verdicts(tmp_path: Path) -> None:
 def test_problem_db_gui_page_save_reorder_and_export(tmp_path: Path) -> None:
     import dearpygui.dearpygui as dpg
 
-    from python_app.dpg_ui import DearPyGuiStudioApp
+    from python_app.ui import DearPyGuiStudioApp
 
     cfg_path = tmp_path / "config.json"
     app: DearPyGuiStudioApp | None = DearPyGuiStudioApp(
@@ -564,7 +564,7 @@ def test_problem_db_gui_page_save_reorder_and_export(tmp_path: Path) -> None:
         assert any(bool(ev_item["busy"]) for ev_item in seen_export_events)
 
         # Verify in PC^2 Server also shows live progress -> Verified 100%
-        import python_app.app_state as _app_state_mod
+        import python_app.studio.controller as _app_state_mod
 
         orig_verify = _app_state_mod.verify_pc2_contest_load
 

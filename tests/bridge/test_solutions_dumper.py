@@ -18,7 +18,7 @@ from python_app import (
     language_to_extension,
     make_dump_solutions_pipeline_step,
 )
-from python_app.cf_parser import (
+from python_app.cf import (
     DetectedContest,
     DetectedProblem,
     parse_contest_input,
@@ -704,8 +704,8 @@ async def test_per_problem_status_html_fallback_and_runtime_skip_step(
     # AsyncBridgeRuntime.submit must route SkipStep to on_error cleanly instead of crashing futures.
     import time
 
-    from python_app.app_state import AsyncBridgeRuntime
     from python_app.pipeline.models import SkipStep
+    from python_app.studio import AsyncBridgeRuntime
 
     rt = AsyncBridgeRuntime("127.0.0.1", 0)
     rt.start()
@@ -862,14 +862,14 @@ async def test_setup_submission_filter_switches_verdicts_and_resets(tmp_path: Pa
 async def test_solution_fetcher_paces_requests_and_retries_429(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from python_app.models import ExtensionResponse
+    from python_app.bridge import ExtensionResponse
 
     sleeps: list[float] = []
 
     async def fake_sleep(delay: float) -> None:
         sleeps.append(delay)
 
-    monkeypatch.setattr("python_app.solutions_dumper.asyncio.sleep", fake_sleep)
+    monkeypatch.setattr("python_app.cf.solutions.asyncio.sleep", fake_sleep)
 
     class _FakeServer:
         def __init__(self) -> None:

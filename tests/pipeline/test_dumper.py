@@ -17,7 +17,7 @@ from python_app import (
     ProblemFlowState,
     clear_contest_step_cache,
 )
-from python_app.cf_parser import (
+from python_app.cf import (
     parse_contest_input,
     parse_contest_list_page,
     parse_problems_statements_html,
@@ -314,8 +314,8 @@ def test_gui_initializes_and_renders_detected_contest(tmp_path: Path) -> None:
 
     import dearpygui.dearpygui as dpg
 
-    from python_app.cf_parser import DetectedContest
-    from python_app.dpg_ui import DearPyGuiStudioApp
+    from python_app.cf import DetectedContest
+    from python_app.ui import DearPyGuiStudioApp
 
     app = DearPyGuiStudioApp(
         host="127.0.0.1",
@@ -379,7 +379,7 @@ async def test_detect_single_problem_url_and_defaults(
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
-    from python_app.config import BUNDLE_ROOT, AppConfig, resolve_python_executable
+    from python_app.core import BUNDLE_ROOT, AppConfig, resolve_python_executable
 
     async def _fake_get(path: str, params: dict[str, str] | None = None) -> SimpleNamespace:
         if path == "/contest/1950":

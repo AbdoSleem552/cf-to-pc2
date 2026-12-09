@@ -7,7 +7,7 @@ from typing import Any
 
 import dearpygui.dearpygui as dpg
 
-from ...dumper import ChatEntry, ProblemFlowState
+from ...pipeline import ChatEntry, ProblemFlowState
 from ..theme import PALETTE, ThemeHandles
 
 _ROLE_LABELS: dict[str, tuple[str, tuple[int, int, int, int]]] = {

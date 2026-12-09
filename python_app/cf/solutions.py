@@ -15,22 +15,22 @@ from typing import Any
 logger = logging.getLogger("cf_bridge.solutions")
 _EXPECTED_EXTENSION_VERSION = "1.1.0"
 
-from .cf_parser import (
+from ..bridge import CodeforcesBridgeServer, ExtensionResponse
+from .models import (
     CF_BASE_URL,
     VERDICT_TO_BUCKET,
     DetectedContest,
     ParsedTarget,
     SubmissionCandidate,
-    extract_status_submission_ids,
-    is_cloudflare_or_login_wall,
     is_valid_submission_source,
     language_to_extension,
+)
+from .status_parser import (
+    extract_status_submission_ids,
     parse_status_page_html,
     parse_submission_source_html,
 )
-from .dumper import PipelineStep, ProblemContext, SkipStep
-from .models import ExtensionResponse
-from .server import CodeforcesBridgeServer
+from .url_parser import is_cloudflare_or_login_wall
 
 TARGET_BUCKETS: tuple[str, ...] = ("AC", "WA", "TLE", "RE")
 _BUCKET_TO_CF_VERDICT: dict[str, str] = {
@@ -772,46 +772,3 @@ class SolutionFetcher:
             "saved_files": saved_files,
         }
 
-
-def make_dump_solutions_pipeline_step(
-    server: CodeforcesBridgeServer,
-    *,
-    config: SolutionDumpConfig | None = None,
-    fetcher: SolutionFetcher | None = None,
-) -> PipelineStep:
-    """Create a PipelineStep that dumps AC/WA/TLE/RE solutions into `<problem_dir>/solutions/`."""
-    shared_fetcher = fetcher or SolutionFetcher(server)
-
-    async def _step_dump_solutions(ctx: ProblemContext) -> str:
-        def _log(msg: str) -> None:
-            ctx.emit_chat("tool", msg, step_label="Dump Solutions")
-
-        res = await shared_fetcher.dump_solutions_for_problem(
-            ctx.contest,
-            ctx.target,
-            ctx.problem.index,
-            ctx.problem_dir,
-            config=config,
-            on_log=_log,
-        )
-        for rel in res["saved_files"]:
-            if rel not in ctx.flow.saved_files:
-                ctx.flow.saved_files.append(rel)
-
-        total = int(res["total"])
-        c = res["counts"]
-        summary = f"AC:{c['AC']} WA:{c['WA']} TLE:{c['TLE']} RE:{c['RE']}"
-        if total == 0:
-            raise SkipStep(
-                "No viewable AC/WA/TLE/RE sources found (enable Coach Mode on Gym if hidden)"
-            )
-
-        ctx.emit_chat(
-            "step",
-            f"Saved {total} solution(s) ({summary}) in solutions/",
-            step_label="Dump Solutions",
-            force_emit=True,
-        )
-        return summary
-
-    return PipelineStep("dump_solutions", "Dump Solutions", _step_dump_solutions)

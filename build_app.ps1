@@ -20,7 +20,7 @@ if (-not $SkipTests) {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "[3/4] Running extension and pytest suites..." -ForegroundColor Cyan
-    node --test tests/test_extension_utils.js
+    node --test tests/extension/test_extension_utils.js
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     python -m pytest -v
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

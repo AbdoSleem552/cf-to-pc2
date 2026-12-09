@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from ..cf_parser import DetectedProblem, is_valid_submission_source, sanitize_filename
+from ..cf import DetectedProblem, is_valid_submission_source, sanitize_filename
 from .models import STEP_CACHE_FILENAME, DumpOptions, ProblemFlowState
 
 

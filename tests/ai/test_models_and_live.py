@@ -21,8 +21,8 @@ from ai_bridge.backends import (
 from ai_bridge.backends import (
     test_model_profile as probe_model_profile,
 )
-from python_app.ai_agent import run_prompt_with_agent
-from python_app.config import (
+from python_app.ai import run_prompt_with_agent
+from python_app.core import (
     AppConfig,
     ModelProfile,
     load_config,
@@ -31,7 +31,7 @@ from python_app.config import (
     save_config,
     upsert_model_profile,
 )
-from python_app.dpg_ui import DearPyGuiStudioApp
+from python_app.ui import DearPyGuiStudioApp
 
 
 def test_model_profile_config_roundtrip_and_resolution(tmp_path: Path) -> None:
@@ -89,7 +89,7 @@ async def test_gemini_live_backend_streaming_and_completion(
     cfg_path = tmp_path / "config.json"
     cfg = AppConfig(gemini_api_key="live-test-key", gemini_model="gemini-4-live")
     save_config(cfg, cfg_path)
-    monkeypatch.setattr("python_app.config.CONFIG_PATH", cfg_path)
+    monkeypatch.setattr("python_app.core.config.CONFIG_PATH", cfg_path)
     monkeypatch.setattr("ai_bridge.backends.resolve_gemini_api_key", lambda k=None, config_path=None: "live-test-key")
 
     captured: dict[str, Any] = {}
@@ -229,7 +229,7 @@ async def test_gemini_live_strips_preamble_and_continues_truncated_json(
         set_active=True,
     )
     save_config(cfg, cfg_path)
-    monkeypatch.setattr("python_app.config.CONFIG_PATH", cfg_path)
+    monkeypatch.setattr("python_app.core.config.CONFIG_PATH", cfg_path)
     monkeypatch.setattr(
         "ai_bridge.backends.resolve_gemini_api_key",
         lambda k=None, config_path=None: "live-test-key",
@@ -343,7 +343,7 @@ async def test_gemini_standard_backend_streaming(
 ) -> None:
     cfg_path = tmp_path / "config.json"
     save_config(AppConfig(gemini_api_key="std-test-key"), cfg_path)
-    monkeypatch.setattr("python_app.config.CONFIG_PATH", cfg_path)
+    monkeypatch.setattr("python_app.core.config.CONFIG_PATH", cfg_path)
     monkeypatch.setattr(
         "ai_bridge.backends.resolve_gemini_api_key",
         lambda k=None, config_path=None: "std-test-key",
@@ -591,8 +591,15 @@ def test_models_page_ui_add_select_remove_and_persistence(tmp_path: Path) -> Non
 
         assert app.ctrl.active_profile().model_id == "deepseek-r1"
         assert app.ctrl.active_profile().backend == "openai_compatible"
-        assert "deepseek-r1" in str(dpg.get_item_configuration(app.header.model_pill)["label"])
-        assert "openai_compatible" in str(dpg.get_item_configuration(app.header.model_pill)["label"])
+        assert "DeepSeek R1 Custom" in str(
+            dpg.get_item_configuration(app.header.model_pill)["label"]
+        )
+        assert "deepseek-r1" in str(
+            dpg.get_value(app.header.model_pill_tooltip_txt)
+        )
+        assert "openai_compatible" in str(
+            dpg.get_value(app.header.model_pill_tooltip_txt)
+        )
         assert any(m.id == "deepseek-custom" for m in app.ctrl.config.models)
 
         app.ctrl.select_model_profile("gemini-4-live")
@@ -636,7 +643,7 @@ async def test_gemini_web_backend_generates_via_bridge_without_api_key(
 
     import aiohttp
 
-    from python_app.server import CodeforcesBridgeServer, get_active_bridge_server
+    from python_app.bridge import CodeforcesBridgeServer, get_active_bridge_server
 
     cfg_path = tmp_path / "config.json"
     save_config(AppConfig(gemini_api_key=""), cfg_path)
@@ -711,7 +718,7 @@ async def test_gemini_web_backend_generates_via_bridge_without_api_key(
 def test_outer_ai_bridge_and_services_decoupling(tmp_path: Path) -> None:
     import ast
 
-    ai_root = Path(__file__).resolve().parent.parent / "ai_bridge"
+    ai_root = Path(__file__).resolve().parents[2] / "ai_bridge"
     for py_file in ai_root.rglob("*.py"):
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         for node in ast.walk(tree):
@@ -721,15 +728,14 @@ def test_outer_ai_bridge_and_services_decoupling(tmp_path: Path) -> None:
                 for alias in node.names:
                     assert not alias.name.startswith("python_app"), f"{py_file} imports {alias.name}"
 
-    from python_app.dumper import DetectedContest
-    from python_app.server import CodeforcesBridgeServer
+    from python_app.bridge import CodeforcesBridgeServer
+    from python_app.cf import DetectedContest, SolutionDumpConfig, SolutionFetcher
     from python_app.services import (
         PipelineRunConfig,
         build_fallback_pipeline_steps,
         build_pipeline_steps,
         build_single_step_spec,
     )
-    from python_app.solutions_dumper import SolutionDumpConfig, SolutionFetcher
 
     server = CodeforcesBridgeServer(host="127.0.0.1", port=0)
     run_cfg = PipelineRunConfig(
@@ -1160,7 +1166,7 @@ def test_multi_api_key_vault_assignment_and_antigravity_requirement(
         backend_requires_api_key,
         backend_uses_api_key,
     )
-    from python_app.config import (
+    from python_app.core import (
         remove_api_key,
         resolve_model_api_key,
         set_first_api_key,
@@ -1247,7 +1253,7 @@ async def test_opencode_cli_backend_streams_events_and_requires_no_key(
     import asyncio
 
     from ai_bridge import extract_text_from_opencode_event, find_opencode_executable
-    from python_app.config import infer_backend_for_model
+    from python_app.core import infer_backend_for_model
 
     assert infer_backend_for_model("opencode/deepseek-v4.1-flash-free") == (
         "opencode_cli",
