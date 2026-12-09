@@ -3,23 +3,19 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-VERSION="${1:-v1.0.0}"
+if [[ -n "${1:-}" ]]; then
+  VERSION="$(python3 scripts/resolve_version.py --version "$1")"
+else
+  VERSION="$(python3 scripts/resolve_version.py)"
+fi
 SKIP_TESTS="${SKIP_TESTS:-0}"
-
-VERSION="$(echo "$VERSION" | xargs)"
-if [[ -z "$VERSION" ]]; then
-  VERSION="v1.0.0"
-fi
-if [[ "$VERSION" != v* ]]; then
-  VERSION="v$VERSION"
-fi
 
 if [[ "$SKIP_TESTS" != "1" ]]; then
   echo "[1/4] Running ruff lint..."
-  python3 -m ruff check ai_bridge python_app pc2_bridge tests
+  python3 -m ruff check ai_bridge python_app pc2_bridge scripts tests examples
 
   echo "[2/4] Running mypy typecheck..."
-  python3 -m mypy ai_bridge python_app pc2_bridge
+  python3 -m mypy
 
   echo "[3/4] Running extension and pytest suites..."
   node --test tests/extension/test_extension_utils.js

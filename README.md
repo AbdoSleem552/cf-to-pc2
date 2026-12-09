@@ -125,17 +125,19 @@ cf-to-pc2/
 
 ## Building Locally
 
+Versions are driven from `[project].version` in [pyproject.toml](pyproject.toml) (currently `2.0.0`) — both local build scripts and GitHub Actions read it automatically.
+
 **Windows:**
 
 ```powershell
-.\build_app.ps1 -Version v1.0.0
+.\build_app.ps1                # uses version from pyproject.toml (or pass -Version v2.0.0)
 ```
 
 **Linux** (requires `libgl1` and `pyinstaller`):
 
 ```bash
 chmod +x build_app.sh
-./build_app.sh v1.0.0
+./build_app.sh                 # uses version from pyproject.toml (or pass v2.0.0)
 ```
 
 Outputs are written to `dist/` (`cf-to-pc2.exe` / `cf-to-pc2`, platform archive, and `extension.zip`).
@@ -172,7 +174,7 @@ python -m pc2_bridge --help
 Install dev dependencies (`pip install -r requirements-dev.txt`) and run all checks:
 
 ```bash
-python -m ruff check ai_bridge python_app pc2_bridge tests examples
+python -m ruff check ai_bridge python_app pc2_bridge scripts tests examples
 python -m mypy
 node --test tests/extension/test_extension_utils.js
 python -m pytest -v

@@ -35,7 +35,7 @@ Run from repo root (`d:\cf-to-pc2`). Never start or probe long-running live PC²
 
 | Check | Command |
 |---|---|
-| Lint + import sort | `python -m ruff check ai_bridge python_app pc2_bridge tests examples` |
+| Lint + import sort | `python -m ruff check ai_bridge python_app pc2_bridge scripts tests examples` |
 | Type check | `python -m mypy` |
 | Extension JS tests | `node --test tests/extension/test_extension_utils.js` |
 | Full Python test suite | `python -m pytest -v` *(use `xvfb-run -a` on headless Linux)* |
@@ -70,6 +70,7 @@ Run from repo root (`d:\cf-to-pc2`). Never start or probe long-running live PC²
 | Theme palette, HiDPI scale detection, fonts, SDF vector icons | `python_app/ui/theme/{palette,display,fonts,icons,themes}.py` |
 | Reusable UI panels (header stepper, node graph, streaming chat, footer/modals) | `python_app/ui/components/{header_bar,node_graph,chat_panel,notifications}.py` |
 | Studio stage pages (Import, Workbench, Export, System/Models/Keys/Settings) | `python_app/ui/views/{import_view,workbench_view,export_view}.py`, `python_app/ui/views/system/{__init__,helpers,models_page,credentials_page,settings_page,model_test_chat}.py` |
+| Release/build version | `pyproject.toml` (`[project].version`) + `scripts/resolve_version.py` (used by `build.yml`, `build_app.ps1`, `build_app.sh`) |
 | Shared pytest fixtures (`studio_app`, `dpg_fire`, `sample_contest`) | `tests/conftest.py` |
 
 ---

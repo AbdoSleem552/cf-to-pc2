@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. v2.0.0). Leave empty for auto v2.0.<run_number>."
+        description: "Release version tag (e.g. v2.0.0). Leave empty for auto v<major>.<minor>.<run_number> from pyproject.toml."
         required: false
         default: ""
 
@@ -22,22 +22,20 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Resolve release version
         id: meta
         shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
         run: |
-          ver=""
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "${{ inputs.version }}" ]]; then
-            ver="${{ inputs.version }}"
-          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            ver="${{ github.ref_name }}"
-          else
-            ver="v2.0.${{ github.run_number }}"
-          fi
-          ver="$(echo "$ver" | xargs)"
-          if [[ "$ver" != v* ]]; then
-            ver="v$ver"
-          fi
+          ver="$(python3 scripts/resolve_version.py --ci)"
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "Resolved release version: $ver"
 
@@ -64,10 +62,10 @@ jobs:
           python -m pip install -r requirements-dev.txt
 
       - name: Lint with ruff
-        run: python -m ruff check ai_bridge python_app pc2_bridge tests
+        run: python -m ruff check ai_bridge python_app pc2_bridge scripts tests examples
 
       - name: Typecheck with mypy
-        run: python -m mypy ai_bridge python_app pc2_bridge
+        run: python -m mypy
 
       - name: Run extension tests
         run: node --test tests/extension/test_extension_utils.js
@@ -133,10 +131,10 @@ jobs:
           python -m pip install -r requirements-dev.txt
 
       - name: Lint with ruff
-        run: python -m ruff check ai_bridge python_app pc2_bridge tests
+        run: python -m ruff check ai_bridge python_app pc2_bridge scripts tests examples
 
       - name: Typecheck with mypy
-        run: python -m mypy ai_bridge python_app pc2_bridge
+        run: python -m mypy
 
       - name: Run extension tests
         run: node --test tests/extension/test_extension_utils.js

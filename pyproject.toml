@@ -42,7 +42,7 @@ extend-exclude = ["dumps", "problems_db", "pc2_contests", "build", "dist"]
 
 [tool.mypy]
 python_version = "3.11"
-files = ["ai_bridge", "python_app", "pc2_bridge"]
+files = ["ai_bridge", "python_app", "pc2_bridge", "scripts"]
 
 [[tool.mypy.overrides]]
 module = ["lxml.*", "google.antigravity", "google.antigravity.*", "dearpygui", "dearpygui.*"]

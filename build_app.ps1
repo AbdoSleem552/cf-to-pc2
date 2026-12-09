@@ -1,22 +1,27 @@
 param(
-    [string]$Version = "v1.0.0",
+    [string]$Version = "",
     [switch]$SkipTests
 )
 
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
-$cleanVer = $Version.Trim()
-if (-not $cleanVer) { $cleanVer = "v1.0.0" }
-if (-not $cleanVer.StartsWith("v")) { $cleanVer = "v$cleanVer" }
+if ($Version.Trim()) {
+    $cleanVer = (python scripts/resolve_version.py --version $Version.Trim()).Trim()
+} else {
+    $cleanVer = (python scripts/resolve_version.py).Trim()
+}
+if ($LASTEXITCODE -ne 0 -or -not $cleanVer) {
+    throw "Failed to resolve version from pyproject.toml"
+}
 
 if (-not $SkipTests) {
     Write-Host "[1/4] Running ruff lint..." -ForegroundColor Cyan
-    python -m ruff check ai_bridge python_app pc2_bridge tests
+    python -m ruff check ai_bridge python_app pc2_bridge scripts tests examples
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "[2/4] Running mypy typecheck..." -ForegroundColor Cyan
-    python -m mypy ai_bridge python_app pc2_bridge
+    python -m mypy
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "[3/4] Running extension and pytest suites..." -ForegroundColor Cyan

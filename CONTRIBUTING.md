@@ -68,7 +68,7 @@ Every pull request must pass all four checks with zero warnings/errors:
 
 ```bash
 # 1. Lint & import sorting
-python -m ruff check ai_bridge python_app pc2_bridge tests examples
+python -m ruff check ai_bridge python_app pc2_bridge scripts tests examples
 
 # 2. Static type checking
 python -m mypy
