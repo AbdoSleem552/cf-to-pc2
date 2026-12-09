@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. v1.0.0). Leave empty for auto v1.0.<run_number>."
+        description: "Release version tag (e.g. v2.0.0). Leave empty for auto v2.0.<run_number>."
         required: false
         default: ""
 
@@ -32,7 +32,7 @@ jobs:
           elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
             ver="${{ github.ref_name }}"
           else
-            ver="v1.0.${{ github.run_number }}"
+            ver="v2.0.${{ github.run_number }}"
           fi
           ver="$(echo "$ver" | xargs)"
           if [[ "$ver" != v* ]]; then
