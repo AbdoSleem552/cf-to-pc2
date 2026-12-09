@@ -125,7 +125,7 @@ cf-to-pc2/
 
 ## Building Locally
 
-Versions are driven from `[project].version` in [pyproject.toml](pyproject.toml) (currently `2.0.0`) — both local build scripts and GitHub Actions read it automatically.
+Versions are driven from `[project].version` in [pyproject.toml](pyproject.toml) (currently `2.0.0`) — local builds use that exact version, and GitHub Actions automatically starts each new `major.minor` series at `.0` (`v2.0.0`, `v2.0.1`, …) based on existing git tags.
 
 **Windows:**
 

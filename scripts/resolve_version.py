@@ -1,12 +1,13 @@
-"""Resolve release and local build versions from `pyproject.toml` as single source of truth."""
+"""Resolve release and local build versions from `pyproject.toml` and git tags."""
 
 from __future__ import annotations
 
 import argparse
 import os
 import re
+import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 DEFAULT_PYPROJECT = Path(__file__).resolve().parents[1] / "pyproject.toml"
@@ -48,6 +49,18 @@ def read_pyproject_version(pyproject_path: Path | None = None) -> str:
     return clean
 
 
+def parse_semver_parts(raw: str) -> tuple[int, int, int]:
+    """Parse `'2'`, `'2.0'`, or `'v2.0.3'` into `(major, minor, patch)` ints."""
+    clean = raw.strip().lstrip("vV")
+    nums = [int(p) for p in clean.split(".") if p.isdigit()]
+    if not nums:
+        raise ValueError(f"Invalid version string: {raw!r}")
+    major = nums[0]
+    minor = nums[1] if len(nums) > 1 else 0
+    patch = nums[2] if len(nums) > 2 else 0
+    return major, minor, patch
+
+
 def normalize_version_tag(raw: str) -> str:
     """Trim whitespace and ensure a single lowercase `v` prefix (e.g. `v2.0.0`)."""
     clean = raw.strip()
@@ -58,11 +71,46 @@ def normalize_version_tag(raw: str) -> str:
     return f"v{clean}"
 
 
+def list_git_tags(repo_dir: Path | None = None) -> list[str]:
+    """Return all git tag names in `repo_dir` (empty list if git metadata is absent)."""
+    cwd = repo_dir or DEFAULT_PYPROJECT.parent
+    try:
+        proc = subprocess.run(
+            ["git", "tag", "--list"],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return []
+    if proc.returncode != 0:
+        return []
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
+def next_patch_for_series(
+    major: int,
+    minor: int,
+    start_patch: int,
+    existing_tags: Iterable[str],
+) -> int:
+    """Return `max(start_patch, max_existing_patch + 1)` for tags matching `v<major>.<minor>.<N>`."""
+    pattern = re.compile(rf"^v?{major}\.{minor}\.(\d+)$")
+    max_patch = -1
+    for tag in existing_tags:
+        m = pattern.match(tag.strip())
+        if m:
+            max_patch = max(max_patch, int(m.group(1)))
+    return max(start_patch, max_patch + 1)
+
+
 def resolve_ci_version(
     pyproject_path: Path | None = None,
     env: Mapping[str, str] | None = None,
+    existing_tags: Iterable[str] | None = None,
 ) -> str:
-    """Resolve GitHub Actions release version from input, tag ref, or `pyproject.toml`."""
+    """Resolve CI release version: input override -> tag ref -> next patch for `pyproject.toml` series."""
     source = os.environ if env is None else env
     event_name = source.get("GITHUB_EVENT_NAME", "").strip()
     input_ver = source.get("INPUT_VERSION", "").strip()
@@ -74,12 +122,11 @@ def resolve_ci_version(
     if ref.startswith("refs/tags/") and ref_name:
         return normalize_version_tag(ref_name)
 
-    base = read_pyproject_version(pyproject_path)
-    parts = [p for p in base.split(".") if p]
-    major = parts[0] if len(parts) > 0 else "0"
-    minor = parts[1] if len(parts) > 1 else "0"
-    run_number = source.get("GITHUB_RUN_NUMBER", "").strip() or "0"
-    return f"v{major}.{minor}.{run_number}"
+    pp = pyproject_path or DEFAULT_PYPROJECT
+    major, minor, start_patch = parse_semver_parts(read_pyproject_version(pp))
+    tags = list_git_tags(pp.parent) if existing_tags is None else existing_tags
+    patch = next_patch_for_series(major, minor, start_patch, tags)
+    return f"v{major}.{minor}.{patch}"
 
 
 def resolve_local_version(
@@ -89,7 +136,8 @@ def resolve_local_version(
     """Resolve local build version using `explicit_version` or `pyproject.toml`."""
     if explicit_version.strip():
         return normalize_version_tag(explicit_version)
-    return normalize_version_tag(read_pyproject_version(pyproject_path))
+    major, minor, patch = parse_semver_parts(read_pyproject_version(pyproject_path))
+    return f"v{major}.{minor}.{patch}"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -106,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument(
         "--ci",
         action="store_true",
-        help="Resolve GitHub Actions version (input / tag / major.minor.<run_number>)",
+        help="Resolve GitHub Actions version (input / tag / next patch in pyproject series)",
     )
     mode.add_argument(
         "--raw",
@@ -133,8 +181,11 @@ def main(argv: list[str] | None = None) -> int:
 
 __all__ = [
     "DEFAULT_PYPROJECT",
+    "list_git_tags",
     "main",
+    "next_patch_for_series",
     "normalize_version_tag",
+    "parse_semver_parts",
     "read_pyproject_version",
     "resolve_ci_version",
     "resolve_local_version",
