@@ -1,7 +1,7 @@
 # AGENTS.md — Fast Orientation for Coding Agents
 
 Concise architecture map, invariants, file jump table, and test commands for **CF → PC² Studio**.
-Read this first instead of scanning the repository. For full tutorials, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
+Read this first instead of scanning the repository. For full tutorials, see [docs/USER_GUIDE.md](docs/USER_GUIDE.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
 
@@ -57,12 +57,12 @@ Run from repo root (`d:\cf-to-pc2`). Never start or probe long-running live PC²
 | Chrome/Edge MV3 extension, URL whitelist, CSRF, Gemini Web DOM | `extension/{background.js,content.js,gemini_content.js,request_utils.js,popup.js}` |
 | Codeforces URL/HTML/status/standings parsing & AC/WA/TLE/RE solution fetcher | `python_app/cf/{models,url_parser,statement_parser,status_parser,solutions,standings}.py` |
 | Workflow DAG steps, disk cache (`step_cache.json`), cycle routing, `ContestDumper` | `python_app/pipeline/{models,cache,default_steps,graph,runner}.py` |
-| AI prompt templates | `prompts/*.md` (`detect_problem_type`, `extract_pdf_statement`, `generate_tests_standard`, `update_generator`, `custom_checker`, `interactive_validator`, `communication_runner`, `output_only`, `problem_chat`) |
+| AI prompt templates | `prompts/*.md` (`detect_problem_type`, `extract_pdf_statement`, `pdf_import_contest`, `generate_reference_solution`, `generate_tests_standard`, `update_generator`, `custom_checker`, `interactive_validator`, `communication_runner`, `output_only`, `polygon_testlib`, `problem_chat`) |
 | AI protocol adapters (`ModelBackend` registry, catalog, tester) | `ai_bridge/{base,backends,client,models,prompts,code_extract}.py`, `ai_bridge/protocols/*.py` |
 | AI step factories, test generator runner, workspace problem chat | `python_app/ai/{generation,chat,steps}.py` |
 | Output comparison (`EPS`), CLICS interactive/checker/comm checks, PC² steps | `python_app/verifier/{specs,standard,interactive,pc2_checks,steps}.py` |
 | PC² CDP builder, standings kit (`assets/standings/`), custom PC² `v9.11build-6262` installer, CLI | `pc2_bridge/{cdp,jar_bridge,validator,runner,models}.py`, `assets/standings/{index.php,official.xsl,virtual_teams.json}` |
-| Saved Problem Library (`ProblemDatabase`) & multi-problem CDP export | `python_app/library/problem_db.py` |
+| Saved Problem Library (`ProblemDatabase`), multi-problem CDP export & Codeforces Polygon signed API exporter | `python_app/library/{problem_db,polygon_export}.py` |
 | UI-free pipeline assembly (`build_pipeline_steps`, `SingleStepSpec`) & formatters | `python_app/services/{pipeline_controller,contest_service}.py` |
 | Reactive state store, pub/sub bus, 50-item notification history, asyncio thread | `python_app/studio/{controller,runtime}.py` |
 | CLI arguments & subcommand dispatch | `python_app/cli/{parser,commands}.py` |
@@ -85,7 +85,7 @@ Run from repo root (`d:\cf-to-pc2`). Never start or probe long-running live PC²
   - `interactive`: `interactive_setup` → `interactive_test_ac` → `interactive_test_wrong`
   - `communication`: `comm_setup` → `comm_test_ac` → `comm_test_wrong`
   - `output_only`: `output_only_setup` → `output_only_test_ac` → `output_only_test_wrong`
-- **Terminal:** `finish`
+- **Polygon & Terminal:** `polygon_testlib` (C++17 `testlib.h` `validator.cpp` / `interactor.cpp` / `checker.cpp`) → `finish`
 
 ### AI Protocols (`ai_bridge/protocols/__init__.py` & `ai_bridge/models.py`)
 - **Zero-key (`NO_KEY_BACKENDS`):** `gemini_web` (default), `antigravity_cli`, `codex_cli`, `qoder_cli`, `opencode_cli`
