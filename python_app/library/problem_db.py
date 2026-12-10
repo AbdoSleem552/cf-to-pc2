@@ -520,7 +520,7 @@ class ProblemDatabase:
         include_submissions: bool = True,
         include_standings: bool = True,
         virtual_teams: dict[str, Any] | list[Any] | str | Path | None = None,
-        create_zip: bool = True,
+        create_zip: bool = False,
         on_progress: Callable[[float, str], None] | None = None,
     ) -> dict[str, Any]:
         """Generate a multi-problem PC^2 CDP from selected DB entries."""

@@ -61,7 +61,7 @@ Run from repo root (`d:\cf-to-pc2`). Never start or probe long-running live PC²
 | AI protocol adapters (`ModelBackend` registry, catalog, tester) | `ai_bridge/{base,backends,client,models,prompts,code_extract}.py`, `ai_bridge/protocols/*.py` |
 | AI step factories, test generator runner, workspace problem chat | `python_app/ai/{generation,chat,steps}.py` |
 | Output comparison (`EPS`), CLICS interactive/checker/comm checks, PC² steps | `python_app/verifier/{specs,standard,interactive,pc2_checks,steps}.py` |
-| PC² CDP builder, standings kit (`assets/standings/`), custom PC² `v9.11build-6262` installer, CLI | `pc2_bridge/{cdp,jar_bridge,validator,runner,models}.py`, `assets/standings/{index.php,onesite.xsl,virtual_teams.json}` |
+| PC² CDP builder, standings kit (`assets/standings/`), custom PC² `v9.11build-6262` installer, CLI | `pc2_bridge/{cdp,jar_bridge,validator,runner,models}.py`, `assets/standings/{index.php,official.xsl,virtual_teams.json}` |
 | Saved Problem Library (`ProblemDatabase`) & multi-problem CDP export | `python_app/library/problem_db.py` |
 | UI-free pipeline assembly (`build_pipeline_steps`, `SingleStepSpec`) & formatters | `python_app/services/{pipeline_controller,contest_service}.py` |
 | Reactive state store, pub/sub bus, 50-item notification history, asyncio thread | `python_app/studio/{controller,runtime}.py` |

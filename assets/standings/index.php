@@ -9,7 +9,7 @@ declare(strict_types=1);
  * ============================================================ */
 
 // ---------- Configuration ----------
-$GROUPS_DIR         = __DIR__;              // folder containing onesite.html, Unofficial.html, etc.
+$GROUPS_DIR         = __DIR__;              // folder containing official.html, Unofficial.html, etc.
 $IGNORE_HTML_FILES  = ['index.html', 'full.html', 'fullnums.html', 'summary.html', 'sumatt.html', 'sumtime.html', 'pc2export.html', 'all.html', 'standings.html', 'out.html', 'iscoreboard.php.html'];
 $CONTEST_START_TIME    = null;                 // e.g. '2026-12-09 20:00:00' (fallback if HTML has no data-elapsed)
 $CONTEST_DURATION_MINUTES = 300;             // 5 hours (used if HTML has no data-remaining)
@@ -413,7 +413,7 @@ unset($r);
 
 // ---------- Filter by Selected Group ----------
 $selectedGroup = isset($_GET['group']) ? trim((string)$_GET['group']) : 'all';
-$validViews    = array_merge(['all', 'official'], $groupNames);
+$validViews    = array_merge(['all', 'official-summary'], $groupNames);
 if (!in_array($selectedGroup, $validViews, true)) {
     $selectedGroup = 'all';
 }
@@ -421,7 +421,7 @@ if (!in_array($selectedGroup, $validViews, true)) {
 $unofficialLower = array_map('strtolower', $UNOFFICIAL_GROUPS);
 $rows = array_values(array_filter($allRows, static function (array $r) use ($selectedGroup, $unofficialLower): bool {
     if ($selectedGroup === 'all') return true;
-    if ($selectedGroup === 'official') {
+    if ($selectedGroup === 'official-summary') {
         return !in_array(strtolower($r['group']), $unofficialLower, true);
     }
     return strcasecmp($r['group'], $selectedGroup) === 0;
@@ -478,7 +478,7 @@ $remainingDisplay = $remainingSeconds === null
     ? '--:--:--'
     : sprintf('%d:%02d:%02d', intdiv($remainingSeconds, 3600), intdiv($remainingSeconds % 3600, 60), $remainingSeconds % 60);
 $updatedDisplay = $htmlUpdated !== '' ? $htmlUpdated : gmdate('D M d H:i:s \U\T\C Y');
-$rankingMode    = $selectedGroup === 'official' ? 'official' : 'all';
+$rankingMode    = $selectedGroup === 'official-summary' ? 'official' : 'all';
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -800,7 +800,7 @@ table.scoreboard {
       </li>
     <?php endforeach; ?>
     <li>
-      <a href="?group=official"<?= $selectedGroup === 'official' ? ' aria-current="page" class="active"' : '' ?>>Official summary</a>
+      <a href="?group=official-summary"<?= $selectedGroup === 'official-summary' ? ' aria-current="page" class="active"' : '' ?>>Official summary</a>
     </li>
   </ul>
 </nav>

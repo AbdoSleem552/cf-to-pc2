@@ -14,7 +14,7 @@ from .models import BUNDLE_ROOT
 
 _STANDINGS_ASSETS_DIR = BUNDLE_ROOT / "assets" / "standings"
 _INDEX_PHP_ASSET = _STANDINGS_ASSETS_DIR / "index.php"
-_ONESITE_XSL_ASSET = _STANDINGS_ASSETS_DIR / "onesite.xsl"
+_OFFICIAL_XSL_ASSET = _STANDINGS_ASSETS_DIR / "official.xsl"
 _VIRTUAL_TEAMS_ASSET = _STANDINGS_ASSETS_DIR / "virtual_teams.json"
 
 _BALLOON_PALETTE: tuple[tuple[str, str], ...] = (
@@ -223,23 +223,21 @@ def write_standings_kit(
     penalty_time: int = 20,
     virtual_teams: dict[str, Any] | list[Any] | str | Path | None = None,
 ) -> dict[str, Path]:
-    """Write `data/xsl/onesite.xsl`, `html/index.php`, and `html/virtual_teams.json` into `export_root_dir`."""
+    """Write `official.xsl`, `index.php`, and `virtual_teams.json` into `<export_root_dir>/data/xsl/`."""
     if not _INDEX_PHP_ASSET.is_file():
         raise FileNotFoundError(
             f"Bundled standings template missing at {_INDEX_PHP_ASSET}"
         )
-    if not _ONESITE_XSL_ASSET.is_file():
+    if not _OFFICIAL_XSL_ASSET.is_file():
         raise FileNotFoundError(
-            f"Bundled PC^2 XSL template missing at {_ONESITE_XSL_ASSET}"
+            f"Bundled PC^2 XSL template missing at {_OFFICIAL_XSL_ASSET}"
         )
 
     xsl_dir = export_root_dir / "data" / "xsl"
-    html_dir = export_root_dir / "html"
     xsl_dir.mkdir(parents=True, exist_ok=True)
-    html_dir.mkdir(parents=True, exist_ok=True)
 
-    xsl_dest = xsl_dir / "onesite.xsl"
-    shutil.copy2(_ONESITE_XSL_ASSET, xsl_dest)
+    xsl_dest = xsl_dir / "official.xsl"
+    shutil.copy2(_OFFICIAL_XSL_ASSET, xsl_dest)
 
     raw_php = _INDEX_PHP_ASSET.read_text(encoding="utf-8")
     tuned_php = _customize_standings_index_php(
@@ -250,10 +248,10 @@ def write_standings_kit(
         penalty_time=penalty_time,
         problems=problems,
     )
-    index_dest = html_dir / "index.php"
+    index_dest = xsl_dir / "index.php"
     index_dest.write_text(tuned_php, encoding="utf-8")
 
-    vt_dest = html_dir / "virtual_teams.json"
+    vt_dest = xsl_dir / "virtual_teams.json"
     has_override = virtual_teams is not None and (
         not isinstance(virtual_teams, str) or bool(virtual_teams.strip())
     )
@@ -272,7 +270,7 @@ def write_standings_kit(
         )
 
     return {
-        "html_dir": html_dir,
+        "xsl_dir": xsl_dir,
         "index_php": index_dest,
         "virtual_teams_json": vt_dest,
         "xsl_file": xsl_dest,
@@ -757,7 +755,7 @@ def build_multi_problem_cdp(
     include_submissions: bool = True,
     include_standings: bool = True,
     virtual_teams: dict[str, Any] | list[Any] | str | Path | None = None,
-    create_zip: bool = True,
+    create_zip: bool = False,
     on_progress: Callable[[float, str], None] | None = None,
 ) -> dict[str, Any]:
     """Export a multi-problem PC^2 CDP directory (and optional ZIP) ready for direct import."""
@@ -886,7 +884,7 @@ def build_multi_problem_cdp(
     }
     if standings_paths:
         manifest["standings"] = {
-            "html_dir": str(standings_paths["html_dir"]),
+            "xsl_dir": str(standings_paths["xsl_dir"]),
             "index_php": str(standings_paths["index_php"]),
             "virtual_teams_json": str(standings_paths["virtual_teams_json"]),
             "xsl_file": str(standings_paths["xsl_file"]),
@@ -926,7 +924,7 @@ def build_multi_problem_cdp(
         "problem_count": len(normalized),
         "defer_exec_to_bridge": has_deferred,
         "problems": summary_problems,
-        "standings_dir": str(standings_paths["html_dir"]) if standings_paths else "",
+        "standings_dir": str(standings_paths["xsl_dir"]) if standings_paths else "",
         "standings_index_php": str(standings_paths["index_php"])
         if standings_paths
         else "",

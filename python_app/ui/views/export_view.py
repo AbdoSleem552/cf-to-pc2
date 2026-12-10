@@ -178,13 +178,10 @@ class ExportView:
                                 )
                     with dpg.group(horizontal=True):
                         self.include_subs_chk = dpg.add_checkbox(
-                            label="Include AC/WA", default_value=True
+                            label="Include AC/WA submissions", default_value=True
                         )
                         self.include_standings_chk = dpg.add_checkbox(
                             label="Standings (index.php)", default_value=True
-                        )
-                        self.create_zip_chk = dpg.add_checkbox(
-                            label="Build *_cdp.zip", default_value=True
                         )
                     self.virtual_teams_input = dpg.add_input_text(
                         default_value="",
@@ -236,7 +233,7 @@ class ExportView:
 
                 with dpg.group(horizontal=True):
                     self.build_btn = dpg.add_button(
-                        label="Build PC^2 CDP & ZIP",
+                        label="Build PC^2 CDP",
                         callback=self.generate_contest,
                     )
                     dpg.bind_item_theme(self.build_btn, themes.primary_btn)
@@ -366,7 +363,7 @@ class ExportView:
             self.build_btn,
             label="Building..."
             if (op_busy and op == "build")
-            else "Build PC^2 CDP & ZIP",
+            else "Build PC^2 CDP",
             enabled=not busy,
         )
         dpg.configure_item(
@@ -433,7 +430,6 @@ class ExportView:
             include_submissions=bool(dpg.get_value(self.include_subs_chk)),
             include_standings=bool(dpg.get_value(self.include_standings_chk)),
             virtual_teams=vt_raw or None,
-            create_zip=bool(dpg.get_value(self.create_zip_chk)),
         )
 
     def _open_export_folder(self) -> None:
@@ -443,8 +439,8 @@ class ExportView:
 
     def _open_standings_folder(self) -> None:
         base = self.ctrl.last_export_root or self._resolve_export_dir()
-        html_dir = base / "html"
-        target = html_dir if html_dir.is_dir() else base
+        xsl_dir = base / "data" / "xsl"
+        target = xsl_dir if xsl_dir.is_dir() else base
         target.mkdir(parents=True, exist_ok=True)
         open_path_in_os(target)
 

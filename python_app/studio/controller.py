@@ -952,7 +952,7 @@ class StudioController:
         include_submissions: bool = True,
         include_standings: bool = True,
         virtual_teams: dict[str, Any] | list[Any] | str | Path | None = None,
-        create_zip: bool = True,
+        create_zip: bool = False,
         on_progress: Callable[[float, str], None] | None = None,
     ) -> dict[str, Any]:
         res = self.problem_db.build_pc2_contest(
@@ -986,7 +986,7 @@ class StudioController:
         include_submissions: bool = True,
         include_standings: bool = True,
         virtual_teams: dict[str, Any] | list[Any] | str | Path | None = None,
-        create_zip: bool = True,
+        create_zip: bool = False,
         on_done: Callable[[dict[str, Any]], None] | None = None,
         on_fail: Callable[[Exception], None] | None = None,
     ) -> None:
@@ -1042,7 +1042,7 @@ class StudioController:
             self.last_cdp_config_dir = Path(res["config_dir"])
             zip_note = f"\nZIP: {res['zip_path']}" if res.get("zip_path") else ""
             standings_note = (
-                f"\nStandings: php -S localhost:8000 -t \"{res['standings_dir']}\""
+                f"\nStandings (data/xsl): \"{res['standings_dir']}\""
                 if res.get("standings_dir")
                 else ""
             )
