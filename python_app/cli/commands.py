@@ -411,6 +411,50 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
 
+    if args.command == "export-polygon":
+        from ..core.paths import REPO_ROOT
+        from ..library import (
+            POLYGON_API_BASE,
+            PolygonError,
+            export_problem_to_polygon_folder,
+            push_polygon_folder,
+        )
+
+        src_dir = Path(args.problem_dir).expanduser().resolve()
+        dest_dir = (
+            Path(args.out).expanduser().resolve()
+            if args.out
+            else (REPO_ROOT / "polygon_exports" / src_dir.name).resolve()
+        )
+        try:
+            exp_res = export_problem_to_polygon_folder(
+                src_dir,
+                dest_dir,
+                verify_package=not args.no_verify,
+                full_package=bool(args.full_package),
+            )
+            output: dict[str, Any] = {"export": exp_res}
+            if args.push or args.dry_run:
+                cfg = load_config()
+                push_res = push_polygon_folder(
+                    dest_dir,
+                    api_key=args.api_key or cfg.polygon_api_key,
+                    api_secret=args.api_secret or cfg.polygon_api_secret,
+                    problem_id=args.problem_id,
+                    base_url=args.base_url or POLYGON_API_BASE,
+                    dry_run=bool(args.dry_run),
+                    wait_for_build=bool(args.wait),
+                    full_package=bool(args.full_package),
+                    verify_package=not args.no_verify,
+                    on_progress=lambda _p, m: print(m, file=sys.stderr),
+                )
+                output["push"] = push_res
+            print(json.dumps(output, indent=2, ensure_ascii=False))
+            return 0
+        except (PolygonError, OSError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
     if args.command == "send":
         client = CodeforcesBridgeClient(args.bridge_url)
         try:

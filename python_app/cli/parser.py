@@ -249,6 +249,48 @@ def build_parser() -> argparse.ArgumentParser:
         )
         twr.add_argument("--pc2-dir", default=None, help="PC^2 install directory")
 
+    ep = sub.add_parser(
+        "export-polygon",
+        help="Export a problem folder to Polygon format and optionally push via Polygon API",
+    )
+    ep.add_argument("problem_dir", help="Path to dumped or DB problem folder")
+    ep.add_argument(
+        "--out",
+        default=None,
+        help="Destination folder for Polygon package files (default: polygon_exports/<name>)",
+    )
+    ep.add_argument(
+        "--push",
+        action="store_true",
+        help="Upload the exported folder directly to Polygon via its HTTP API",
+    )
+    ep.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print planned Polygon API calls without sending network requests",
+    )
+    ep.add_argument(
+        "--problem-id",
+        default=None,
+        help="Existing Polygon problem ID to update (blank = create new problem)",
+    )
+    ep.add_argument("--api-key", default=None, help="Polygon API key (or POLYGON_API_KEY)")
+    ep.add_argument(
+        "--api-secret", default=None, help="Polygon API secret (or POLYGON_API_SECRET)"
+    )
+    ep.add_argument("--base-url", default=None, help="Polygon API base URL override")
+    ep.add_argument("--full-package", action="store_true", help="Build full Polygon package")
+    ep.add_argument(
+        "--no-verify",
+        action="store_true",
+        help="Build Polygon package without verifying all solutions",
+    )
+    ep.add_argument(
+        "--wait",
+        action="store_true",
+        help="Wait until Polygon finishes building the package",
+    )
+
     return parser
 
 

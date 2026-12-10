@@ -263,6 +263,8 @@ class AppConfig:
     solutions_request_delay_s: float = 1.2
     solution_languages: str = ""
     pc2_dir: str = ""
+    polygon_api_key: str = ""
+    polygon_api_secret: str = ""
     max_ac_for_verify: int = 4
     max_repair_cycles: int = 2
     bridge_host: str = "127.0.0.1"
@@ -390,6 +392,8 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         enable_output_only_pipeline=_parse_bool(
             raw.get("enable_output_only_pipeline"), True
         ),
+        polygon_api_key=str(raw.get("polygon_api_key") or "").strip(),
+        polygon_api_secret=str(raw.get("polygon_api_secret") or "").strip(),
     )
 
 

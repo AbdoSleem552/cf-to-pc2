@@ -1663,3 +1663,92 @@ def test_workbench_global_gym_overview_dump_standings_and_drill_down(
     finally:
         app.close()
         gc.collect()
+
+
+def test_export_view_polygon_subtab_keys_and_folder_export(tmp_path: Path) -> None:
+    import time
+
+    import dearpygui.dearpygui as dpg
+
+    from python_app.ui import DearPyGuiStudioApp
+
+    def _fire(item_id: int | str, app_data: object = None) -> None:
+        dpg.run_callbacks(
+            [[dpg.get_item_callback(item_id), item_id, app_data, dpg.get_item_user_data(item_id)]]
+        )
+
+    app = DearPyGuiStudioApp(
+        host="127.0.0.1",
+        port=0,
+        default_output_dir=tmp_path / "dumps",
+        config_path=tmp_path / "config.json",
+        headless=True,
+    )
+    try:
+        # Seed a saved problem into the library and select it
+        prob_src = tmp_path / "seed_prob"
+        prob_src.mkdir()
+        (prob_src / "problem.json").write_text(
+            json.dumps(
+                {
+                    "index": "A",
+                    "name": "Polygon Demo",
+                    "time_limit": "2 seconds",
+                    "memory_limit": "256 megabytes",
+                    "url": "https://codeforces.com/contest/1950/problem/A",
+                }
+            ),
+            encoding="utf-8",
+        )
+        (prob_src / "statement.md").write_text(
+            "# A. Polygon Demo\nPrint N.\n\n## Input\nInteger N.\n\n## Output\nInteger N.\n",
+            encoding="utf-8",
+        )
+        (prob_src / "samples").mkdir()
+        (prob_src / "samples" / "1.in").write_text("7\n", encoding="utf-8")
+        (prob_src / "samples" / "1.ans").write_text("7\n", encoding="utf-8")
+        (prob_src / "solutions" / "AC").mkdir(parents=True)
+        (prob_src / "solutions" / "AC" / "main.cpp").write_text(
+            "#include <iostream>\nint main(){int n;std::cin>>n;std::cout<<n<<'\\n';}\n",
+            encoding="utf-8",
+        )
+        entry = app.ctrl.problem_db.add_from_problem_dir(prob_src)
+        app.ctrl.db_selected_order = [entry.id]
+
+        app.ctrl.set_stage("export")
+        app.pump()
+        ev = app.export_view
+        assert ev.active_subtab == "pc2"
+        assert bool(dpg.get_item_configuration(ev.pc2_panel)["show"]) is True
+        assert bool(dpg.get_item_configuration(ev.polygon_panel)["show"]) is False
+
+        # Switch to Polygon sub-tab
+        _fire(ev._subtab_btns["polygon"])
+        assert ev.active_subtab == "polygon"
+        assert bool(dpg.get_item_configuration(ev.polygon_panel)["show"]) is True
+        assert bool(dpg.get_item_configuration(ev.pc2_panel)["show"]) is False
+
+        # Save Polygon API key + secret into config.json
+        dpg.set_value(ev.polygon_key_input, "pk_test_123")
+        dpg.set_value(ev.polygon_secret_input, "ps_secret_456")
+        _fire(ev.polygon_save_keys_btn)
+        assert app.ctrl.config.polygon_api_key == "pk_test_123"
+        assert app.ctrl.config.polygon_api_secret == "ps_secret_456"
+
+        # Export Polygon folder directly from ExportView button
+        poly_out = tmp_path / "poly_ui_out"
+        dpg.set_value(ev.polygon_out_dir_input, str(poly_out))
+        _fire(ev.polygon_export_btn)
+        deadline = time.monotonic() + 8.0
+        while app.ctrl.busy and time.monotonic() < deadline:
+            app.pump()
+            time.sleep(0.01)
+        app.pump()
+
+        assert (poly_out / "problem.json").is_file()
+        assert (poly_out / "statement" / "english" / "legend.tex").is_file()
+        assert (poly_out / "tests" / "01.txt").read_text(encoding="utf-8") == "7\n"
+        assert (poly_out / "solutions" / "main.cpp").is_file()
+    finally:
+        app.close()
+        gc.collect()

@@ -48,9 +48,12 @@ from ..core import (
     upsert_model_profile,
 )
 from ..library import (
+    POLYGON_API_BASE,
     ProblemDatabase,
     ProblemDBEntry,
     add_problem_from_url_to_db,
+    export_problem_to_polygon_folder,
+    push_polygon_folder,
 )
 from ..pipeline import (
     DEFAULT_STEPS,
@@ -155,6 +158,7 @@ class StudioController:
         self.db_selected_order: list[str] = []
         self.last_export_root: Path | None = None
         self.last_cdp_config_dir: Path | None = None
+        self.last_polygon_export_dir: Path | None = None
         self.export_busy: bool = False
         self.export_op: str = ""
         self.export_progress: float = 0.0
@@ -1593,6 +1597,271 @@ class StudioController:
             self.notify("PC^2 Verification Failed", str(exc), level="error")
 
         self.runtime.submit(coro, _ok, _err)
+
+    def save_polygon_credentials(self, api_key: str, api_secret: str) -> None:
+        self.config.polygon_api_key = api_key.strip()
+        self.config.polygon_api_secret = api_secret.strip()
+        self.persist_config()
+        self.notify(
+            "Polygon Keys Saved",
+            "Saved Polygon API key & secret to config.json.",
+            level="info",
+        )
+
+    def resolve_polygon_target_dirs(self) -> list[tuple[str, Path]]:
+        """Return `[(label, problem_dir)]` from DB selection or active Workbench problem."""
+        targets: list[tuple[str, Path]] = []
+        for eid in self.db_selected_order:
+            entry = self.problem_db.get_entry(eid)
+            if entry is not None:
+                pdir = entry.entry_dir(self.problem_db.db_dir)
+                if pdir.is_dir():
+                    targets.append((entry.title or entry.id, pdir))
+        if targets:
+            return targets
+
+        if self.current_contest and self.active_problem_index:
+            prob = next(
+                (
+                    p
+                    for p in self.current_contest.problems
+                    if p.index == self.active_problem_index
+                ),
+                None,
+            )
+            flow = self.problem_flows.get(self.active_problem_index)
+            if prob is not None and flow is not None and flow.output_dir and flow.output_dir.is_dir():
+                targets.append((f"{prob.index}. {prob.name}", flow.output_dir))
+        return targets
+
+    def export_selected_to_polygon(
+        self,
+        *,
+        dest_root: str = "",
+        verify_package: bool = True,
+        full_package: bool = False,
+        on_done: Callable[[list[dict[str, Any]]], None] | None = None,
+        on_fail: Callable[[Exception], None] | None = None,
+    ) -> None:
+        """Export selected problem(s) into Polygon-push-ready local folder(s)."""
+        if self.busy:
+            self.notify("Busy", "Wait for the current task to finish.", level="warn")
+            return
+        targets = self.resolve_polygon_target_dirs()
+        if not targets:
+            self.notify(
+                "No Problem Selected",
+                "Select at least one problem in 3A (or open a problem in Workbench).",
+                level="warn",
+            )
+            return
+
+        base_out = (
+            Path(dest_root.strip()).expanduser()
+            if dest_root.strip()
+            else (REPO_ROOT / "polygon_exports")
+        )
+        if not base_out.is_absolute():
+            base_out = REPO_ROOT / base_out
+
+        self._emit_export_progress(
+            0.05,
+            f"Exporting {len(targets)} problem(s) to Polygon folder...",
+            busy=True,
+            op="polygon_export",
+            level="active",
+        )
+
+        def _work() -> list[dict[str, Any]]:
+            results: list[dict[str, Any]] = []
+            for idx, (label, pdir) in enumerate(targets, start=1):
+                pct = 0.08 + 0.86 * (idx / max(1, len(targets)))
+                self.runtime.enqueue_ui(
+                    functools.partial(
+                        self._emit_export_progress,
+                        pct,
+                        f"Exporting {label} ({idx}/{len(targets)})...",
+                        busy=True,
+                        op="polygon_export",
+                        level="active",
+                    )
+                )
+                slug = sanitize_cdp_short_name(label, f"problem_{idx}")
+                out_dir = base_out if len(targets) == 1 and dest_root.strip() else (base_out / slug)
+                results.append(
+                    export_problem_to_polygon_folder(
+                        pdir,
+                        out_dir,
+                        problem_name=label,
+                        verify_package=verify_package,
+                        full_package=full_package,
+                    )
+                )
+            return results
+
+        def _ok(results: list[dict[str, Any]]) -> None:
+            self.last_polygon_export_dir = (
+                Path(results[0]["folder"]) if len(results) == 1 else base_out.resolve()
+            )
+            total_tests = sum(int(r.get("test_count") or 0) for r in results)
+            total_sols = sum(int(r.get("solution_count") or 0) for r in results)
+            warns = [w for r in results for w in (r.get("warnings") or [])]
+            summary = (
+                f"Exported {len(results)} Polygon folder(s) ({total_tests} test(s), "
+                f"{total_sols} solution(s)) -> {self.last_polygon_export_dir}"
+            )
+            if warns:
+                summary += f"\nNote: {warns[0]}"
+            self._emit_export_progress(
+                1.0, summary, busy=False, op="polygon_export", level="success"
+            )
+            self.emit("polygon_ready", results)
+            self.notify("Polygon Folder Exported", summary, level="info")
+            if on_done is not None:
+                on_done(results)
+
+        def _err(exc: Exception) -> None:
+            self._emit_export_progress(
+                0.0,
+                f"Polygon export error: {exc}",
+                busy=False,
+                op="polygon_export",
+                level="error",
+            )
+            self.notify("Polygon Export Error", str(exc), level="error")
+            if on_fail is not None:
+                on_fail(exc)
+
+        self.runtime.submit(asyncio.to_thread(_work), _ok, _err)
+
+    def push_selected_to_polygon(
+        self,
+        *,
+        dest_root: str = "",
+        api_key: str = "",
+        api_secret: str = "",
+        problem_id: str = "",
+        verify_package: bool = True,
+        full_package: bool = False,
+        wait_for_build: bool = False,
+        dry_run: bool = False,
+        base_url: str = POLYGON_API_BASE,
+        on_done: Callable[[list[dict[str, Any]]], None] | None = None,
+        on_fail: Callable[[Exception], None] | None = None,
+    ) -> None:
+        """Export selected problem(s) and upload directly to Polygon via its signed HTTP API."""
+        if self.busy:
+            self.notify("Busy", "Wait for the current task to finish.", level="warn")
+            return
+        targets = self.resolve_polygon_target_dirs()
+        if not targets:
+            self.notify(
+                "No Problem Selected",
+                "Select at least one problem in 3A (or open a problem in Workbench).",
+                level="warn",
+            )
+            return
+
+        eff_key = api_key.strip() or self.config.polygon_api_key.strip()
+        eff_secret = api_secret.strip() or self.config.polygon_api_secret.strip()
+        base_out = (
+            Path(dest_root.strip()).expanduser()
+            if dest_root.strip()
+            else (REPO_ROOT / "polygon_exports")
+        )
+        if not base_out.is_absolute():
+            base_out = REPO_ROOT / base_out
+
+        action_lbl = "Dry-running Polygon push" if dry_run else "Pushing to Polygon API"
+        self._emit_export_progress(
+            0.03,
+            f"{action_lbl} for {len(targets)} problem(s)...",
+            busy=True,
+            op="polygon_push",
+            level="active",
+        )
+
+        def _work() -> list[dict[str, Any]]:
+            results: list[dict[str, Any]] = []
+            n_tot = max(1, len(targets))
+            for idx, (label, pdir) in enumerate(targets, start=1):
+                slug = sanitize_cdp_short_name(label, f"problem_{idx}")
+                out_dir = base_out if n_tot == 1 and dest_root.strip() else (base_out / slug)
+                exp_info = export_problem_to_polygon_folder(
+                    pdir,
+                    out_dir,
+                    problem_name=label,
+                    verify_package=verify_package,
+                    full_package=full_package,
+                )
+
+                def _on_sub(sub_pct: float, msg: str, i: int = idx, lbl: str = label) -> None:
+                    overall = ((i - 1) + sub_pct) / n_tot
+                    self.runtime.enqueue_ui(
+                        functools.partial(
+                            self._emit_export_progress,
+                            overall,
+                            f"[{i}/{n_tot} {lbl}] {msg}",
+                            busy=True,
+                            op="polygon_push",
+                            level="active",
+                        )
+                    )
+
+                pid_for_item = problem_id.strip() if n_tot == 1 else ""
+                push_info = push_polygon_folder(
+                    out_dir,
+                    api_key=eff_key,
+                    api_secret=eff_secret,
+                    problem_id=pid_for_item or None,
+                    base_url=base_url,
+                    dry_run=dry_run,
+                    wait_for_build=wait_for_build,
+                    full_package=full_package,
+                    verify_package=verify_package,
+                    on_progress=_on_sub,
+                )
+                results.append({"export": exp_info, "push": push_info})
+            return results
+
+        def _ok(results: list[dict[str, Any]]) -> None:
+            self.last_polygon_export_dir = (
+                Path(results[0]["export"]["folder"])
+                if len(results) == 1
+                else base_out.resolve()
+            )
+            if dry_run:
+                total_steps = sum(int(r["push"].get("step_count") or 0) for r in results)
+                summary = (
+                    f"Polygon dry-run OK: {len(results)} problem(s), "
+                    f"{total_steps} planned API call(s) -> {self.last_polygon_export_dir}"
+                )
+            else:
+                ids = ", ".join(
+                    f"#{r['push'].get('problem_id')}" for r in results if r["push"].get("problem_id")
+                )
+                summary = f"Pushed {len(results)} problem(s) to Polygon ({ids})."
+            self._emit_export_progress(
+                1.0, summary, busy=False, op="polygon_push", level="success"
+            )
+            self.emit("polygon_ready", results)
+            self.notify("Polygon Push Complete", summary, level="info")
+            if on_done is not None:
+                on_done(results)
+
+        def _err(exc: Exception) -> None:
+            self._emit_export_progress(
+                0.0,
+                f"Polygon push failed: {exc}",
+                busy=False,
+                op="polygon_push",
+                level="error",
+            )
+            self.notify("Polygon Push Failed", str(exc), level="error")
+            if on_fail is not None:
+                on_fail(exc)
+
+        self.runtime.submit(asyncio.to_thread(_work), _ok, _err)
 
     # ── Stage 4: System (Models & Settings) ────────────────────────────────────
 

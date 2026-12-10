@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,7 @@ import dearpygui.dearpygui as dpg
 
 from pc2_bridge.cdp import sanitize_cdp_short_name
 
-from ...library import ProblemDBEntry
+from ...library import POLYGON_ENV_KEY, POLYGON_ENV_SECRET, ProblemDBEntry
 from ...studio import StudioController, open_path_in_os
 from ..theme import PALETTE, ThemeHandles
 from ..widgets import (
@@ -19,6 +20,12 @@ from ..widgets import (
     empty_state,
     heading_text,
     set_item_enabled,
+    toolbar_row,
+)
+
+_EXPORT_SUBTABS: tuple[tuple[str, str], ...] = (
+    ("pc2", "PC^2 Contest"),
+    ("polygon", "Polygon"),
 )
 
 
@@ -40,6 +47,9 @@ class ExportView:
         self._sel_rows: list[int | str] = []
         self._rendered_sig: tuple[object, ...] = ()
         self._last_tick_dot_phase: int = -1
+        self.active_subtab: str = "pc2"
+        self._subtab_btns: dict[str, int | str] = {}
+        self._subtab_panels: dict[str, int | str] = {}
 
         with dpg.group(parent=parent) as self.root, dpg.group(horizontal=True):
             # Left: Problem DB Library
@@ -113,145 +123,266 @@ class ExportView:
                     parent=self.db_table, label="Actions", init_width_or_weight=0.20
                 )
 
-            # Right: Multi-Problem Contest Builder & PC^2 Judge
+            # Right: Multi-Problem Contest Builder (PC^2) & Polygon Exporter
             with card(
                 themes, kind="card", width=545, scrollable=True
             ) as self.right_card:
-                heading_text("3B. PC^2 Contest Builder & Export", themes)
-
-                with card(themes, kind="subcard", height=258) as self.meta_box:
-                    with dpg.table(
-                        header_row=False,
-                        policy=dpg.mvTable_SizingStretchProp,
-                        borders_innerH=False,
-                        borders_outerH=False,
-                        borders_innerV=False,
-                        borders_outerV=False,
-                    ):
-                        dpg.add_table_column(init_width_or_weight=0.52)
-                        dpg.add_table_column(init_width_or_weight=0.24)
-                        dpg.add_table_column(init_width_or_weight=0.24)
-                        with dpg.table_row():
-                            with dpg.group():
-                                dpg.add_text("Contest Name", color=PALETTE["muted"])
-                                self.contest_name_input = dpg.add_input_text(
-                                    default_value="Custom PC^2 Contest", width=-1
-                                )
-                            with dpg.group():
-                                dpg.add_text("Short Name", color=PALETTE["muted"])
-                                self.short_name_input = dpg.add_input_text(
-                                    default_value="CFPC2", width=-1
-                                )
-                            with dpg.group():
-                                dpg.add_text("Duration", color=PALETTE["muted"])
-                                self.duration_input = dpg.add_input_text(
-                                    default_value="5:00:00", width=-1
-                                )
-                    with dpg.table(
-                        header_row=False,
-                        policy=dpg.mvTable_SizingStretchProp,
-                        borders_innerH=False,
-                        borders_outerH=False,
-                        borders_innerV=False,
-                        borders_outerV=False,
-                    ):
-                        dpg.add_table_column(init_width_or_weight=0.60)
-                        dpg.add_table_column(init_width_or_weight=0.20)
-                        dpg.add_table_column(init_width_or_weight=0.20)
-                        with dpg.table_row():
-                            with dpg.group():
-                                dpg.add_text("Export Folder", color=PALETTE["muted"])
-                                self.export_dir_input = dpg.add_input_text(
-                                    default_value="",
-                                    hint="(auto pc2_contests/<short>)",
-                                    width=-1,
-                                )
-                            with dpg.group():
-                                dpg.add_text("Teams", color=PALETTE["muted"])
-                                self.teams_input = dpg.add_input_int(
-                                    default_value=20, min_value=1, step=0, width=-1
-                                )
-                            with dpg.group():
-                                dpg.add_text("Judges", color=PALETTE["muted"])
-                                self.judges_input = dpg.add_input_int(
-                                    default_value=5, min_value=1, step=0, width=-1
-                                )
+                with toolbar_row():
+                    heading_text("3B. Export & Publish", themes)
                     with dpg.group(horizontal=True):
-                        self.include_subs_chk = dpg.add_checkbox(
-                            label="Include AC/WA submissions", default_value=True
+                        for tab_key, tab_lbl in _EXPORT_SUBTABS:
+                            tbtn = dpg.add_button(
+                                label=tab_lbl,
+                                user_data=tab_key,
+                                callback=self._on_subtab_clicked,
+                            )
+                            self._subtab_btns[tab_key] = tbtn
+
+                with dpg.group(show=True) as self.pc2_panel:
+                    self._subtab_panels["pc2"] = self.pc2_panel
+                    with card(themes, kind="subcard", height=258) as self.meta_box:
+                        with dpg.table(
+                            header_row=False,
+                            policy=dpg.mvTable_SizingStretchProp,
+                            borders_innerH=False,
+                            borders_outerH=False,
+                            borders_innerV=False,
+                            borders_outerV=False,
+                        ):
+                            dpg.add_table_column(init_width_or_weight=0.52)
+                            dpg.add_table_column(init_width_or_weight=0.24)
+                            dpg.add_table_column(init_width_or_weight=0.24)
+                            with dpg.table_row():
+                                with dpg.group():
+                                    dpg.add_text("Contest Name", color=PALETTE["muted"])
+                                    self.contest_name_input = dpg.add_input_text(
+                                        default_value="Custom PC^2 Contest", width=-1
+                                    )
+                                with dpg.group():
+                                    dpg.add_text("Short Name", color=PALETTE["muted"])
+                                    self.short_name_input = dpg.add_input_text(
+                                        default_value="CFPC2", width=-1
+                                    )
+                                with dpg.group():
+                                    dpg.add_text("Duration", color=PALETTE["muted"])
+                                    self.duration_input = dpg.add_input_text(
+                                        default_value="5:00:00", width=-1
+                                    )
+                        with dpg.table(
+                            header_row=False,
+                            policy=dpg.mvTable_SizingStretchProp,
+                            borders_innerH=False,
+                            borders_outerH=False,
+                            borders_innerV=False,
+                            borders_outerV=False,
+                        ):
+                            dpg.add_table_column(init_width_or_weight=0.60)
+                            dpg.add_table_column(init_width_or_weight=0.20)
+                            dpg.add_table_column(init_width_or_weight=0.20)
+                            with dpg.table_row():
+                                with dpg.group():
+                                    dpg.add_text("Export Folder", color=PALETTE["muted"])
+                                    self.export_dir_input = dpg.add_input_text(
+                                        default_value="",
+                                        hint="(auto pc2_contests/<short>)",
+                                        width=-1,
+                                    )
+                                with dpg.group():
+                                    dpg.add_text("Teams", color=PALETTE["muted"])
+                                    self.teams_input = dpg.add_input_int(
+                                        default_value=20, min_value=1, step=0, width=-1
+                                    )
+                                with dpg.group():
+                                    dpg.add_text("Judges", color=PALETTE["muted"])
+                                    self.judges_input = dpg.add_input_int(
+                                        default_value=5, min_value=1, step=0, width=-1
+                                    )
+                        with dpg.group(horizontal=True):
+                            self.include_subs_chk = dpg.add_checkbox(
+                                label="Include AC/WA submissions", default_value=True
+                            )
+                            self.include_standings_chk = dpg.add_checkbox(
+                                label="Standings (index.php)", default_value=True
+                            )
+                        self.virtual_teams_input = dpg.add_input_text(
+                            default_value="",
+                            hint="Optional Virtual.json path (blank = standard Virtual.json)",
+                            width=-1,
                         )
-                        self.include_standings_chk = dpg.add_checkbox(
-                            label="Standings (index.php)", default_value=True
+
+                    with dpg.group(horizontal=True):
+                        dpg.add_text("Contest Problem Order", color=PALETTE["teal"])
+                        dpg.add_spacer(width=12)
+                        clr_btn = dpg.add_button(
+                            label="Clear Order",
+                            callback=self.ctrl.clear_db_selected,
                         )
-                    self.virtual_teams_input = dpg.add_input_text(
-                        default_value="",
-                        hint="Optional Virtual.json path (blank = standard Virtual.json)",
-                        width=-1,
-                    )
+                        dpg.bind_item_theme(clr_btn, themes.secondary_btn)
 
-                with dpg.group(horizontal=True):
-                    dpg.add_text("Contest Problem Order", color=PALETTE["teal"])
-                    dpg.add_spacer(width=12)
-                    clr_btn = dpg.add_button(
-                        label="Clear Order",
-                        callback=self.ctrl.clear_db_selected,
-                    )
-                    dpg.bind_item_theme(clr_btn, themes.secondary_btn)
+                    with card(
+                        themes, kind="transparent", height=-118, scrollable=True
+                    ) as self.sel_host:
+                        self.sel_empty_group = empty_state(
+                            "No contest problems selected.",
+                            "Check 'Use' next to PC^2-ready problems in 3A on the left to assign contest slots A, B, C...",
+                            themes,
+                            wrap=470,
+                        )
+                        self.sel_table = dpg.add_table(
+                            header_row=True,
+                            height=-1,
+                            scrollY=True,
+                            show=False,
+                            policy=dpg.mvTable_SizingStretchProp,
+                            borders_innerH=True,
+                            borders_outerH=True,
+                        )
+                        dpg.add_table_column(
+                            parent=self.sel_table, label="Slot", init_width_or_weight=0.10
+                        )
+                        dpg.add_table_column(
+                            parent=self.sel_table,
+                            label="Problem",
+                            init_width_or_weight=0.46,
+                        )
+                        dpg.add_table_column(
+                            parent=self.sel_table, label="Type", init_width_or_weight=0.18
+                        )
+                        dpg.add_table_column(
+                            parent=self.sel_table, label="Order", init_width_or_weight=0.26
+                        )
 
-                with card(
-                    themes, kind="transparent", height=-118, scrollable=True
-                ) as self.sel_host:
-                    self.sel_empty_group = empty_state(
-                        "No contest problems selected.",
-                        "Check 'Use' next to PC^2-ready problems in 3A on the left to assign contest slots A, B, C...",
-                        themes,
-                        wrap=470,
-                    )
-                    self.sel_table = dpg.add_table(
-                        header_row=True,
-                        height=-1,
-                        scrollY=True,
-                        show=False,
-                        policy=dpg.mvTable_SizingStretchProp,
-                        borders_innerH=True,
-                        borders_outerH=True,
-                    )
-                    dpg.add_table_column(
-                        parent=self.sel_table, label="Slot", init_width_or_weight=0.10
-                    )
-                    dpg.add_table_column(
-                        parent=self.sel_table,
-                        label="Problem",
-                        init_width_or_weight=0.46,
-                    )
-                    dpg.add_table_column(
-                        parent=self.sel_table, label="Type", init_width_or_weight=0.18
-                    )
-                    dpg.add_table_column(
-                        parent=self.sel_table, label="Order", init_width_or_weight=0.26
-                    )
+                    with dpg.group(horizontal=True):
+                        self.build_btn = dpg.add_button(
+                            label="Build PC^2 CDP",
+                            callback=self.generate_contest,
+                        )
+                        dpg.bind_item_theme(self.build_btn, themes.primary_btn)
+                        self.verify_btn = dpg.add_button(
+                            label="Verify in PC^2 Server",
+                            callback=self.ctrl.verify_last_pc2_contest,
+                        )
+                        dpg.bind_item_theme(self.verify_btn, themes.success_btn)
+                        open_exp_btn = dpg.add_button(
+                            label="Open Export",
+                            callback=self._open_export_folder,
+                        )
+                        dpg.bind_item_theme(open_exp_btn, themes.secondary_btn)
+                        self.open_standings_btn = dpg.add_button(
+                            label="Standings",
+                            callback=self._open_standings_folder,
+                        )
+                        dpg.bind_item_theme(self.open_standings_btn, themes.secondary_btn)
 
-                with dpg.group(horizontal=True):
-                    self.build_btn = dpg.add_button(
-                        label="Build PC^2 CDP",
-                        callback=self.generate_contest,
-                    )
-                    dpg.bind_item_theme(self.build_btn, themes.primary_btn)
-                    self.verify_btn = dpg.add_button(
-                        label="Verify in PC^2 Server",
-                        callback=self.ctrl.verify_last_pc2_contest,
-                    )
-                    dpg.bind_item_theme(self.verify_btn, themes.success_btn)
-                    open_exp_btn = dpg.add_button(
-                        label="Open Export",
-                        callback=self._open_export_folder,
-                    )
-                    dpg.bind_item_theme(open_exp_btn, themes.secondary_btn)
-                    self.open_standings_btn = dpg.add_button(
-                        label="Standings",
-                        callback=self._open_standings_folder,
-                    )
-                    dpg.bind_item_theme(self.open_standings_btn, themes.secondary_btn)
+                # Sub-tab 2: Polygon Folder Export & Direct API Upload
+                with dpg.group(show=False) as self.polygon_panel:
+                    self._subtab_panels["polygon"] = self.polygon_panel
+                    with card(themes, kind="subcard", height=0, auto_resize_y=True):
+                        dpg.add_text(
+                            "Export selected problem(s) as a Polygon folder (statement TeX, tests, solutions, problem.json) or push directly via the Polygon HTTP API.",
+                            color=PALETTE["muted"],
+                            wrap=485,
+                        )
+                        self.polygon_target_txt = dpg.add_text(
+                            "Target: select problem(s) in 3A or open one in Workbench.",
+                            color=PALETTE["teal"],
+                            wrap=485,
+                        )
+                        dpg.add_separator()
+                        dpg.add_text(
+                            "Polygon API Key (Polygon -> Settings -> API keys)",
+                            color=PALETTE["muted"],
+                        )
+                        self.polygon_key_input = dpg.add_input_text(
+                            default_value=(
+                                self.ctrl.config.polygon_api_key
+                                or os.environ.get(POLYGON_ENV_KEY, "")
+                            ),
+                            hint="POLYGON_API_KEY",
+                            width=-1,
+                        )
+                        dpg.add_text("Polygon API Secret", color=PALETTE["muted"])
+                        with toolbar_row():
+                            self.polygon_secret_input = dpg.add_input_text(
+                                default_value=(
+                                    self.ctrl.config.polygon_api_secret
+                                    or os.environ.get(POLYGON_ENV_SECRET, "")
+                                ),
+                                hint="POLYGON_API_SECRET",
+                                password=True,
+                                width=-1,
+                            )
+                            self.polygon_save_keys_btn = dpg.add_button(
+                                label="Save Keys",
+                                callback=self._on_save_polygon_keys,
+                            )
+                            dpg.bind_item_theme(
+                                self.polygon_save_keys_btn, themes.secondary_btn
+                            )
+
+                        with dpg.table(
+                            header_row=False,
+                            policy=dpg.mvTable_SizingStretchProp,
+                            borders_innerH=False,
+                            borders_outerH=False,
+                            borders_innerV=False,
+                            borders_outerV=False,
+                        ):
+                            dpg.add_table_column(init_width_or_weight=0.40)
+                            dpg.add_table_column(init_width_or_weight=0.60)
+                            with dpg.table_row():
+                                with dpg.group():
+                                    dpg.add_text(
+                                        "Problem ID (optional)", color=PALETTE["muted"]
+                                    )
+                                    self.polygon_problem_id_input = dpg.add_input_text(
+                                        default_value="",
+                                        hint="blank = create new",
+                                        width=-1,
+                                    )
+                                with dpg.group():
+                                    dpg.add_text(
+                                        "Export Folder (optional)", color=PALETTE["muted"]
+                                    )
+                                    self.polygon_out_dir_input = dpg.add_input_text(
+                                        default_value="",
+                                        hint="(auto polygon_exports/<name>)",
+                                        width=-1,
+                                    )
+
+                        with dpg.group(horizontal=True):
+                            self.polygon_verify_chk = dpg.add_checkbox(
+                                label="Verify solutions", default_value=True
+                            )
+                            self.polygon_full_chk = dpg.add_checkbox(
+                                label="Full package", default_value=False
+                            )
+                            self.polygon_wait_chk = dpg.add_checkbox(
+                                label="Wait for build", default_value=False
+                            )
+
+                    dpg.add_spacer(height=4)
+                    with dpg.group(horizontal=True):
+                        self.polygon_export_btn = dpg.add_button(
+                            label="Export Polygon Folder",
+                            callback=self._on_export_polygon_folder,
+                        )
+                        dpg.bind_item_theme(self.polygon_export_btn, themes.secondary_btn)
+                        self.polygon_push_btn = dpg.add_button(
+                            label="Push to Polygon",
+                            callback=self._on_push_polygon,
+                        )
+                        dpg.bind_item_theme(self.polygon_push_btn, themes.primary_btn)
+                        self.polygon_dry_btn = dpg.add_button(
+                            label="Dry Run",
+                            callback=self._on_dry_run_polygon,
+                        )
+                        dpg.bind_item_theme(self.polygon_dry_btn, themes.subtle_btn)
+                        self.polygon_open_btn = dpg.add_button(
+                            label="Open Dir",
+                            callback=self._open_polygon_folder,
+                        )
+                        dpg.bind_item_theme(self.polygon_open_btn, themes.secondary_btn)
 
                 self.progress_bar = dpg.add_progress_bar(
                     default_value=0.0,
@@ -265,6 +396,8 @@ class ExportView:
                     color=PALETTE["muted"],
                     wrap=505,
                 )
+
+        self.select_subtab("pc2")
 
     def apply_zoom(self, scale: float) -> None:
         right_w = max(430, round(545 * scale))
@@ -356,8 +489,32 @@ class ExportView:
         level = self.ctrl.export_status_level
         status_txt = self.ctrl.export_status_text or "Ready"
 
-        for btn in (self.save_cur_btn, self.scan_btn, self.add_q_btn, self.add_full_btn):
+        for btn in (
+            self.save_cur_btn,
+            self.scan_btn,
+            self.add_q_btn,
+            self.add_full_btn,
+            self.polygon_export_btn,
+            self.polygon_push_btn,
+            self.polygon_dry_btn,
+            self.polygon_save_keys_btn,
+        ):
             set_item_enabled(btn, not busy)
+
+        dpg.configure_item(
+            self.polygon_export_btn,
+            label="Exporting..."
+            if (op_busy and op == "polygon_export")
+            else "Export Polygon Folder",
+            enabled=not busy,
+        )
+        dpg.configure_item(
+            self.polygon_push_btn,
+            label="Pushing..."
+            if (op_busy and op == "polygon_push")
+            else "Push to Polygon",
+            enabled=not busy,
+        )
 
         dpg.configure_item(
             self.build_btn,
@@ -444,8 +601,96 @@ class ExportView:
         target.mkdir(parents=True, exist_ok=True)
         open_path_in_os(target)
 
+    def _on_subtab_clicked(
+        self, _sender: int | str, _app_data: Any, user_data: Any
+    ) -> None:
+        if isinstance(user_data, str) and user_data in self._subtab_panels:
+            self.select_subtab(user_data)
+
+    def select_subtab(self, key: str) -> None:
+        if key not in self._subtab_panels:
+            return
+        self.active_subtab = key
+        for tab_k, panel_id in self._subtab_panels.items():
+            dpg.configure_item(panel_id, show=(tab_k == key))
+        for tab_k, btn_id in self._subtab_btns.items():
+            dpg.bind_item_theme(
+                btn_id,
+                self.themes.subtab_active
+                if tab_k == key
+                else self.themes.subtab_idle,
+            )
+        self._refresh_polygon_target_label()
+
+    def _refresh_polygon_target_label(self) -> None:
+        if not dpg.does_item_exist(self.polygon_target_txt):
+            return
+        targets = self.ctrl.resolve_polygon_target_dirs()
+        if not targets:
+            dpg.configure_item(
+                self.polygon_target_txt,
+                default_value="Target: check problem(s) in 3A (or open a problem in Workbench).",
+                color=PALETTE["muted"],
+            )
+            return
+        preview = ", ".join(lbl[:26] for lbl, _p in targets[:3])
+        if len(targets) > 3:
+            preview += f", +{len(targets) - 3} more"
+        dpg.configure_item(
+            self.polygon_target_txt,
+            default_value=f"● Ready ({len(targets)} problem(s)): {preview}",
+            color=PALETTE["teal"],
+        )
+
+    def _on_save_polygon_keys(self) -> None:
+        self.ctrl.save_polygon_credentials(
+            str(dpg.get_value(self.polygon_key_input) or ""),
+            str(dpg.get_value(self.polygon_secret_input) or ""),
+        )
+
+    def _on_export_polygon_folder(self) -> None:
+        self.ctrl.export_selected_to_polygon(
+            dest_root=str(dpg.get_value(self.polygon_out_dir_input) or ""),
+            verify_package=bool(dpg.get_value(self.polygon_verify_chk)),
+            full_package=bool(dpg.get_value(self.polygon_full_chk)),
+        )
+
+    def _on_push_polygon(self) -> None:
+        self.ctrl.push_selected_to_polygon(
+            dest_root=str(dpg.get_value(self.polygon_out_dir_input) or ""),
+            api_key=str(dpg.get_value(self.polygon_key_input) or ""),
+            api_secret=str(dpg.get_value(self.polygon_secret_input) or ""),
+            problem_id=str(dpg.get_value(self.polygon_problem_id_input) or ""),
+            verify_package=bool(dpg.get_value(self.polygon_verify_chk)),
+            full_package=bool(dpg.get_value(self.polygon_full_chk)),
+            wait_for_build=bool(dpg.get_value(self.polygon_wait_chk)),
+            dry_run=False,
+        )
+
+    def _on_dry_run_polygon(self) -> None:
+        self.ctrl.push_selected_to_polygon(
+            dest_root=str(dpg.get_value(self.polygon_out_dir_input) or ""),
+            problem_id=str(dpg.get_value(self.polygon_problem_id_input) or ""),
+            verify_package=bool(dpg.get_value(self.polygon_verify_chk)),
+            full_package=bool(dpg.get_value(self.polygon_full_chk)),
+            dry_run=True,
+        )
+
+    def _open_polygon_folder(self) -> None:
+        raw = str(dpg.get_value(self.polygon_out_dir_input) or "").strip()
+        if self.ctrl.last_polygon_export_dir and self.ctrl.last_polygon_export_dir.is_dir():
+            target = self.ctrl.last_polygon_export_dir
+        elif raw:
+            p = Path(raw).expanduser()
+            target = p if p.is_absolute() else (self.ctrl.output_dir.parent / p)
+        else:
+            target = self.ctrl.output_dir.parent / "polygon_exports"
+        target.mkdir(parents=True, exist_ok=True)
+        open_path_in_os(target)
+
     def refresh(self, *, force: bool = False) -> None:
         self.refresh_progress()
+        self._refresh_polygon_target_label()
         entries: list[ProblemDBEntry] = self.ctrl.problem_db.list_entries()
         entry_map = {e.id: e for e in entries}
         sig = (

@@ -2,6 +2,7 @@ config.json
 dumps/
 problems_db/
 pc2_contests/
+polygon_exports/
 pc2-*/
 __pycache__/
 *.py[cod]
