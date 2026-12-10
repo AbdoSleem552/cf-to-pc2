@@ -22,9 +22,12 @@ _TRUNK_KEYS: tuple[str, ...] = (
     "detect_type",
 )
 
+_SOLUTION_KEYS: tuple[str, ...] = ("dump_solutions", "generate_solution")
+
 _LANE_KEYS: dict[str, tuple[str, ...]] = {
     "standard": (
         "dump_solutions",
+        "generate_solution",
         "generate_tests",
         "run_ac_pc2",
         "verify_outputs",
@@ -34,24 +37,28 @@ _LANE_KEYS: dict[str, tuple[str, ...]] = {
     ),
     "custom_checker": (
         "dump_solutions",
+        "generate_solution",
         "checker_setup",
         "checker_test_ac",
         "checker_test_wrong",
     ),
     "interactive": (
         "dump_solutions",
+        "generate_solution",
         "interactive_setup",
         "interactive_test_ac",
         "interactive_test_wrong",
     ),
     "communication": (
         "dump_solutions",
+        "generate_solution",
         "comm_setup",
         "comm_test_ac",
         "comm_test_wrong",
     ),
     "output_only": (
         "dump_solutions",
+        "generate_solution",
         "output_only_setup",
         "output_only_test_ac",
         "output_only_test_wrong",
@@ -105,6 +112,7 @@ _SHORT_TITLES: dict[str, str] = {
     "build_contest": "Build Contest",
     "gym_ready": "Completed",
     "dump_solutions": "Dump Solutions",
+    "generate_solution": "Gen Solution",
     "generate_tests": "Gen Tests (AI)",
     "run_ac_pc2": "Run AC (PC^2)",
     "verify_outputs": "Verify Outputs",
@@ -912,7 +920,7 @@ class WorkflowNodeGraph:
         for st in flow.steps:
             if st.status in {"running", "done", "failed"}:
                 for b_name in ("interactive", "custom_checker", "communication", "output_only"):
-                    if st.key in _LANE_KEYS[b_name] and st.key != "dump_solutions":
+                    if st.key in _LANE_KEYS[b_name] and st.key not in _SOLUTION_KEYS:
                         return b_name
         return "standard"
 
@@ -978,7 +986,7 @@ class WorkflowNodeGraph:
         ]
         has_pdf = "pdf_extract" in visible
         has_detect = "detect_type" in visible
-        stage1_tail = [k for k in ("dump_solutions", setup_key) if k in visible]
+        stage1_tail = [k for k in (*_SOLUTION_KEYS, setup_key) if k in visible]
 
         stage2_linear = [k for k in pre_check_seq if k in visible]
         stage2_checks = [k for k in check_seq if k in visible]
@@ -1129,11 +1137,11 @@ class WorkflowNodeGraph:
         inline_pdf = bool(has_pdf and "save_files" in prep_keys)
 
         branch_defs: list[tuple[str, ...]] = [
-            tuple(k for k in _LANE_KEYS["standard"] if k != "dump_solutions"),
-            tuple(k for k in _LANE_KEYS["custom_checker"] if k != "dump_solutions"),
-            tuple(k for k in _LANE_KEYS["interactive"] if k != "dump_solutions"),
-            tuple(k for k in _LANE_KEYS["communication"] if k != "dump_solutions"),
-            tuple(k for k in _LANE_KEYS["output_only"] if k != "dump_solutions"),
+            tuple(k for k in _LANE_KEYS["standard"] if k not in _SOLUTION_KEYS),
+            tuple(k for k in _LANE_KEYS["custom_checker"] if k not in _SOLUTION_KEYS),
+            tuple(k for k in _LANE_KEYS["interactive"] if k not in _SOLUTION_KEYS),
+            tuple(k for k in _LANE_KEYS["communication"] if k not in _SOLUTION_KEYS),
+            tuple(k for k in _LANE_KEYS["output_only"] if k not in _SOLUTION_KEYS),
         ]
         active_lanes = [
             [k for k in lane if k in visible]
@@ -1150,8 +1158,9 @@ class WorkflowNodeGraph:
             col += 1
         if "detect_type" in visible:
             col += 1
-        if "dump_solutions" in visible:
-            col += 1
+        for sk in _SOLUTION_KEYS:
+            if sk in visible:
+                col += 1
         start_branch_x = (
             self._ORIGIN_X
             + max(0, col - 1) * self._PITCH_X
@@ -1246,8 +1255,10 @@ class WorkflowNodeGraph:
         if "detect_type" in visible:
             pos["detect_type"] = (self._ORIGIN_X + t_col * self._PITCH_X, mid_y)
             t_col += 1
-        if "dump_solutions" in visible:
-            pos["dump_solutions"] = (self._ORIGIN_X + t_col * self._PITCH_X, mid_y)
+        for sk in _SOLUTION_KEYS:
+            if sk in visible:
+                pos[sk] = (self._ORIGIN_X + t_col * self._PITCH_X, mid_y)
+                t_col += 1
 
         if "finish" in visible:
             pos["finish"] = (
@@ -1272,11 +1283,11 @@ class WorkflowNodeGraph:
 
         visible = self._visible_keys or {s.key for s in steps}
         branch_defs: list[tuple[str, ...]] = [
-            tuple(k for k in _LANE_KEYS["standard"] if k != "dump_solutions"),
-            tuple(k for k in _LANE_KEYS["custom_checker"] if k != "dump_solutions"),
-            tuple(k for k in _LANE_KEYS["interactive"] if k != "dump_solutions"),
-            tuple(k for k in _LANE_KEYS["communication"] if k != "dump_solutions"),
-            tuple(k for k in _LANE_KEYS["output_only"] if k != "dump_solutions"),
+            tuple(k for k in _LANE_KEYS["standard"] if k not in _SOLUTION_KEYS),
+            tuple(k for k in _LANE_KEYS["custom_checker"] if k not in _SOLUTION_KEYS),
+            tuple(k for k in _LANE_KEYS["interactive"] if k not in _SOLUTION_KEYS),
+            tuple(k for k in _LANE_KEYS["communication"] if k not in _SOLUTION_KEYS),
+            tuple(k for k in _LANE_KEYS["output_only"] if k not in _SOLUTION_KEYS),
         ]
         active_lanes = [
             [k for k in lane if k in visible]
@@ -1314,7 +1325,8 @@ class WorkflowNodeGraph:
         has_pdf = "pdf_extract" in visible
         inline_pdf = bool(has_pdf and "save_files" in prep_keys)
         has_detect = "detect_type" in visible
-        has_dump_sols = "dump_solutions" in visible
+        sol_keys = [k for k in _SOLUTION_KEYS if k in visible]
+        has_dump_sols = bool(sol_keys)
 
         if has_fetch:
             for pk in prep_keys:
@@ -1340,7 +1352,7 @@ class WorkflowNodeGraph:
         post_prep_targets = (
             ["detect_type"]
             if has_detect
-            else [k for k in ("dump_solutions", *setup_candidates) if k in visible]
+            else [k for k in (*_SOLUTION_KEYS, *setup_candidates) if k in visible]
         )
 
         if inline_pdf:
@@ -1358,9 +1370,10 @@ class WorkflowNodeGraph:
         is_multi_branch = len(setup_candidates) >= 2
         if is_multi_branch:
             if has_detect and has_dump_sols:
-                _add("detect_type", "dump_solutions", "next")
+                for sk in sol_keys:
+                    _add("detect_type", sk, "next")
             trunk_exit = (
-                ["dump_solutions"]
+                sol_keys
                 if has_dump_sols
                 else ["detect_type"]
                 if has_detect
@@ -1397,7 +1410,7 @@ class WorkflowNodeGraph:
                 else "standard"
             )
             setup_k, pre_seq, chk_seq, _ = _BRANCH_STAGE_SPECS[branch]
-            s1_out = [k for k in ("dump_solutions", setup_k) if k in visible]
+            s1_out = [k for k in (*_SOLUTION_KEYS, setup_k) if k in visible]
             if has_detect:
                 for dst in s1_out:
                     _add(
@@ -1441,6 +1454,7 @@ class WorkflowNodeGraph:
                 "pdf_extract",
                 "detect_type",
                 "dump_solutions",
+                "generate_solution",
                 "finish",
             }
             | {
@@ -1621,6 +1635,7 @@ class WorkflowNodeGraph:
                     "pdf_extract",
                     "detect_type",
                     "dump_solutions",
+                    "generate_solution",
                 )
                 if k in self._visible_keys
             ]
@@ -1639,7 +1654,7 @@ class WorkflowNodeGraph:
                 ("OUTPUT-ONLY", _LANE_KEYS["output_only"], PALETTE["muted"]),
             )
             for lbl, raw_keys, accent in lane_specs:
-                lkeys = [k for k in raw_keys if k != "dump_solutions" and k in self._visible_keys]
+                lkeys = [k for k in raw_keys if k not in _SOLUTION_KEYS and k in self._visible_keys]
                 if lkeys:
                     _draw_lane_band(lbl, lkeys, accent=accent, fill=(24, 24, 21, 110))
         else:
@@ -1859,7 +1874,7 @@ class WorkflowNodeGraph:
                 c1 = [p_start[0] + dx * 0.28, arch_y]
                 c2 = [p_end[0] - dx * 0.28, arch_y]
             elif abs(dy) > 12.0 * z and dx > self._PITCH_X * z:
-                if src in {"gym_source", "dump_solutions", "fetch_statement", "detect_type", "verify_outputs"}:
+                if src in {"gym_source", "dump_solutions", "generate_solution", "fetch_statement", "detect_type", "verify_outputs"}:
                     c1 = [p_start[0] + min(dx * 0.4, 52.0 * z), p_start[1] + dy * 0.85]
                     c2 = [p_end[0] - 40.0 * z, p_end[1]]
                 else:

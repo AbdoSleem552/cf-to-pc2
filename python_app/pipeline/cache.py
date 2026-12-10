@@ -85,6 +85,7 @@ def _infer_disk_cache(prob_dir: Path, _prob: DetectedProblem) -> dict[str, Any]:
     if pt_file.is_file():
         saved_files.append("problem_type.json")
         detail = "Cached on disk"
+        is_unextracted_pdf_stub = False
         try:
             pt_data = json.loads(pt_file.read_text(encoding="utf-8"))
             ptype = str(pt_data.get("problem_type") or "unknown")
@@ -96,9 +97,14 @@ def _infer_disk_cache(prob_dir: Path, _prob: DetectedProblem) -> dict[str, Any]:
                     "detail": f"Extracted {ptype} statement from PDF",
                     "duration_ms": 0,
                 }
+            elif ptype == "pdf_only" and not pt_data.get("extracted_from_pdf") and not (
+                prob_dir / "statement.md"
+            ).is_file():
+                is_unextracted_pdf_stub = True
         except (OSError, json.JSONDecodeError):
             pass
-        steps["detect_type"] = {"status": "done", "detail": detail, "duration_ms": 0}
+        if not is_unextracted_pdf_stub:
+            steps["detect_type"] = {"status": "done", "detail": detail, "duration_ms": 0}
 
     inputs_dir = prob_dir / "inputs"
     if (prob_dir / "generator.py").is_file() and inputs_dir.is_dir():
@@ -127,6 +133,12 @@ def _infer_disk_cache(prob_dir: Path, _prob: DetectedProblem) -> dict[str, Any]:
         except (OSError, json.JSONDecodeError):
             pass
         steps["dump_solutions"] = {"status": "done", "detail": detail, "duration_ms": 0}
+        if (prob_dir / "solutions" / "AC" / "ai_solution.cpp").is_file():
+            steps["generate_solution"] = {
+                "status": "done",
+                "detail": "ai_solution.cpp (cached)",
+                "duration_ms": 0,
+            }
 
     ac_summary_file = prob_dir / "ac_outputs" / "summary.json"
     if ac_summary_file.is_file():
@@ -382,7 +394,27 @@ def is_cached_step_valid(
     if step_key == "detect_type":
         if status == "skipped":
             return True
-        return (prob_dir / "problem_type.json").is_file()
+        pt_f = prob_dir / "problem_type.json"
+        if not pt_f.is_file():
+            return False
+        try:
+            pt_d = json.loads(pt_f.read_text(encoding="utf-8"))
+            if (
+                str(pt_d.get("problem_type") or "") == "pdf_only"
+                and not pt_d.get("extracted_from_pdf")
+                and not (prob_dir / "statement.md").is_file()
+            ):
+                return False
+        except (OSError, json.JSONDecodeError):
+            return False
+        return True
+    if step_key == "generate_solution":
+        if status == "skipped":
+            return True
+        return (
+            (prob_dir / "solutions" / "AC" / "ai_solution.cpp").is_file()
+            and _manifest_solutions_valid(prob_dir)
+        )
     if step_key == "generate_tests":
         if status == "skipped":
             return True

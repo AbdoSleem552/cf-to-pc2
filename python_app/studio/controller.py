@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import functools
+import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -21,10 +22,11 @@ from pc2_bridge.models import (
 )
 from pc2_bridge.runner import verify_pc2_contest_load
 
-from ..ai import chat_with_ai_about_problem
+from ..ai import chat_with_ai_about_problem, import_pdf_contest_with_ai
 from ..cf import (
     DetectedContest,
     DetectedProblem,
+    SampleTest,
     SolutionDumpConfig,
     SolutionFetcher,
     extract_standings_teams,
@@ -53,7 +55,6 @@ from ..library import (
     add_problem_from_url_to_db,
 )
 from ..pipeline import (
-    DEFAULT_STEPS,
     DumpOptions,
     ProblemFlowState,
     StepRecord,
@@ -65,11 +66,13 @@ from ..pipeline import (
 from ..services import (
     PipelineRunConfig,
     build_fallback_pipeline_steps,
+    build_local_pdf_contest,
     build_pipeline_steps,
     build_single_step_spec,
     ensure_problem_dir_seeded,
     save_contest_problems_to_db,
     save_contest_standings_to_db,
+    stage_local_pdf_contest_dir,
 )
 from .runtime import AsyncBridgeRuntime
 
@@ -360,6 +363,104 @@ class StudioController:
             _err,
         )
 
+    def import_pdf_contest(
+        self,
+        pdf_paths: Sequence[str | Path],
+        *,
+        contest_title: str = "",
+        model_ref: str = "",
+    ) -> bool:
+        """Stage one or more PDF files and use the AI CLI/model to list problems for Workbench."""
+        if self.busy:
+            self.notify("Busy", "Wait for the current task to finish.", level="warn")
+            return False
+
+        resolved: list[Path] = []
+        seen: set[str] = set()
+        missing: list[str] = []
+        for raw_p in pdf_paths:
+            txt = str(raw_p).strip().strip('"').strip("'")
+            if not txt:
+                continue
+            p = Path(txt).expanduser()
+            if not p.is_file():
+                missing.append(txt)
+                continue
+            key = str(p.resolve()).lower()
+            if key not in seen:
+                seen.add(key)
+                resolved.append(p)
+
+        if missing:
+            self.notify(
+                "PDF File Not Found",
+                f"Could not find PDF file(s):\n{', '.join(missing[:4])}",
+                level="warn",
+            )
+            return False
+        if not resolved:
+            self.notify(
+                "No PDF Selected",
+                "Add at least one PDF file before extracting problems.",
+                level="warn",
+            )
+            return False
+
+        eff_model = model_ref.strip() or self.selected_model_ref()
+        title_hint = contest_title.strip()
+        self.set_busy(
+            True,
+            f"Extracting problems from {len(resolved)} PDF(s) with AI...",
+            0.15,
+        )
+
+        async def _run_pdf_import() -> DetectedContest:
+            contest_id, contest_dir, staged = stage_local_pdf_contest_dir(
+                resolved,
+                self.output_dir,
+                contest_title_hint=title_hint,
+            )
+
+            def _on_chat(role: str, text: str, _is_delta: bool) -> None:
+                if role in {"tool", "step", "retry"} and text.strip():
+                    first_line = text.strip().splitlines()[0][:72]
+                    self.runtime.enqueue_ui(
+                        functools.partial(self.set_busy, True, f"PDF AI: {first_line}", 0.55)
+                    )
+
+            parsed = await import_pdf_contest_with_ai(
+                staged,
+                workspace_dir=contest_dir,
+                contest_title_hint=title_hint,
+                model=eff_model,
+                config_path=self.config_path,
+                on_chat_event=_on_chat,
+            )
+            return build_local_pdf_contest(contest_id, contest_dir, staged, parsed)
+
+        def _ok(contest: DetectedContest) -> None:
+            self.apply_detected_contest(contest)
+            self.set_busy(
+                False,
+                f"Imported {len(contest.problems)} problem(s) from {len(resolved)} PDF(s)",
+                1.0,
+            )
+            self.notify(
+                "PDF Contest Ready",
+                f"Extracted {len(contest.problems)} problem(s) in '{contest.title}'. Ready for Workbench.",
+                level="info",
+            )
+
+        def _err(exc: Exception) -> None:
+            if isinstance(exc, TaskCancelledError):
+                self.set_busy(False, "PDF import stopped", 0.0)
+                return
+            self.set_busy(False, f"PDF import failed: {exc}", 0.0)
+            self.notify("PDF Import Failed", str(exc), level="error")
+
+        self.runtime.submit(_run_pdf_import(), _ok, _err)
+        return True
+
     def grab_active_tab(self) -> None:
         if self.busy:
             return
@@ -467,6 +568,19 @@ class StudioController:
                     label="Virtual JSON (Wrong Times)",
                     detail=f"0/{tot_parts} teams" if tot_parts > 0 else "Run to fetch wrong/AC timestamps",
                 )
+        elif contest.kind not in {"contest", "gym", "group"}:
+            self.standings_step = StepRecord(
+                key="dump_standings",
+                label="Dump Standings",
+                status="skipped",
+                detail=f"Not applicable for {contest.kind}",
+            )
+            self.virtual_json_step = StepRecord(
+                key="virtual_json",
+                label="Virtual JSON (Wrong Times)",
+                status="skipped",
+                detail=f"Not applicable for {contest.kind}",
+            )
         elif not self.config.enable_dump_standings:
             self.standings_step = StepRecord(
                 key="dump_standings",
@@ -508,7 +622,9 @@ class StudioController:
             self.current_contest,
             self.output_dir,
             selected_indices=self.selected_indices,
-            extra_steps=build_pipeline_steps(self.pipeline_run_config()),
+            extra_steps=build_pipeline_steps(
+                self.pipeline_run_config(), contest_kind=self.current_contest.kind
+            ),
             options=self.dump_options(),
             use_cache=self.config.use_cache,
         )
@@ -837,7 +953,10 @@ class StudioController:
         ):
             self.notify("No Selection", "Select at least one problem to dump.", level="warn")
             return
-        if not self.runtime.server.is_connected:
+        if (
+            self.current_contest.kind != "local_pdf"
+            and not self.runtime.server.is_connected
+        ):
             self.notify(
                 "Extension Not Connected",
                 "Connect the Chrome extension before dumping.",
@@ -876,7 +995,9 @@ class StudioController:
                 functools.partial(self._apply_flow_snapshot, idx, snap)
             )
 
-        extra = build_pipeline_steps(self.pipeline_run_config())
+        extra = build_pipeline_steps(
+            self.pipeline_run_config(), contest_kind=self.current_contest.kind
+        )
         coro = self.runtime.dumper.dump_contest(
             self.current_contest,
             self.output_dir,
@@ -907,6 +1028,49 @@ class StudioController:
         self.runtime.submit(coro, _ok, _err)
 
     # ── Stage 2: Workbench (Flow, Steps, AI Chat) ──────────────────────────────
+
+    def _sync_problem_from_disk(self, index: str, prob_dir: Path) -> None:
+        """Reload `problem.json` / `statement.md` into the in-memory `DetectedProblem`."""
+        if not self.current_contest:
+            return
+        prob = next((p for p in self.current_contest.problems if p.index == index), None)
+        if prob is None:
+            return
+        pj_path = prob_dir / "problem.json"
+        if pj_path.is_file():
+            try:
+                pj = json.loads(pj_path.read_text(encoding="utf-8"))
+                if isinstance(pj, dict):
+                    if pj.get("name"):
+                        prob.name = str(pj["name"])
+                    if pj.get("time_limit"):
+                        prob.time_limit = str(pj["time_limit"])
+                    if pj.get("memory_limit"):
+                        prob.memory_limit = str(pj["memory_limit"])
+                    if pj.get("input_output"):
+                        prob.input_output = str(pj["input_output"])
+                    if pj.get("statement_text"):
+                        prob.statement_text = str(pj["statement_text"])
+                    if isinstance(pj.get("image_urls"), list) and pj["image_urls"]:
+                        prob.image_urls = [str(u) for u in pj["image_urls"]]
+                    raw_s = pj.get("samples")
+                    if isinstance(raw_s, list) and raw_s:
+                        prob.samples = [
+                            SampleTest(
+                                index=int(s.get("index") or i),
+                                input_text=str(s.get("input_text") or s.get("input") or ""),
+                                output_text=str(s.get("output_text") or s.get("output") or ""),
+                            )
+                            for i, s in enumerate(raw_s, start=1)
+                            if isinstance(s, dict)
+                        ]
+            except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                pass
+        stmt_md = prob_dir / "statement.md"
+        if not prob.statement_text and stmt_md.is_file():
+            prob.statement_text = stmt_md.read_text(encoding="utf-8", errors="replace").strip()
+        if self.active_problem_index == index:
+            self.emit("active_problem", index)
 
     def _apply_flow_snapshot(self, index: str, flow: ProblemFlowState) -> None:
         prev = self.problem_flows.get(index)
@@ -946,8 +1110,12 @@ class StudioController:
         contest = self.current_contest
         prob, flow, prob_dir = seeded
         cfg = self.pipeline_run_config()
-        extra = build_pipeline_steps(cfg) or build_fallback_pipeline_steps(cfg, prob_dir)
-        steps = [*DEFAULT_STEPS, *extra]
+        extra = build_pipeline_steps(
+            cfg, contest_kind=contest.kind
+        ) or build_fallback_pipeline_steps(cfg, prob_dir)
+        steps = self.runtime.dumper.get_pipeline_steps(
+            extra, contest_kind=contest.kind
+        )
 
         if force_from_key:
             branch = resolve_active_branch(prob_dir)
@@ -986,6 +1154,7 @@ class StudioController:
         )
 
         def _ok(done_flow: ProblemFlowState) -> None:
+            self._sync_problem_from_disk(index, prob_dir)
             self._apply_flow_snapshot(index, done_flow.copy())
             self.set_busy(False, f"[{index}] {done_flow.current_step_label}", 1.0)
 
@@ -1058,6 +1227,8 @@ class StudioController:
             flow.current_step_label = f"{spec.step_label} complete"
             flow.error = None
             save_problem_step_cache(contest.contest_id, prob_dir, flow)
+            if spec.step_key in {"pdf_extract", "generate_solution"}:
+                self._sync_problem_from_disk(index, prob_dir)
             self._apply_flow_snapshot(index, flow.copy())
             self.set_busy(False, f"[{index}] {spec.step_label} done", 1.0)
 

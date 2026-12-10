@@ -250,14 +250,14 @@ def resolve_active_branch(prob_dir: Path) -> str:
         return "standard"
     ptype = str(data.get("problem_type") or "standard").strip().lower()
     checker = str(data.get("checker_type") or "").strip().lower()
-    if bool(data.get("is_interactive")) or ptype == "interactive" or checker == "custom_interactor":
-        return "interactive"
-    if ptype == "custom_checker" or checker == "any_valid_answer":
-        return "custom_checker"
     if ptype == "communication":
         return "communication"
     if ptype == "output_only":
         return "output_only"
+    if bool(data.get("is_interactive")) or ptype == "interactive" or checker == "custom_interactor":
+        return "interactive"
+    if ptype == "custom_checker" or checker == "any_valid_answer":
+        return "custom_checker"
     return "standard"
 
 

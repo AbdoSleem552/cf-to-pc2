@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any
 
@@ -13,9 +12,9 @@ from ..base import (
 )
 from ._cli_runner import (
     EFFORT_MAP,
-    WIN32_SAFE_CMD_LIMIT,
     CLIStreamState,
     find_cli_executable,
+    prepare_win32_cli_prompt,
     run_streaming_json_cli,
 )
 
@@ -101,22 +100,6 @@ class AntigravityCLIBackend(ModelBackend):
     async def generate(self, req: ModelRequest) -> str:
         agy_bin = find_agy_executable(req.profile.base_url)
         prompt = combine_system_and_user_prompt(req.system_instructions, req.user_message)
-        if os.name == "nt" and len(prompt) > WIN32_SAFE_CMD_LIMIT:
-            raise RuntimeError(
-                f"Prompt length ({len(prompt)} chars) exceeds Windows CLI limit for `agy -p`."
-            )
-
-        cmd = [agy_bin, "-p", prompt, "--output-format", "stream-json"]
-        model_id = req.profile.model_id.strip()
-        if model_id.lower() not in _DEFAULT_MODEL_ALIASES:
-            cmd.extend(["--model", model_id])
-
-        effort = EFFORT_MAP.get(req.profile.thinking_level.strip().upper(), "")
-        if effort:
-            cmd.extend(["--effort", effort])
-
-        if req.workspace_dir is not None:
-            cmd.extend(["--add-dir", str(req.workspace_dir)])
 
         def _on_event(event: dict[str, Any], state: CLIStreamState) -> None:
             err_msg = _extract_error_message(event)
@@ -134,9 +117,24 @@ class AntigravityCLIBackend(ModelBackend):
             elif text:
                 emit_text_chunk(req, text, state.chunks)
 
-        return await run_streaming_json_cli(
-            cmd,
-            req,
-            on_event=_on_event,
-            cli_label="Antigravity CLI (`agy`)",
-        )
+        with prepare_win32_cli_prompt(
+            prompt, req.workspace_dir, cli_flag_label="agy -p"
+        ) as cli_prompt:
+            cmd = [agy_bin, "-p", cli_prompt, "--output-format", "stream-json"]
+            model_id = req.profile.model_id.strip()
+            if model_id.lower() not in _DEFAULT_MODEL_ALIASES:
+                cmd.extend(["--model", model_id])
+
+            effort = EFFORT_MAP.get(req.profile.thinking_level.strip().upper(), "")
+            if effort:
+                cmd.extend(["--effort", effort])
+
+            if req.workspace_dir is not None:
+                cmd.extend(["--add-dir", str(req.workspace_dir)])
+
+            return await run_streaming_json_cli(
+                cmd,
+                req,
+                on_event=_on_event,
+                cli_label="Antigravity CLI (`agy`)",
+            )

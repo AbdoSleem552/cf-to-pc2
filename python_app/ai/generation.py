@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import html as _html
 import json
+import math
+import shutil
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -17,14 +21,18 @@ from ai_bridge import (
     build_generator_update_message,
     build_interactive_validator_message,
     build_output_only_message,
+    build_pdf_contest_import_message,
     build_pdf_extract_message,
     build_problem_analysis_message,
     build_problem_chat_message,
+    build_solution_generator_message,
     build_test_generator_message,
     collect_escaping_solutions_from_disk,
     collect_wrong_feedback_from_disk,
+    extract_cpp_code,
     extract_interactive_scripts,
     extract_json_object,
+    extract_local_pdf_images,
     extract_local_pdf_text,
     extract_python_code,
     extract_two_python_scripts,
@@ -46,6 +54,7 @@ from ..core.config import (
     resolve_model_api_key,
 )
 from ..core.errors import SkipStep
+from ..pipeline.default_steps import HTML_WRAPPER_TEMPLATE
 from ..pipeline.models import CHAT_DETAILS_MARKER
 
 STANDARD_COMPATIBLE_TYPES = {"standard", "float_tolerance"}
@@ -62,13 +71,17 @@ __all__ = [
     "build_generator_update_message",
     "build_interactive_validator_message",
     "build_output_only_message",
+    "build_pdf_contest_import_message",
     "build_pdf_extract_message",
     "build_problem_analysis_message",
     "build_problem_chat_message",
+    "build_solution_generator_message",
     "build_test_generator_message",
     "detect_problem_type_with_ai",
+    "extract_cpp_code",
     "extract_interactive_scripts",
     "extract_json_object",
+    "extract_local_pdf_images",
     "extract_local_pdf_text",
     "extract_pdf_statement_with_ai",
     "extract_python_code",
@@ -77,8 +90,10 @@ __all__ = [
     "generate_custom_checker_suite_with_ai",
     "generate_interactive_suite_with_ai",
     "generate_output_only_suite_with_ai",
+    "generate_reference_solution_with_ai",
     "generate_standard_tests_with_ai",
     "get_backend",
+    "import_pdf_contest_with_ai",
     "is_daily_quota_exhausted_error",
     "is_transient_busy_error",
     "list_backends",
@@ -583,42 +598,93 @@ async def extract_pdf_statement_with_ai(
     prompts_dir: Path | None = None,
     on_token: Callable[[str], None] | None = None,
     on_chat_event: ChatEventCallback | None = None,
+    max_attempts: int = 2,
 ) -> dict[str, Any]:
-    """Extract statement.md, samples, and true problem_type.json from contest PDF attachments."""
+    """Extract statement.md, statement.html, samples, embedded images, and problem_type.json from PDF."""
     ptype, _checker, _is_int = _read_problem_type_info(problem_dir)
     stmt_file = problem_dir / "statement.md"
-    has_pdfs = any(
-        root.is_dir() and any(root.glob("*.pdf"))
-        for root in (problem_dir / "attachments", problem_dir.parent / "attachments")
-    )
+    prob_att = problem_dir / "attachments"
+    parent_att = problem_dir.parent / "attachments"
+    prob_pdfs = sorted(prob_att.glob("*.pdf")) if prob_att.is_dir() else []
+    has_pdfs = bool(prob_pdfs) or (parent_att.is_dir() and any(parent_att.glob("*.pdf")))
     if ptype != "pdf_only" and stmt_file.is_file() and stmt_file.read_text(encoding="utf-8").strip():
         raise SkipStep(f"Not a pdf_only problem (type={ptype or 'standard'})")
     if ptype != "pdf_only" and not has_pdfs:
         raise SkipStep("No contest PDF attachments found for extraction")
 
-    msg = build_pdf_extract_message(problem_dir)
+    # Extract embedded diagrams/images from this problem's split PDF first so the AI can reference them
+    saved_images: list[str] = []
+    images_dir = problem_dir / "images"
+    for pdf_p in prob_pdfs[:2]:
+        for img_name in extract_local_pdf_images(pdf_p, images_dir):
+            rel = f"images/{img_name}"
+            if rel not in saved_images:
+                saved_images.append(rel)
+
+    base_msg = build_pdf_extract_message(problem_dir)
     extra_kwargs: dict[str, Any] = {}
     if on_chat_event is not None:
         extra_kwargs["on_chat_event"] = on_chat_event
 
-    raw_output = await run_prompt_with_agent(
-        "extract_pdf_statement",
-        msg,
-        workspace_dir=problem_dir,
-        api_key=api_key,
-        model=model,
-        allow_write=False,
-        prompts_dir=prompts_dir,
-        on_token=on_token,
-        **extra_kwargs,
-    )
-    parsed = extract_json_object(raw_output)
+    parsed: dict[str, Any] | None = None
+    current_msg = base_msg
+    for attempt in range(1, max(1, max_attempts) + 1):
+        raw_output = await run_prompt_with_agent(
+            "extract_pdf_statement",
+            current_msg,
+            workspace_dir=problem_dir,
+            api_key=api_key,
+            model=model,
+            allow_write=False,
+            prompts_dir=prompts_dir,
+            on_token=on_token,
+            **extra_kwargs,
+        )
+        try:
+            parsed = extract_json_object(raw_output)
+            break
+        except (ValueError, json.JSONDecodeError) as exc:
+            if attempt >= max(1, max_attempts):
+                raise
+            if on_chat_event is not None:
+                on_chat_event(
+                    "retry",
+                    f"PDF extract response was not valid JSON ({exc}). Retrying ({attempt + 1}/{max_attempts})...",
+                    False,
+                )
+            current_msg = (
+                f"{base_msg}\n\n"
+                "## Format Correction\n"
+                f"Previous response failed JSON parsing ({exc}). "
+                "Output ONLY ONE raw valid JSON object matching the extract_pdf_statement schema."
+            )
+
+    assert parsed is not None
 
     stmt_md = str(parsed.get("statement_markdown") or "").strip()
+    statement_html_saved = False
     if stmt_md:
         stmt_file.write_text(stmt_md + "\n", encoding="utf-8")
+        title_str = str(parsed.get("problem_name") or parsed.get("problem_index") or "Problem")
+        html_body = (
+            '<div class="problem-statement"><pre style="white-space:pre-wrap;font-family:inherit">'
+            + _html.escape(stmt_md)
+            + "</pre>"
+            + "".join(
+                f'<p><img src="{_html.escape(rel)}" alt="{_html.escape(Path(rel).name)}" style="max-width:100%" /></p>'
+                for rel in saved_images
+            )
+            + "</div>"
+        )
+        wrapped_html = HTML_WRAPPER_TEMPLATE.format(
+            title=_html.escape(title_str),
+            body=html_body,
+        )
+        (problem_dir / "statement.html").write_text(wrapped_html, encoding="utf-8")
+        statement_html_saved = True
 
     saved_samples: list[str] = []
+    structured_samples: list[dict[str, Any]] = []
     samples_raw = parsed.get("samples") or []
     if isinstance(samples_raw, list) and samples_raw:
         samples_dir = problem_dir / "samples"
@@ -631,6 +697,13 @@ async def extract_pdf_statement_with_ai(
             (samples_dir / f"sample_{s_idx}.in").write_text(in_txt, encoding="utf-8")
             (samples_dir / f"sample_{s_idx}.ans").write_text(out_txt, encoding="utf-8")
             saved_samples.extend([f"samples/sample_{s_idx}.in", f"samples/sample_{s_idx}.ans"])
+            structured_samples.append(
+                {
+                    "index": s_idx,
+                    "input_text": in_txt,
+                    "output_text": out_txt,
+                }
+            )
 
     new_ptype = str(parsed.get("problem_type") or "standard")
     pt_path = problem_dir / "problem_type.json"
@@ -662,17 +735,524 @@ async def extract_pdf_statement_with_ai(
         try:
             pj = json.loads(pj_path.read_text(encoding="utf-8"))
             if parsed.get("time_limit") and not pj.get("time_limit"):
-                pj["time_limit"] = parsed["time_limit"]
+                pj["time_limit"] = str(parsed["time_limit"]).strip()
             if parsed.get("memory_limit") and not pj.get("memory_limit"):
-                pj["memory_limit"] = parsed["memory_limit"]
+                pj["memory_limit"] = str(parsed["memory_limit"]).strip()
+            if parsed.get("input_output") and not pj.get("input_output"):
+                pj["input_output"] = str(parsed["input_output"]).strip()
             if parsed.get("problem_name") and not pj.get("name"):
-                pj["name"] = parsed["problem_name"]
+                pj["name"] = str(parsed["problem_name"]).strip()
+            if stmt_md:
+                pj["statement_text"] = stmt_md
+            if structured_samples:
+                pj["samples"] = structured_samples
+            if saved_images:
+                pj["image_urls"] = list(saved_images)
             pj_path.write_text(json.dumps(pj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         except (OSError, json.JSONDecodeError):
             pass
 
     parsed["saved_samples"] = saved_samples
+    parsed["saved_images"] = saved_images
+    parsed["statement_html_saved"] = statement_html_saved
     return parsed
+
+
+def _index_label_from_number(num: int) -> str:
+    """Map 0 -> 'A', 1 -> 'B', ..., 25 -> 'Z', 26 -> 'AA'."""
+    out = ""
+    n = num
+    while True:
+        out = chr(ord("A") + (n % 26)) + out
+        n = n // 26 - 1
+        if n < 0:
+            break
+    return out
+
+
+async def import_pdf_contest_with_ai(
+    pdf_paths: list[Path],
+    *,
+    workspace_dir: Path | None = None,
+    contest_title_hint: str = "",
+    api_key: str | None = None,
+    model: str | None = None,
+    backend: str | None = None,
+    config_path: Path | None = None,
+    prompts_dir: Path | None = None,
+    on_token: Callable[[str], None] | None = None,
+    on_chat_event: ChatEventCallback | None = None,
+    max_attempts: int = 2,
+) -> dict[str, Any]:
+    """Use the AI CLI/model to index contest name, problem letters/names, and PDF page ranges only."""
+    clean_paths = [Path(p) for p in pdf_paths if Path(p).is_file()]
+    if not clean_paths:
+        raise FileNotFoundError("No valid PDF files were provided for import.")
+
+    base_msg = build_pdf_contest_import_message(
+        clean_paths,
+        contest_title_hint=contest_title_hint,
+        workspace_dir=workspace_dir,
+    )
+    extra_kwargs: dict[str, Any] = {}
+    if on_chat_event is not None:
+        extra_kwargs["on_chat_event"] = on_chat_event
+
+    parsed: dict[str, Any] | None = None
+    current_msg = base_msg
+    last_err: Exception | None = None
+    for attempt in range(1, max(1, max_attempts) + 1):
+        raw_output = await run_prompt_with_agent(
+            "import_pdf_contest",
+            current_msg,
+            workspace_dir=workspace_dir or clean_paths[0].parent,
+            api_key=api_key,
+            model=model,
+            backend=backend,
+            config_path=config_path,
+            allow_write=False,
+            prompts_dir=prompts_dir,
+            on_token=on_token,
+            **extra_kwargs,
+        )
+        try:
+            candidate = extract_json_object(raw_output)
+            raw_probs = candidate.get("problems")
+            if not isinstance(raw_probs, list) or not raw_probs:
+                raise ValueError(
+                    "AI JSON response did not include a non-empty `problems` list."
+                )
+            parsed = candidate
+            break
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            last_err = exc
+            if attempt >= max(1, max_attempts):
+                raise ValueError(f"Failed to parse PDF contest index JSON: {exc}") from exc
+            if on_chat_event is not None:
+                on_chat_event(
+                    "retry",
+                    f"AI response was not valid JSON ({exc}). Retrying ({attempt + 1}/{max_attempts})...",
+                    False,
+                )
+            current_msg = (
+                f"{base_msg}\n\n"
+                "## Format Correction\n"
+                f"Previous output could not be parsed as JSON ({exc}). "
+                "Output ONLY ONE raw JSON object with `contest_title` and `problems` "
+                "(each with `index`, `name`, `source_pdf`, `start_page`, `end_page`)."
+            )
+
+    assert parsed is not None or last_err is not None
+    if parsed is None:
+        assert last_err is not None
+        raise last_err
+
+    def _to_pos_int(val: Any) -> int | None:
+        if isinstance(val, bool) or val is None:
+            return None
+        try:
+            n = int(str(val).strip())
+            return n if n >= 1 else None
+        except (ValueError, TypeError):
+            return None
+
+    used_indices: set[str] = set()
+    normalized: list[dict[str, Any]] = []
+    for pos_i, item in enumerate(parsed.get("problems") or []):
+        if not isinstance(item, dict):
+            continue
+        raw_idx = str(
+            item.get("index")
+            or item.get("label")
+            or item.get("letter")
+            or item.get("id")
+            or ""
+        ).strip()
+        if raw_idx.lower().startswith("problem "):
+            raw_idx = raw_idx[8:].strip()
+        raw_idx = raw_idx.rstrip(".:- ").upper()
+        if not raw_idx or raw_idx in used_indices:
+            seq = pos_i
+            while _index_label_from_number(seq) in used_indices:
+                seq += 1
+            raw_idx = _index_label_from_number(seq)
+        used_indices.add(raw_idx)
+
+        raw_name = str(
+            item.get("name") or item.get("title") or f"Problem {raw_idx}"
+        ).strip()
+        if not raw_name:
+            raw_name = f"Problem {raw_idx}"
+
+        s_page = _to_pos_int(item.get("start_page") or item.get("page_start") or item.get("page"))
+        e_page = _to_pos_int(item.get("end_page") or item.get("page_end"))
+        if s_page is not None and e_page is not None and e_page < s_page:
+            e_page = s_page
+
+        normalized.append(
+            {
+                "index": raw_idx,
+                "name": raw_name,
+                "source_pdf": str(item.get("source_pdf") or "").strip(),
+                "start_page": s_page,
+                "end_page": e_page,
+            }
+        )
+
+    if not normalized:
+        raise ValueError("AI response contained no valid problem entries.")
+
+    default_title = (
+        contest_title_hint.strip()
+        or str(parsed.get("contest_title") or "").strip()
+        or clean_paths[0].stem
+    )
+    return {
+        "contest_title": default_title,
+        "problems": normalized,
+    }
+
+
+def _tokens_match_sample(
+    actual: str,
+    expected: str,
+    *,
+    eps: float | None = None,
+    case_insensitive: bool = False,
+) -> bool:
+    """Compare solution stdout against sample expected output (exact, float EPS, or case-insensitive)."""
+    a_toks = actual.split()
+    e_toks = expected.split()
+    if len(a_toks) != len(e_toks):
+        return False
+    for a_tok, e_tok in zip(a_toks, e_toks, strict=True):
+        if case_insensitive:
+            if a_tok.lower() == e_tok.lower():
+                continue
+            return False
+        if eps is not None:
+            try:
+                av = float(a_tok)
+                ev = float(e_tok)
+                if math.isfinite(av) and math.isfinite(ev):
+                    if abs(av - ev) <= eps * max(1.0, abs(ev)):
+                        continue
+                    return False
+            except ValueError:
+                pass
+        if a_tok != e_tok:
+            return False
+    return True
+
+
+async def _compile_and_check_cpp_solution(
+    sol_path: Path,
+    problem_dir: Path,
+    *,
+    problem_type: str,
+    checker_type: str,
+    float_eps: float | None,
+    timeout_s: float = 10.0,
+    on_chat_event: ChatEventCallback | None = None,
+) -> tuple[bool, int, str]:
+    """Compile `sol_path` with `g++` (if available) and verify on samples for standard problems.
+
+    Returns `(compiled_ok_or_skipped, samples_passed, error_feedback)`.
+    """
+    gpp = shutil.which("g++")
+    if not gpp:
+        return False, 0, ""
+
+    with tempfile.TemporaryDirectory(prefix="cf_sol_") as tmp_dir:
+        exe_path = Path(tmp_dir) / ("solution.exe" if shutil.which("cmd") else "solution")
+        comp = await asyncio.create_subprocess_exec(
+            gpp,
+            "-std=c++17",
+            "-O2",
+            str(sol_path),
+            "-o",
+            str(exe_path),
+            cwd=str(problem_dir),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            _c_out, c_err = await asyncio.wait_for(comp.communicate(), timeout=30.0)
+        except TimeoutError:
+            comp.kill()
+            await comp.communicate()
+            return False, 0, "g++ compilation timed out after 30s."
+
+        if comp.returncode != 0:
+            err_txt = c_err.decode("utf-8", errors="replace").strip()[:3000]
+            return False, 0, f"Compilation failed (`g++ -std=c++17 -O2`):\n```\n{err_txt}\n```"
+
+        if on_chat_event is not None:
+            on_chat_event("tool", f"Compiled {sol_path.name} cleanly with g++ -std=c++17 -O2", False)
+
+        # Only run standalone stdin/stdout sample checks for standard / float_tolerance problems
+        if problem_type and problem_type not in STANDARD_COMPATIBLE_TYPES:
+            return True, 0, ""
+        if checker_type == "any_valid_answer":
+            return True, 0, ""
+
+        samples_dir = problem_dir / "samples"
+        in_files = sorted(samples_dir.glob("*.in")) if samples_dir.is_dir() else []
+        passed = 0
+        eff_eps = (
+            float_eps
+            if isinstance(float_eps, (int, float))
+            else (1e-6 if problem_type == "float_tolerance" or checker_type == "float_tolerance" else None)
+        )
+        ci = checker_type == "yes_no_case_insensitive"
+
+        for in_f in in_files:
+            ans_f = in_f.with_suffix(".ans")
+            if not ans_f.is_file():
+                continue
+            in_bytes = in_f.read_bytes()
+            expected = ans_f.read_text(encoding="utf-8", errors="replace")
+            run_proc = await asyncio.create_subprocess_exec(
+                str(exe_path),
+                cwd=str(problem_dir),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                out_b, err_b = await asyncio.wait_for(
+                    run_proc.communicate(input=in_bytes), timeout=timeout_s
+                )
+            except TimeoutError:
+                run_proc.kill()
+                await run_proc.communicate()
+                return (
+                    True,
+                    passed,
+                    f"Solution timed out (>{timeout_s:.0f}s) on sample `{in_f.name}`.",
+                )
+
+            actual = out_b.decode("utf-8", errors="replace")
+            if run_proc.returncode != 0:
+                err_s = err_b.decode("utf-8", errors="replace").strip()[:800]
+                return (
+                    True,
+                    passed,
+                    f"Runtime error (exit {run_proc.returncode}) on `{in_f.name}`: {err_s}",
+                )
+
+            if not _tokens_match_sample(actual, expected, eps=eff_eps, case_insensitive=ci):
+                in_preview = in_bytes.decode("utf-8", errors="replace")[:800]
+                return (
+                    True,
+                    passed,
+                    (
+                        f"Wrong answer on sample `{in_f.name}`.\n"
+                        f"Input:\n```\n{in_preview}\n```\n"
+                        f"Expected:\n```\n{expected[:800]}\n```\n"
+                        f"Actual:\n```\n{actual[:800]}\n```"
+                    ),
+                )
+            passed += 1
+
+        if passed > 0 and on_chat_event is not None:
+            on_chat_event("tool", f"{sol_path.name} passed {passed}/{passed} extracted sample(s).", False)
+        return True, passed, ""
+
+
+def _update_solutions_manifest_for_ai(problem_dir: Path, rel_solution_file: str) -> None:
+    """Register `solutions/AC/ai_solution.cpp` in `solutions/manifest.json` while keeping existing entries."""
+    sol_root = problem_dir / "solutions"
+    sol_root.mkdir(parents=True, exist_ok=True)
+    manifest_path = sol_root / "manifest.json"
+    existing: dict[str, Any] = {}
+    if manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except (OSError, json.JSONDecodeError):
+            existing = {}
+
+    entries: list[dict[str, Any]] = [
+        item
+        for item in (existing.get("solutions") or [])
+        if isinstance(item, dict) and str(item.get("file") or "") != rel_solution_file
+    ]
+    entries.insert(
+        0,
+        {
+            "bucket": "AC",
+            "file": rel_solution_file,
+            "language": "GNU C++17",
+            "verdict": "OK",
+            "source": "ai_generated",
+        },
+    )
+    counts = {"AC": 0, "WA": 0, "TLE": 0, "RE": 0}
+    for item in entries:
+        b = str(item.get("bucket") or "").upper()
+        if b in counts:
+            counts[b] += 1
+
+    existing["counts"] = counts
+    existing["total"] = len(entries)
+    existing["solutions"] = entries
+    manifest_path.write_text(
+        json.dumps(existing, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+
+async def generate_reference_solution_with_ai(
+    problem_dir: Path,
+    *,
+    api_key: str | None = None,
+    model: str | None = None,
+    prompts_dir: Path | None = None,
+    on_token: Callable[[str], None] | None = None,
+    on_chat_event: ChatEventCallback | None = None,
+    max_attempts: int = 3,
+    verify_with_compiler: bool = True,
+) -> dict[str, Any]:
+    """Generate `solutions/AC/ai_solution.cpp` and fill missing time/memory limits in `problem.json`."""
+    if not (problem_dir / "statement.md").is_file() and not (
+        problem_dir / "problem.json"
+    ).is_file():
+        raise SkipStep("No extracted statement or problem.json to solve")
+
+    ptype, checker, _is_int = _read_problem_type_info(problem_dir)
+    float_eps: float | None = None
+    pt_path = problem_dir / "problem_type.json"
+    if pt_path.is_file():
+        try:
+            pt_raw = json.loads(pt_path.read_text(encoding="utf-8"))
+            if isinstance(pt_raw.get("float_epsilon"), (int, float)):
+                float_eps = float(pt_raw["float_epsilon"])
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    extra_kwargs: dict[str, Any] = {}
+    if on_chat_event is not None:
+        extra_kwargs["on_chat_event"] = on_chat_event
+
+    ac_dir = problem_dir / "solutions" / "AC"
+    ac_dir.mkdir(parents=True, exist_ok=True)
+    sol_path = ac_dir / "ai_solution.cpp"
+
+    feedback = ""
+    meta: dict[str, Any] = {}
+    compiled = False
+    verified_samples = 0
+
+    for attempt in range(1, max(1, max_attempts) + 1):
+        msg = build_solution_generator_message(problem_dir, feedback=feedback)
+        raw_output = await run_prompt_with_agent(
+            "generate_solution",
+            msg,
+            workspace_dir=problem_dir,
+            api_key=api_key,
+            model=model,
+            allow_write=False,
+            prompts_dir=prompts_dir,
+            on_token=on_token,
+            **extra_kwargs,
+        )
+
+        # Metadata JSON is optional if the model only emitted C++; parse best-effort
+        try:
+            parsed_meta = extract_json_object(raw_output)
+            if isinstance(parsed_meta, dict):
+                meta = parsed_meta
+        except (ValueError, json.JSONDecodeError):
+            pass
+
+        try:
+            cpp_code = extract_cpp_code(raw_output)
+        except ValueError as exc:
+            feedback = str(exc)
+            if attempt >= max(1, max_attempts):
+                raise
+            if on_chat_event is not None:
+                on_chat_event(
+                    "retry",
+                    f"Missing C++ block ({exc}); retrying ({attempt + 1}/{max_attempts})...",
+                    False,
+                )
+            continue
+
+        sol_path.write_text(cpp_code, encoding="utf-8")
+
+        if verify_with_compiler:
+            compiled, verified_samples, check_err = await _compile_and_check_cpp_solution(
+                sol_path,
+                problem_dir,
+                problem_type=ptype,
+                checker_type=checker,
+                float_eps=float_eps,
+                on_chat_event=on_chat_event,
+            )
+            if check_err:
+                feedback = check_err
+                if attempt >= max(1, max_attempts):
+                    raise RuntimeError(
+                        f"Generated reference solution failed verification after {attempt} attempt(s): {check_err}"
+                    )
+                if on_chat_event is not None:
+                    on_chat_event(
+                        "retry",
+                        f"ai_solution.cpp failed check ({check_err.splitlines()[0]}); retrying ({attempt + 1}/{max_attempts})...",
+                        False,
+                    )
+                continue
+        break
+
+    # Fill any missing time_limit, memory_limit, input_output in problem.json
+    time_limit = str(meta.get("time_limit") or "").strip()
+    memory_limit = str(meta.get("memory_limit") or "").strip()
+    input_output = str(meta.get("input_output") or "").strip()
+    pj_path = problem_dir / "problem.json"
+    if pj_path.is_file():
+        try:
+            pj = json.loads(pj_path.read_text(encoding="utf-8"))
+            if not str(pj.get("time_limit") or "").strip():
+                pj["time_limit"] = time_limit or "2 seconds"
+            if not str(pj.get("memory_limit") or "").strip():
+                pj["memory_limit"] = memory_limit or "256 megabytes"
+            if not str(pj.get("input_output") or "").strip():
+                pj["input_output"] = input_output or "standard input / standard output"
+            time_limit = str(pj["time_limit"])
+            memory_limit = str(pj["memory_limit"])
+            input_output = str(pj["input_output"])
+            pj_path.write_text(
+                json.dumps(pj, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+        except (OSError, json.JSONDecodeError):
+            pass
+    else:
+        time_limit = time_limit or "2 seconds"
+        memory_limit = memory_limit or "256 megabytes"
+        input_output = input_output or "standard input / standard output"
+
+    _update_solutions_manifest_for_ai(problem_dir, "AC/ai_solution.cpp")
+
+    return {
+        "solution_path": str(sol_path),
+        "rel_path": "solutions/AC/ai_solution.cpp",
+        "time_limit": time_limit,
+        "memory_limit": memory_limit,
+        "input_output": input_output,
+        "compiled": compiled,
+        "verified_samples": verified_samples,
+        "complexity": str(meta.get("complexity") or "").strip(),
+        "notes": str(meta.get("notes") or "").strip(),
+        "saved_files": [
+            "solutions/AC/ai_solution.cpp",
+            "solutions/manifest.json",
+            "problem.json",
+        ],
+    }
 
 
 async def generate_standard_tests_with_ai(
