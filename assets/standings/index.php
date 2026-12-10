@@ -209,7 +209,7 @@ function parseGroupHtml(string $filePath, string $groupName): array {
 }
 
 /** Parse virtual teams & chronological `subs` (or `solves`) from a JSON file. */
-function parseVirtualJsonSubs(string $filePath, string $defaultGroup, array $problems, ?int $elapsedMins): array {
+function parseVirtualJsonSubs(string $filePath, string $defaultGroup, array $problems, ?int $elapsedMins, ?int $freezeAtMins = null): array {
     $raw = readWithRetry($filePath);
     if ($raw === null) return [];
     $decoded = json_decode($raw, true);
@@ -245,13 +245,22 @@ function parseVirtualJsonSubs(string $filePath, string $defaultGroup, array $pro
                 $letter = $p['letter'];
                 $title  = $p['title'];
                 $posStr = (string)($idx + 1);
-                $wrong = 0; $accepted = false; $acTime = 0;
+                $wrong = 0; $accepted = false; $acTime = 0; $pendingFrozen = 0;
                 foreach ($subs as $s) {
                     if ($s['problem'] !== $letter && $s['problem'] !== $title && $s['problem'] !== $posStr) continue;
+                    if ($freezeAtMins !== null && $s['time'] >= $freezeAtMins) {
+                        $pendingFrozen++;
+                        if ($s['verdict'] === 'AC') break;
+                        continue;
+                    }
                     if ($s['verdict'] === 'AC') { $accepted = true; $acTime = $s['time']; break; }
                     $wrong++;
                 }
-                $rawCells[] = [$accepted, $wrong, $accepted ? $acTime : 0, false];
+                if (!$accepted && $pendingFrozen > 0) {
+                    $rawCells[] = [false, $wrong + $pendingFrozen, 0, true];
+                } else {
+                    $rawCells[] = [$accepted, $wrong, $accepted ? $acTime : 0, false];
+                }
             }
         } else {
             $solves = is_array($vt['solves'] ?? null) ? $vt['solves'] : [];
@@ -332,10 +341,11 @@ foreach ($htmlFiles as $filePath) {
 
 foreach ($jsonFiles as $filePath) {
     $baseName = basename($filePath);
-    if (strtolower($baseName) === 'virtual_teams.json' && is_file($GROUPS_DIR . '/Unofficial.json')) {
+    if (in_array(strtolower($baseName), ['virtual_teams.json', 'virtual.json'], true) && is_file($GROUPS_DIR . '/Unofficial.json')) {
         continue; // avoid duplicate sample if Unofficial.json is present
     }
-    $gName = pathinfo($filePath, PATHINFO_FILENAME);
+    $rawGroup = pathinfo($filePath, PATHINFO_FILENAME);
+    $gName = strtolower($rawGroup) === 'virtual_teams' ? 'Unofficial' : (strtolower($rawGroup) === 'virtual' ? 'Virtual' : $rawGroup);
     if (!in_array($gName, $groupNames, true)) {
         $groupNames[] = $gName;
     }
@@ -372,18 +382,19 @@ if ($remainingSeconds === null && $elapsedSeconds !== null) {
     $remainingSeconds = max(0, $CONTEST_DURATION_MINUTES * 60 - $elapsedSeconds);
 }
 
-// Compute virtual teams from *.json events inside PHP at the live $elapsed minute
-foreach ($virtualJsons as [$jsonPath, $gName]) {
-    foreach (parseVirtualJsonSubs($jsonPath, $gName, $problems, $elapsed) as $r) {
-        $r['id'] = $gName . '_' . (count($allRows) + 1);
-        $allRows[] = $r;
-    }
-}
-
 $isFrozen = !$UNFREEZE && (
     $htmlFrozen === 'true' ||
     ($FREEZE_MINUTES !== null && $elapsed !== null && $elapsed >= $FREEZE_MINUTES)
 );
+$virtualFreezeAt = ($isFrozen && $FREEZE_MINUTES !== null) ? $FREEZE_MINUTES : null;
+
+// Compute virtual teams from *.json events inside PHP at the live $elapsed minute
+foreach ($virtualJsons as [$jsonPath, $gName]) {
+    foreach (parseVirtualJsonSubs($jsonPath, $gName, $problems, $elapsed, $virtualFreezeAt) as $r) {
+        $r['id'] = $gName . '_' . (count($allRows) + 1);
+        $allRows[] = $r;
+    }
+}
 
 // Apply elapsed + freeze rules to every cell of every team
 foreach ($allRows as &$r) {

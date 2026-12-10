@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any, Literal
 
 import dearpygui.dearpygui as dpg
 
-from ...cf import DetectedProblem
+from ...cf import DetectedProblem, extract_standings_teams
 from ...pipeline import (
     ProblemFlowState,
     is_step_valid_for_branch,
@@ -14,7 +15,10 @@ from ...pipeline import (
 )
 from ...services import (
     build_fallback_pipeline_steps,
+    build_gym_overview_flow,
     build_pipeline_steps,
+    format_contest_overview_statement,
+    format_contest_standings_info,
     format_problem_files_info,
     format_problem_samples,
     format_problem_scripts,
@@ -58,6 +62,7 @@ class WorkbenchView:
         self.themes = themes
         self._confirm = confirm_dialog
         self._rail_btns: dict[str, int | str] = {}
+        self.overview_btn: int | str | None = None
         self._step_rows: list[int | str] = []
         self._subtab_btns: dict[WorkbenchSubtab, int | str] = {}
         self._subtab_panels: dict[WorkbenchSubtab, int | str] = {}
@@ -67,6 +72,7 @@ class WorkbenchView:
         self._steps_expanded: bool = True
         self._graph_fullscreen: bool = False
         self._zoom_scale: float = 1.0
+        self._last_tick_dot_phase: int = 0
         self._rail_sig: tuple[object, ...] = ()
         self._steps_sig: tuple[object, ...] = ()
         self._docs_sig: tuple[object, ...] = ()
@@ -214,6 +220,10 @@ class WorkbenchView:
                             dpg.bind_item_theme(self.fs_stop, themes.danger_btn)
                         self.fs_controls_slot = dpg.add_group(horizontal=True)
 
+                    self.progress_bar = dpg.add_progress_bar(
+                        default_value=0.0, width=-1, height=20, overlay="Ready"
+                    )
+
                     self.graph = WorkflowNodeGraph(
                         parent=pipe_panel,
                         themes=themes,
@@ -222,6 +232,7 @@ class WorkbenchView:
                         on_run_step=self._run_step,
                         on_start_from_step=self._start_from_step,
                         on_stop_run=self.ctrl.stop_active_task,
+                        on_open_overview_problem=self._on_open_overview_problem,
                         can_start_from_step=self._can_start_from_step,
                         is_busy=lambda: self.ctrl.busy,
                         controls_parent=self.subtab_controls_slot,
@@ -342,19 +353,53 @@ class WorkbenchView:
         self.select_subtab("pipeline")
         self.refresh_busy_state()
 
+    def _is_overview_mode(self) -> bool:
+        return (
+            self.ctrl.current_contest is not None
+            and self.ctrl.workbench_scope == "overview"
+        )
+
+    def _current_flow_for_render(self) -> ProblemFlowState | None:
+        contest = self.ctrl.current_contest
+        if contest is None:
+            return None
+        if self._is_overview_mode():
+            return build_gym_overview_flow(
+                contest,
+                self.ctrl.problem_flows,
+                self.ctrl.standings_step,
+                self.ctrl.virtual_json_step,
+                self.ctrl.build_contest_step,
+                standings_enabled=self.ctrl.config.enable_dump_standings,
+            )
+        pair = self._active_pair()
+        return pair[1] if pair is not None else None
+
     def refresh_busy_state(self) -> None:
         """Enable Stop only while a background task is active; disable Run actions while busy."""
         busy = bool(self.ctrl.busy)
+        in_overview = self._is_overview_mode()
+        has_contest = self.ctrl.current_contest is not None
         has_prob = bool(self.ctrl.current_contest and self.ctrl.active_problem_index)
-        set_item_enabled(self.run_btn, (not busy) and has_prob)
+        can_run = (not busy) and (has_contest if in_overview else has_prob)
+        set_item_enabled(self.run_btn, can_run)
         set_item_enabled(self.stop_btn, busy)
-        set_item_enabled(self.save_btn, (not busy) and has_prob)
-        set_item_enabled(self.open_btn, has_prob)
-        set_item_enabled(self.clr_cache_btn, (not busy) and has_prob)
-        set_item_enabled(self.fs_run_all, (not busy) and has_prob)
-        set_item_enabled(self.fs_run_one, (not busy) and has_prob)
-        set_item_enabled(self.fs_start_here, (not busy) and has_prob)
+        set_item_enabled(self.save_btn, (not busy) and has_contest and (in_overview or has_prob))
+        set_item_enabled(self.open_btn, has_contest and (in_overview or has_prob))
+        set_item_enabled(self.clr_cache_btn, (not busy) and has_contest and (in_overview or has_prob))
+        set_item_enabled(self.fs_run_all, can_run)
+        set_item_enabled(self.fs_run_one, can_run)
+        set_item_enabled(self.fs_start_here, can_run)
         set_item_enabled(self.fs_stop, busy)
+        if in_overview:
+            dpg.configure_item(self.run_btn, label="Run Gym Pipeline")
+            dpg.configure_item(self.open_btn, label="Open Contest Folder")
+            dpg.configure_item(self.fs_run_all, label="Run Gym Pipeline")
+        else:
+            dpg.configure_item(self.run_btn, label="Run Full Pipeline")
+            dpg.configure_item(self.open_btn, label="Open Problem Folder")
+            dpg.configure_item(self.fs_run_all, label="Run Full Pipeline")
+        self.refresh_progress()
 
     def _on_clear_cache_clicked(self) -> None:
         if self._confirm is not None:
@@ -387,7 +432,14 @@ class WorkbenchView:
             self.select_subtab(user_data)
 
     def _save_to_db(self) -> None:
-        self.ctrl.save_contest_to_db(use_selected_only=False)
+        self.ctrl.save_contest_to_db(use_selected_only=self._is_overview_mode())
+
+    def _on_open_overview(self) -> None:
+        self.ctrl.open_gym_overview()
+
+    def _on_open_overview_problem(self, index: str) -> None:
+        if index:
+            self.ctrl.open_problem_in_workbench(index)
 
     def _on_open_rail_problem(
         self, _sender: int | str, _app_data: Any, user_data: Any
@@ -418,7 +470,7 @@ class WorkbenchView:
         if dpg.is_viewport_ok():
             vh = int(dpg.get_viewport_client_height() or 0)
             if vh > 200:
-                reserve = round(380 * self._zoom_scale)
+                reserve = round(406 * self._zoom_scale)
                 target = min(
                     target, max(round(220 * self._zoom_scale), vh - reserve)
                 )
@@ -437,6 +489,8 @@ class WorkbenchView:
         dpg.configure_item(self.chat_container, width=max(310, round(385 * scale)))
         if not self._steps_expanded:
             dpg.configure_item(self.ledger_card, height=max(46, round(56 * scale)))
+        if dpg.does_item_exist(self.progress_bar):
+            dpg.configure_item(self.progress_bar, height=max(16, round(20 * scale)))
         if not self._graph_fullscreen:
             self.graph.set_height(self._embedded_graph_height())
         self._update_center_pane_width()
@@ -533,6 +587,13 @@ class WorkbenchView:
         self._sync_chat_icons()
 
     def _on_select_step(self, step_key: str) -> None:
+        if self._is_overview_mode():
+            self.ctrl.selected_overview_key = step_key
+            ov_flow = self._current_flow_for_render()
+            if ov_flow is not None:
+                self.graph.render_flow(ov_flow, selected_key=step_key)
+            self._refresh_step_inspector()
+            return
         self.ctrl.selected_step_key = step_key
         pair = self._active_pair()
         if pair is not None:
@@ -551,10 +612,22 @@ class WorkbenchView:
         return prob, flow
 
     def _run_full_graph(self) -> None:
-        if not self.ctrl.busy and self.ctrl.active_problem_index:
+        if self.ctrl.busy:
+            return
+        if self._is_overview_mode():
+            self.ctrl.dump_selected_contest()
+            return
+        if self.ctrl.active_problem_index:
             self.ctrl.run_problem_graph(self.ctrl.active_problem_index)
 
     def _can_start_from_step(self, step_key: str) -> bool:
+        if self._is_overview_mode():
+            return step_key in {
+                "dump_standings",
+                "virtual_json",
+                "completed_problems",
+                "build_contest",
+            }
         pair = self._active_pair()
         if pair is None:
             return True
@@ -570,11 +643,48 @@ class WorkbenchView:
         return True
 
     def _run_step(self, step_key: str) -> None:
+        if self._is_overview_mode():
+            self.ctrl.selected_overview_key = step_key
+            if self.ctrl.busy or not step_key:
+                return
+            if step_key == "dump_standings":
+                self.ctrl.dump_contest_standings(force=True, include_subs=False)
+                return
+            if step_key == "virtual_json":
+                self.ctrl.dump_virtual_json_details(force=True)
+                return
+            if step_key == "completed_problems":
+                self.ctrl.dump_selected_contest()
+                return
+            if step_key == "build_contest":
+                self.ctrl.build_active_contest()
+                return
+            if step_key.startswith("prob:"):
+                idx = step_key.split(":", 1)[1]
+                self.ctrl.open_problem_in_workbench(idx)
+            return
         self.ctrl.selected_step_key = step_key
         if not self.ctrl.busy and self.ctrl.active_problem_index and step_key:
             self.ctrl.run_single_step(self.ctrl.active_problem_index, step_key)
 
     def _start_from_step(self, step_key: str) -> None:
+        if self._is_overview_mode():
+            self.ctrl.selected_overview_key = step_key
+            if self.ctrl.busy or not step_key:
+                return
+            if step_key in {"dump_standings", "completed_problems"}:
+                self.ctrl.dump_selected_contest()
+                return
+            if step_key == "virtual_json":
+                self.ctrl.dump_virtual_json_details(force=True)
+                return
+            if step_key == "build_contest":
+                self.ctrl.build_active_contest()
+                return
+            if step_key.startswith("prob:"):
+                idx = step_key.split(":", 1)[1]
+                self.ctrl.run_problem_graph(idx)
+            return
         self.ctrl.selected_step_key = step_key
         if not self.ctrl.busy and self.ctrl.active_problem_index and step_key:
             self.ctrl.run_problem_graph(
@@ -582,12 +692,29 @@ class WorkbenchView:
             )
 
     def _run_selected_step(self) -> None:
-        self._run_step(self.ctrl.selected_step_key)
+        key = (
+            self.ctrl.selected_overview_key
+            if self._is_overview_mode()
+            else self.ctrl.selected_step_key
+        )
+        self._run_step(key)
 
     def _start_from_selected_step(self) -> None:
-        self._start_from_step(self.ctrl.selected_step_key)
+        key = (
+            self.ctrl.selected_overview_key
+            if self._is_overview_mode()
+            else self.ctrl.selected_step_key
+        )
+        self._start_from_step(key)
 
     def _open_active_folder(self) -> None:
+        if self._is_overview_mode() and self.ctrl.current_contest is not None:
+            cdir = self.ctrl.runtime.dumper.contest_output_dir(
+                self.ctrl.current_contest, self.ctrl.output_dir
+            )
+            cdir.mkdir(parents=True, exist_ok=True)
+            open_path_in_os(cdir)
+            return
         pair = self._active_pair()
         if pair is None:
             return
@@ -613,28 +740,107 @@ class WorkbenchView:
             self.ctrl.clear_problem_chat(self.ctrl.active_problem_index)
 
     def _refresh_step_inspector(self) -> None:
-        key = self.ctrl.selected_step_key
-        pair = self._active_pair()
-        if pair is None:
+        in_overview = self._is_overview_mode()
+        key = (
+            self.ctrl.selected_overview_key
+            if in_overview
+            else self.ctrl.selected_step_key
+        )
+        flow = self._current_flow_for_render()
+        if flow is None:
             dpg.configure_item(self.steps_header_txt, default_value="Steps")
             return
 
-        _, flow = pair
         step = next((s for s in flow.steps if s.key == key), None)
         if step is None:
             dpg.configure_item(self.steps_header_txt, default_value="Steps")
             return
 
         badge_txt, col = format_status_badge(step.status, max_len=20)
+        prefix = "Gym Overview" if in_overview else "Steps"
         dpg.configure_item(
             self.steps_header_txt,
-            default_value=f"Steps  ·  Selected: {step.label}  ({badge_txt})",
+            default_value=f"{prefix}  ·  Selected: {step.label}  ({badge_txt})",
         )
+        scope_tag = "Gym" if in_overview else (self.ctrl.active_problem_index or "-")
         dpg.configure_item(
             self.fs_status_txt,
-            default_value=f"{self.ctrl.active_problem_index or '-'}: {step.label} ({badge_txt})",
+            default_value=f"{scope_tag}: {step.label} ({badge_txt})",
             color=col,
         )
+
+    def refresh_progress(self) -> None:
+        """Update the Workbench progress bar for live tasks or contest/problem progress."""
+        if not dpg.does_item_exist(self.progress_bar):
+            return
+        if self.ctrl.busy:
+            pct = max(0.0, min(1.0, float(self.ctrl.progress)))
+            phase = int(time.monotonic() * 3) % 3 + 1
+            self._last_tick_dot_phase = phase
+            dots = "." * phase
+            base_msg = (self.ctrl.busy_text or "Working").splitlines()[0].rstrip(".")
+            overlay = f"{base_msg[:44]}{dots} {round(pct * 100)}%"
+            dpg.configure_item(self.progress_bar, default_value=pct, overlay=overlay)
+            return
+
+        contest = self.ctrl.current_contest
+        if contest is None:
+            dpg.configure_item(self.progress_bar, default_value=0.0, overlay="Ready")
+            return
+
+        if self._is_overview_mode():
+            tot_probs = len(contest.problems)
+            done_probs = sum(
+                1
+                for p in contest.problems
+                if (fl := self.ctrl.problem_flows.get(p.index)) is not None
+                and fl.overall_status == "done"
+            )
+            st_done = self.ctrl.standings_step.status in {"done", "skipped"}
+            vj_done = self.ctrl.virtual_json_step.status in {"done", "skipped"}
+            bc_done = self.ctrl.build_contest_step.status == "done"
+            prob_frac = (done_probs / tot_probs) if tot_probs > 0 else 1.0
+            pct = (
+                (0.20 if st_done else 0.0)
+                + (0.20 if vj_done else 0.0)
+                + 0.40 * prob_frac
+                + (0.20 if bc_done else 0.0)
+            )
+            pct = max(0.0, min(1.0, pct))
+            if bc_done and (tot_probs == 0 or done_probs == tot_probs):
+                overlay = "Contest Build Complete 100%"
+            else:
+                overlay = (
+                    f"Standings {'Done' if st_done else 'Pending'} · "
+                    f"Virtual JSON {'Done' if vj_done else 'Pending'} · "
+                    f"Problems {done_probs}/{tot_probs} · "
+                    f"Build {'Done' if bc_done else 'Pending'} ({round(pct * 100)}%)"
+                )
+            dpg.configure_item(self.progress_bar, default_value=pct, overlay=overlay)
+            return
+
+        pair = self._active_pair()
+        if pair is None:
+            dpg.configure_item(self.progress_bar, default_value=0.0, overlay="Ready")
+            return
+        prob, flow = pair
+        tot_s = max(1, len(flow.steps))
+        done_s = sum(1 for s in flow.steps if s.status in {"done", "skipped"})
+        pct = max(0.0, min(1.0, done_s / tot_s))
+        overlay = (
+            f"Problem {prob.index}: Complete 100%"
+            if flow.overall_status == "done"
+            else f"Problem {prob.index}: {done_s}/{len(flow.steps)} steps ({round(pct * 100)}%)"
+        )
+        dpg.configure_item(self.progress_bar, default_value=pct, overlay=overlay)
+
+    def tick(self) -> None:
+        """Animate Workbench progress bar overlay dots while a task is running."""
+        if not self.ctrl.busy:
+            return
+        phase = int(time.monotonic() * 3) % 3 + 1
+        if phase != self._last_tick_dot_phase:
+            self.refresh_progress()
 
     def refresh(self, *, force: bool = False) -> None:
         self.graph.poll_node_selection()
@@ -646,6 +852,7 @@ class WorkbenchView:
             if self._rail_sig != ("empty",):
                 dpg.delete_item(self.rail_list, children_only=True)
                 self._rail_btns.clear()
+                self.overview_btn = None
                 self._rail_sig = ("empty",)
             dpg.configure_item(
                 self.problem_title_txt,
@@ -654,6 +861,7 @@ class WorkbenchView:
             self.chat_panel.render_flow(None, force=True)
             return
 
+        in_overview = self._is_overview_mode()
         rail_statuses: list[tuple[str, str, str]] = []
         for p in contest.problems:
             fl_r = self.ctrl.problem_flows.get(p.index)
@@ -666,7 +874,10 @@ class WorkbenchView:
             )
         rail_sig = (
             contest.contest_id,
+            self.ctrl.workbench_scope,
             self.ctrl.active_problem_index,
+            self.ctrl.standings_step.status,
+            self.ctrl.standings_step.detail,
             tuple(rail_statuses),
         )
         dpg.configure_item(
@@ -677,6 +888,29 @@ class WorkbenchView:
             self._rail_sig = rail_sig
             dpg.delete_item(self.rail_list, children_only=True)
             self._rail_btns.clear()
+
+            ov_glyph = STATUS_GLYPHS.get(self.ctrl.standings_step.status.lower(), "○")
+            self.overview_btn = dpg.add_button(
+                parent=self.rail_list,
+                label=f"{ov_glyph}  Gym Overview",
+                width=-1,
+                callback=self._on_open_overview,
+            )
+            dpg.bind_item_theme(
+                self.overview_btn,
+                self.themes.nav_active if in_overview else self.themes.secondary_btn,
+            )
+            st_badge, st_col = format_status_badge(
+                self.ctrl.standings_step.status, self.ctrl.standings_step.detail
+            )
+            with dpg.tooltip(self.overview_btn):
+                dpg.add_text(
+                    contest.title or f"{contest.kind.title()} #{contest.contest_id}",
+                    color=PALETTE["text"],
+                )
+                dpg.add_text(f"Standings: {st_badge}", color=st_col)
+            dpg.add_separator(parent=self.rail_list)
+
             for prob in contest.problems:
                 flow_opt = self.ctrl.problem_flows.get(prob.index)
                 overall = flow_opt.overall_status if flow_opt else "pending"
@@ -694,7 +928,7 @@ class WorkbenchView:
                 )
                 theme = (
                     self.themes.nav_active
-                    if prob.index == self.ctrl.active_problem_index
+                    if (not in_overview and prob.index == self.ctrl.active_problem_index)
                     else self.themes.secondary_btn
                 )
                 dpg.bind_item_theme(btn, theme)
@@ -707,6 +941,197 @@ class WorkbenchView:
                     if prob.url:
                         dpg.add_text(prob.url, color=PALETTE["muted"])
                 self._rail_btns[prob.index] = btn
+
+        if in_overview:
+            ov_flow = self._current_flow_for_render()
+            if ov_flow is None:
+                return
+            done_cnt = sum(
+                1
+                for fl in self.ctrl.problem_flows.values()
+                if fl.overall_status == "done"
+            )
+            dpg.configure_item(
+                self.problem_title_txt,
+                default_value=f"Gym Overview  ·  {contest.title or f'{contest.kind.title()} #{contest.contest_id}'}",
+            )
+            st_lbl = self.ctrl.standings_step.detail or self.ctrl.standings_step.status
+            dpg.configure_item(
+                self.branch_badge_txt,
+                default_value=f"Standings: {st_lbl}  |  Problems: {done_cnt}/{len(contest.problems)} Done",
+            )
+            if force and not self._graph_fullscreen:
+                self.graph.set_height(self._embedded_graph_height())
+            self.graph.render_flow(
+                ov_flow, selected_key=self.ctrl.selected_overview_key
+            )
+            self._refresh_step_inspector()
+
+            ov_steps_sig = (
+                "overview",
+                contest.contest_id,
+                tuple((s.key, s.status, s.detail) for s in ov_flow.steps),
+                self.ctrl.selected_overview_key,
+            )
+            if force or ov_steps_sig != self._steps_sig:
+                self._steps_sig = ov_steps_sig
+                for r in self._step_rows:
+                    if dpg.does_item_exist(r):
+                        dpg.delete_item(r)
+                self._step_rows.clear()
+
+                # Compact Contest Overview ledger:
+                # Contest Source, Dump Standings, Virtual JSON, Completed Problems, Build Contest, Completed, then 1 summary row per problem
+                ledger_entries: list[tuple[str, str, str, str, str, str]] = []
+                for step in ov_flow.steps:
+                    act_kind = (
+                        "dump_standings"
+                        if step.key == "dump_standings"
+                        else "virtual_json"
+                        if step.key == "virtual_json"
+                        else "run_problems"
+                        if step.key == "completed_problems"
+                        else "build_contest"
+                        if step.key == "build_contest"
+                        else "inspect"
+                    )
+                    ledger_entries.append(
+                        (step.key, step.label, step.status, step.detail, act_kind, "")
+                    )
+                for prob in contest.problems:
+                    pfl = self.ctrl.problem_flows.get(prob.index)
+                    p_status = pfl.overall_status if pfl is not None else "pending"
+                    done_s = sum(1 for s in pfl.steps if s.status == "done") if pfl else 0
+                    tot_s = len(pfl.steps) if pfl else 0
+                    ledger_entries.append(
+                        (
+                            f"prob:{prob.index}",
+                            f"{prob.index}. {prob.name}",
+                            p_status,
+                            f"{done_s}/{tot_s} steps complete",
+                            "open_prob",
+                            prob.index,
+                        )
+                    )
+
+                for step_k, lbl, st_val, det_val, act_kind, prob_idx in ledger_entries:
+                    with dpg.table_row(parent=self.steps_table) as row_id:
+                        self._step_rows.append(row_id)
+                        dpg.add_text(lbl, color=PALETTE["text"])
+                        status_badge(st_val, max_len=18)
+                        dpg.add_text((det_val or "")[:48], color=PALETTE["muted"])
+                        if act_kind == "open_prob":
+                            act_btn = dpg.add_button(
+                                label="Open ->",
+                                user_data=prob_idx,
+                                callback=self._on_open_rail_problem,
+                            )
+                            dpg.bind_item_theme(act_btn, self.themes.primary_btn)
+                        elif act_kind == "run_problems":
+                            is_sel_st = step_k == self.ctrl.selected_overview_key
+                            act_btn = dpg.add_button(
+                                label="Run All" if is_sel_st else "Inspect",
+                                user_data=step_k,
+                                callback=(
+                                    (lambda: self.ctrl.dump_selected_contest())
+                                    if is_sel_st
+                                    else self._on_ledger_select
+                                ),
+                            )
+                            dpg.bind_item_theme(
+                                act_btn,
+                                self.themes.primary_btn if is_sel_st else self.themes.secondary_btn,
+                            )
+                        elif act_kind == "dump_standings":
+                            is_sel_st = step_k == self.ctrl.selected_overview_key
+                            act_btn = dpg.add_button(
+                                label="Dump Now" if is_sel_st else "Inspect",
+                                user_data=step_k,
+                                callback=(
+                                    (lambda: self.ctrl.dump_contest_standings(force=True, include_subs=False))
+                                    if is_sel_st
+                                    else self._on_ledger_select
+                                ),
+                            )
+                            dpg.bind_item_theme(
+                                act_btn,
+                                self.themes.primary_btn if is_sel_st else self.themes.secondary_btn,
+                            )
+                        elif act_kind == "virtual_json":
+                            is_sel_st = step_k == self.ctrl.selected_overview_key
+                            act_btn = dpg.add_button(
+                                label="Dump Wrong" if is_sel_st else "Inspect",
+                                user_data=step_k,
+                                callback=(
+                                    (lambda: self.ctrl.dump_virtual_json_details(force=True))
+                                    if is_sel_st
+                                    else self._on_ledger_select
+                                ),
+                            )
+                            dpg.bind_item_theme(
+                                act_btn,
+                                self.themes.primary_btn if is_sel_st else self.themes.secondary_btn,
+                            )
+                        elif act_kind == "build_contest":
+                            is_sel_st = step_k == self.ctrl.selected_overview_key
+                            act_btn = dpg.add_button(
+                                label="Build Now" if is_sel_st else "Inspect",
+                                user_data=step_k,
+                                callback=(
+                                    (lambda: self.ctrl.build_active_contest())
+                                    if is_sel_st
+                                    else self._on_ledger_select
+                                ),
+                            )
+                            dpg.bind_item_theme(
+                                act_btn,
+                                self.themes.primary_btn if is_sel_st else self.themes.secondary_btn,
+                            )
+                        else:
+                            is_sel_st = step_k == self.ctrl.selected_overview_key
+                            act_btn = dpg.add_button(
+                                label="Selected" if is_sel_st else "Inspect",
+                                user_data=step_k,
+                                callback=self._on_ledger_select,
+                            )
+                            dpg.bind_item_theme(
+                                act_btn,
+                                self.themes.nav_active if is_sel_st else self.themes.secondary_btn,
+                            )
+
+            st_teams = len(extract_standings_teams(self.ctrl.standings_payload))
+            ov_docs_sig = (
+                "overview",
+                contest.contest_id,
+                self.ctrl.standings_step.status,
+                self.ctrl.virtual_json_step.status,
+                self.ctrl.build_contest_step.status,
+                st_teams,
+                len(contest.problems),
+            )
+            if force or ov_docs_sig != self._docs_sig:
+                self._docs_sig = ov_docs_sig
+                cdir = self.ctrl.runtime.dumper.contest_output_dir(
+                    contest, self.ctrl.output_dir
+                )
+                dpg.set_value(
+                    self.stmt_input, format_contest_overview_statement(contest)
+                )
+                st_info = format_contest_standings_info(
+                    contest, self.ctrl.standings_payload, cdir
+                )
+                dpg.set_value(self.samples_input, st_info)
+                dpg.set_value(
+                    self.scripts_input,
+                    "Select a problem in the left rail (or click Open -> below) to inspect its Python generator, validator, and scripts.",
+                )
+                dpg.set_value(self.files_input, st_info)
+
+            active_pair = self._active_pair()
+            self.chat_panel.render_flow(
+                active_pair[1] if active_pair is not None else None, force=force
+            )
+            return
 
         pair = self._active_pair()
         if pair is None:

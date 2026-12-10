@@ -185,7 +185,7 @@ class ExportView:
                         )
                     self.virtual_teams_input = dpg.add_input_text(
                         default_value="",
-                        hint="Optional virtual_teams.json path (blank = standard virtual_teams.json)",
+                        hint="Optional Virtual.json path (blank = standard Virtual.json)",
                         width=-1,
                     )
 

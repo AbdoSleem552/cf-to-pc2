@@ -20,6 +20,7 @@ NODE_COLUMNS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ("enable_ai_detect_type", "Detect Problem Type (AI)"),
             ("enable_ai_generate_tests", "Generate Standard Tests (AI)"),
             ("enable_dump_solutions", "Dump CF Solutions (AC/WA/TLE/RE)"),
+            ("enable_dump_standings", "Dump CF Standings (Virtual Teams)"),
         ),
     ),
     (

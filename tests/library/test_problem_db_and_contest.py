@@ -369,7 +369,7 @@ def test_build_multi_problem_cdp_non_deferred_and_deferred_bridges(tmp_path: Pat
         assert f"config/{std_short}/data/secret/1.ans" in names
         assert "data/xsl/official.xsl" in names
         assert "data/xsl/index.php" in names
-        assert "data/xsl/virtual_teams.json" in names
+        assert "data/xsl/Virtual.json" in names
 
     # Standings kit files live together inside data/xsl/ (not html/)
     assert not (export_std / "html").exists()
@@ -381,15 +381,32 @@ def test_build_multi_problem_cdp_non_deferred_and_deferred_bridges(tmp_path: Pat
     assert "$FREEZE_MINUTES        = 240;" in index_php_txt
     assert "'Regional Warmup'" in index_php_txt
     vt_data = json.loads(
-        (export_std / "data" / "xsl" / "virtual_teams.json").read_text(encoding="utf-8")
+        (export_std / "data" / "xsl" / "Virtual.json").read_text(encoding="utf-8")
     )
-    assert len(vt_data["virtual_teams"]) == 2
-    assert vt_data["virtual_teams"][0]["team"] == "tourist (ITMO)"
-    assert vt_data["virtual_teams"][0]["group"] == "Unofficial"
-    assert vt_data["virtual_teams"][0]["solves"]["A"] == {
-        "accepted": True,
-        "time": 4,
-        "wrong": 0,
+    assert vt_data == {
+        "teams": [
+            {
+                "team": "tourist (ITMO)",
+                "subs": [
+                    {"problem": "A", "time": 4, "verdict": "AC"},
+                    {"problem": "B", "time": 8, "verdict": "WA"},
+                    {"problem": "B", "time": 11, "verdict": "AC"},
+                    {"problem": "C", "time": 200, "verdict": "WA"},
+                    {"problem": "C", "time": 245, "verdict": "AC"},
+                ],
+            },
+            {
+                "team": "Petr (Unofficial)",
+                "subs": [
+                    {"problem": "A", "time": 3, "verdict": "WA"},
+                    {"problem": "A", "time": 6, "verdict": "AC"},
+                    {"problem": "C", "time": 10, "verdict": "WA"},
+                    {"problem": "C", "time": 15, "verdict": "TLE"},
+                    {"problem": "B", "time": 270, "verdict": "WA"},
+                    {"problem": "B", "time": 280, "verdict": "AC"},
+                ],
+            },
+        ]
     }
 
     # 2. Mixed deferred CDP (+ interactive) + execute built JAR validators directly
@@ -587,7 +604,7 @@ def test_problem_db_gui_page_save_reorder_and_export(tmp_path: Path) -> None:
         assert not (tmp_path / "exported_cdp" / "html").exists()
         assert (tmp_path / "exported_cdp" / "data" / "xsl" / "index.php").is_file()
         assert (
-            tmp_path / "exported_cdp" / "data" / "xsl" / "virtual_teams.json"
+            tmp_path / "exported_cdp" / "data" / "xsl" / "Virtual.json"
         ).is_file()
         assert (tmp_path / "exported_cdp" / "data" / "xsl" / "official.xsl").is_file()
         assert not (tmp_path / "exported_cdp" / "my900_cdp.zip").exists()
@@ -690,7 +707,7 @@ def test_standings_virtual_teams_override_and_preserve(tmp_path: Path) -> None:
     written_vt = json.loads(Path(res["virtual_teams_path"]).read_text(encoding="utf-8"))
     assert written_vt["virtual_teams"][0]["team"] == "ACPC Legend (Cairo)"
 
-    # Re-exporting without virtual_teams override preserves user's edited virtual_teams.json
+    # Re-exporting without virtual_teams override preserves user's edited Virtual.json
     res_again = build_multi_problem_cdp(exp_dir, specs, contest_name="4h Practice")
     preserved_vt = json.loads(
         Path(res_again["virtual_teams_path"]).read_text(encoding="utf-8")

@@ -55,7 +55,7 @@ Run from repo root (`d:\cf-to-pc2`). Never start or probe long-running live PC²
 | App config, `AppConfig` fields, `BUNDLE_ROOT`/`REPO_ROOT`/`CONFIG_PATH`, errors | `python_app/core/{config,paths,errors,system}.py` |
 | Local WS/HTTP bridge server, sync client, WS payload models | `python_app/bridge/{server,client,protocol}.py` |
 | Chrome/Edge MV3 extension, URL whitelist, CSRF, Gemini Web DOM | `extension/{background.js,content.js,gemini_content.js,request_utils.js,popup.js}` |
-| Codeforces URL/HTML/status parsing & AC/WA/TLE/RE solution fetcher | `python_app/cf/{models,url_parser,statement_parser,status_parser,solutions}.py` |
+| Codeforces URL/HTML/status/standings parsing & AC/WA/TLE/RE solution fetcher | `python_app/cf/{models,url_parser,statement_parser,status_parser,solutions,standings}.py` |
 | Workflow DAG steps, disk cache (`step_cache.json`), cycle routing, `ContestDumper` | `python_app/pipeline/{models,cache,default_steps,graph,runner}.py` |
 | AI prompt templates | `prompts/*.md` (`detect_problem_type`, `extract_pdf_statement`, `generate_tests_standard`, `update_generator`, `custom_checker`, `interactive_validator`, `communication_runner`, `output_only`, `problem_chat`) |
 | AI protocol adapters (`ModelBackend` registry, catalog, tester) | `ai_bridge/{base,backends,client,models,prompts,code_extract}.py`, `ai_bridge/protocols/*.py` |

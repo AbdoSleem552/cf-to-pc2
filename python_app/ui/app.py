@@ -149,6 +149,12 @@ class DearPyGuiStudioApp:
         self.ctrl.subscribe(
             "active_problem", lambda _i: self.workbench_view.refresh(force=True)
         )
+        self.ctrl.subscribe(
+            "workbench_scope", lambda _s: self.workbench_view.refresh(force=True)
+        )
+        self.ctrl.subscribe(
+            "standings_updated", lambda _st: self.workbench_view.refresh(force=True)
+        )
         self.ctrl.subscribe("flow_updated", lambda _i: self._refresh_contest_views())
         self.ctrl.subscribe("chat_updated", lambda _i: self.workbench_view.refresh())
         self.ctrl.subscribe("db", lambda _d: self.export_view.refresh(force=True))
@@ -309,6 +315,7 @@ class DearPyGuiStudioApp:
         """Process queued background tasks and refresh live status (handy in headless tests)."""
         self.ctrl.poll_tick()
         self.workbench_view.graph.poll_node_selection()
+        self.workbench_view.tick()
         self.workbench_view.chat_panel.tick()
         self.export_view.tick()
 

@@ -32,6 +32,7 @@ PIPELINE_NODE_CONFIG_FIELDS: tuple[str, ...] = (
     "enable_ai_detect_type",
     "enable_ai_generate_tests",
     "enable_dump_solutions",
+    "enable_dump_standings",
     "enable_run_ac_pc2",
     "enable_verify_outputs",
     "enable_check_wa",
@@ -279,6 +280,7 @@ class AppConfig:
     enable_pdf_extract: bool = True
     enable_ai_generate_tests: bool = True
     enable_dump_solutions: bool = True
+    enable_dump_standings: bool = True
     enable_run_ac_pc2: bool = True
     enable_verify_outputs: bool = True
     enable_check_wa: bool = True
@@ -370,6 +372,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         enable_pdf_extract=_parse_bool(raw.get("enable_pdf_extract"), True),
         enable_ai_generate_tests=_parse_bool(raw.get("enable_ai_generate_tests"), True),
         enable_dump_solutions=_parse_bool(raw.get("enable_dump_solutions"), True),
+        enable_dump_standings=_parse_bool(raw.get("enable_dump_standings"), True),
         enable_run_ac_pc2=_parse_bool(raw.get("enable_run_ac_pc2"), True),
         enable_verify_outputs=_parse_bool(raw.get("enable_verify_outputs"), True),
         enable_check_wa=_parse_bool(raw.get("enable_check_wa"), True),

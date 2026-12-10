@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from ..bridge import CodeforcesBridgeServer
 from ..cf import (
     DetectedContest,
     DetectedProblem,
     ParsedTarget,
+    fetch_and_save_contest_standings,
+    fetch_and_save_contest_standings_details,
     is_cloudflare_or_login_wall,
     parse_contest_input,
     parse_contest_list_page,
@@ -126,6 +129,50 @@ class ContestDumper:
     def contest_output_dir(contest: DetectedContest, output_dir: Path) -> Path:
         return output_dir / sanitize_filename(
             str(contest.contest_id), fallback=f"{contest.kind}_{contest.contest_id}"
+        )
+
+    async def dump_standings(
+        self,
+        contest: DetectedContest,
+        output_dir: Path,
+        *,
+        include_subs: bool = True,
+        use_cache: bool = True,
+        on_log: Callable[[str], None] | None = None,
+        on_progress: Callable[[float, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Fetch contest/gym/group standings from Codeforces into `<contest_dir>/virtual_teams.json`."""
+        contest_dir = self.contest_output_dir(contest, output_dir)
+        return await fetch_and_save_contest_standings(
+            self.server,
+            contest,
+            contest_dir,
+            include_subs=include_subs,
+            use_cache=use_cache,
+            on_log=on_log,
+            on_progress=on_progress,
+        )
+
+    async def dump_standings_details(
+        self,
+        contest: DetectedContest,
+        output_dir: Path,
+        *,
+        use_cache: bool = False,
+        on_log: Callable[[str], None] | None = None,
+        on_progress: Callable[[float, str], None] | None = None,
+        on_team_progress: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Fetch exact per-participant wrong & accepted submission timestamps into `virtual.json`."""
+        contest_dir = self.contest_output_dir(contest, output_dir)
+        return await fetch_and_save_contest_standings_details(
+            self.server,
+            contest,
+            contest_dir,
+            use_cache=use_cache,
+            on_log=on_log,
+            on_progress=on_progress,
+            on_team_progress=on_team_progress,
         )
 
     async def detect_contest(
@@ -417,7 +464,8 @@ class ContestDumper:
         total_units = max(
             1,
             len(selected_problems)
-            + (len(contest.attachments) if opts.download_attachments else 0),
+            + (len(contest.attachments) if opts.download_attachments else 0)
+            + (1 if opts.enable_dump_standings and contest.kind in {"contest", "gym", "group"} else 0),
         )
         done_units = 0
 
@@ -436,6 +484,22 @@ class ContestDumper:
             json.dumps(contest.to_dict(), indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
+
+        if opts.enable_dump_standings and contest.kind in {"contest", "gym", "group"}:
+            try:
+                standings_res = await self.dump_standings(
+                    contest,
+                    output_dir,
+                    use_cache=opts.use_cache,
+                    on_log=emit_progress,
+                )
+                done_units += 1
+                emit_progress(
+                    f"Saved standings ({standings_res.get('team_count', 0)} virtual team(s))."
+                )
+            except Exception as exc:  # noqa: BLE001
+                done_units += 1
+                emit_progress(f"Standings dump skipped: {exc}")
 
         if opts.download_attachments and contest.attachments:
             att_dir = contest_dir / "attachments"

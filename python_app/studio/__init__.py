@@ -8,6 +8,7 @@ from .controller import (
     StageName,
     StudioController,
     SystemSubtab,
+    WorkbenchScope,
 )
 from .runtime import AsyncBridgeRuntime
 
@@ -19,6 +20,7 @@ __all__ = [
     "StudioController",
     "SystemSubtab",
     "TaskCancelledError",
+    "WorkbenchScope",
     "open_path_in_os",
     "open_url_in_browser",
 ]

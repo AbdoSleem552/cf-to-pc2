@@ -57,30 +57,33 @@ def _parse_hms_minutes(raw: str, default_minutes: int) -> int:
 
 
 def default_virtual_teams_payload() -> dict[str, Any]:
-    """Return the standard `virtual_teams` JSON template bundled with CF-to-PC2."""
+    """Return the standard `teams` JSON template bundled with CF-to-PC2."""
     if _VIRTUAL_TEAMS_ASSET.is_file():
         data = json.loads(_VIRTUAL_TEAMS_ASSET.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             return data
     return {
-        "virtual_teams": [
+        "teams": [
             {
                 "team": "tourist (ITMO)",
-                "group": "Unofficial",
-                "solves": {
-                    "A": {"accepted": True, "time": 4, "wrong": 0},
-                    "B": {"accepted": True, "time": 11, "wrong": 0},
-                    "C": {"accepted": True, "time": 28, "wrong": 1},
-                },
+                "subs": [
+                    {"problem": "A", "time": 4, "verdict": "AC"},
+                    {"problem": "B", "time": 8, "verdict": "WA"},
+                    {"problem": "B", "time": 11, "verdict": "AC"},
+                    {"problem": "C", "time": 200, "verdict": "WA"},
+                    {"problem": "C", "time": 245, "verdict": "AC"},
+                ],
             },
             {
                 "team": "Petr (Unofficial)",
-                "group": "Unofficial",
-                "solves": {
-                    "A": {"accepted": True, "time": 6, "wrong": 0},
-                    "B": {"accepted": True, "time": 19, "wrong": 1},
-                    "C": {"accepted": False, "time": 0, "wrong": 2},
-                },
+                "subs": [
+                    {"problem": "A", "time": 3, "verdict": "WA"},
+                    {"problem": "A", "time": 6, "verdict": "AC"},
+                    {"problem": "C", "time": 10, "verdict": "WA"},
+                    {"problem": "C", "time": 15, "verdict": "TLE"},
+                    {"problem": "B", "time": 270, "verdict": "WA"},
+                    {"problem": "B", "time": 280, "verdict": "AC"},
+                ],
             },
         ]
     }
@@ -149,6 +152,12 @@ def validate_virtual_teams_payload(
                 if not isinstance(info, dict):
                     raise TypeError(
                         f"Virtual team '{team_name}' solve '{prob_key}' must be an object."
+                    )
+        if isinstance(subs, list):
+            for s_idx, sub in enumerate(subs, start=1):
+                if not isinstance(sub, dict):
+                    raise TypeError(
+                        f"Virtual team '{team_name}' sub #{s_idx} must be an object."
                     )
 
     if key_used == "virtual_teams":
@@ -223,7 +232,7 @@ def write_standings_kit(
     penalty_time: int = 20,
     virtual_teams: dict[str, Any] | list[Any] | str | Path | None = None,
 ) -> dict[str, Path]:
-    """Write `official.xsl`, `index.php`, and `virtual_teams.json` into `<export_root_dir>/data/xsl/`."""
+    """Write `official.xsl`, `index.php`, and `Virtual.json` into `<export_root_dir>/data/xsl/`."""
     if not _INDEX_PHP_ASSET.is_file():
         raise FileNotFoundError(
             f"Bundled standings template missing at {_INDEX_PHP_ASSET}"
@@ -251,7 +260,7 @@ def write_standings_kit(
     index_dest = xsl_dir / "index.php"
     index_dest.write_text(tuned_php, encoding="utf-8")
 
-    vt_dest = xsl_dir / "virtual_teams.json"
+    vt_dest = xsl_dir / "Virtual.json"
     has_override = virtual_teams is not None and (
         not isinstance(virtual_teams, str) or bool(virtual_teams.strip())
     )
@@ -862,7 +871,7 @@ def build_multi_problem_cdp(
 
     standings_paths: dict[str, Path] = {}
     if include_standings:
-        _emit_progress(0.70, "Writing PHP standings & virtual_teams.json...")
+        _emit_progress(0.70, "Writing PHP standings & Virtual.json...")
         standings_paths = write_standings_kit(
             export_root_dir,
             normalized,

@@ -4,10 +4,20 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
-from ..cf import DetectedContest, DetectedProblem
+from ..cf import (
+    DetectedContest,
+    DetectedProblem,
+    extract_standings_teams,
+    load_cached_contest_standings,
+)
 from ..library import ProblemDatabase, ProblemDBEntry
-from ..pipeline import ContestDumper, ProblemFlowState
+from ..pipeline import (
+    ContestDumper,
+    ProblemFlowState,
+    StepRecord,
+)
 
 
 def ensure_problem_dir_seeded(
@@ -48,6 +58,7 @@ def save_contest_problems_to_db(
     selected_indices: set[str],
     active_index: str | None = None,
     use_selected_only: bool = True,
+    done_only: bool = False,
 ) -> list[ProblemDBEntry]:
     """Persist selected or active contest problems into `ProblemDatabase`."""
     if use_selected_only and selected_indices:
@@ -59,7 +70,24 @@ def save_contest_problems_to_db(
     else:
         indices = [contest.problems[0].index] if contest.problems else []
 
+    if done_only:
+        indices = [
+            idx
+            for idx in indices
+            if (fl := problem_flows.get(idx)) is not None and fl.overall_status == "done"
+        ]
+
+    if not indices:
+        return []
+
     saved: list[ProblemDBEntry] = []
+    contest_dir = dumper.contest_output_dir(contest, output_root)
+    standings_cached = load_cached_contest_standings(contest_dir)
+    if standings_cached is not None:
+        problem_db.save_contest_standings(
+            contest.kind, contest.contest_id, standings_cached
+        )
+
     for idx in indices:
         prob = next((p for p in contest.problems if p.index == idx), None)
         flow = problem_flows.get(idx)
@@ -291,3 +319,229 @@ def format_problem_files_info(problem: DetectedProblem, flow: ProblemFlowState) 
     if flow.error:
         info_lines.extend(["", f"Error: {flow.error}"])
     return "\n".join(info_lines)
+
+
+def save_contest_standings_to_db(
+    contest: DetectedContest,
+    standings_payload: dict[str, Any],
+    problem_db: ProblemDatabase,
+) -> Path:
+    """Persist fetched contest standings snapshot into `ProblemDatabase`."""
+    return problem_db.save_contest_standings(
+        contest.kind, contest.contest_id, standings_payload
+    )
+
+
+def build_gym_overview_flow(
+    contest: DetectedContest,
+    problem_flows: dict[str, ProblemFlowState],
+    standings_step: StepRecord,
+    virtual_json_step: StepRecord | None = None,
+    build_contest_step: StepRecord | None = None,
+    *,
+    standings_enabled: bool = True,
+) -> ProblemFlowState:
+    """Build contest-only DAG (`gym_source` -> `dump_standings` -> `virtual_json` + `completed_problems` -> `build_contest` -> `gym_ready`)."""
+    st_record = standings_step.copy()
+    if not standings_enabled and st_record.status == "pending":
+        st_record.status = "skipped"
+        st_record.detail = "Disabled in Preferences"
+
+    vj_record = (
+        virtual_json_step.copy()
+        if virtual_json_step is not None
+        else StepRecord(key="virtual_json", label="Virtual JSON (Wrong Times)")
+    )
+    if not standings_enabled and vj_record.status == "pending":
+        vj_record.status = "skipped"
+        vj_record.detail = "Disabled in Preferences"
+
+    build_record = (
+        build_contest_step.copy()
+        if build_contest_step is not None
+        else StepRecord(key="build_contest", label="Build Contest")
+    )
+
+    prob_count = len(contest.problems)
+    source_step = StepRecord(
+        key="gym_source",
+        label=f"{contest.kind.title()} #{contest.contest_id}",
+        status="done",
+        detail=f"{prob_count} problem(s) detected",
+    )
+
+    done_probs = 0
+    running_probs = 0
+    failed_probs = 0
+    for prob in contest.problems:
+        pflow = problem_flows.get(prob.index)
+        if pflow is None:
+            continue
+        status = pflow.overall_status or "pending"
+        if status == "done":
+            done_probs += 1
+        elif status == "running":
+            running_probs += 1
+        elif status == "failed":
+            failed_probs += 1
+
+    if prob_count > 0 and done_probs == prob_count:
+        probs_status = "done"
+    elif running_probs > 0:
+        probs_status = "running"
+    elif failed_probs > 0:
+        probs_status = "failed"
+    else:
+        probs_status = "pending"
+
+    probs_parts = [f"{done_probs}/{prob_count} completed"]
+    if running_probs > 0:
+        probs_parts.append(f"{running_probs} running")
+    if failed_probs > 0:
+        probs_parts.append(f"{failed_probs} failed")
+
+    problems_step = StepRecord(
+        key="completed_problems",
+        label=f"Completed Problems ({done_probs}/{prob_count})",
+        status=probs_status,
+        detail=", ".join(probs_parts),
+    )
+
+    any_running = (
+        running_probs > 0
+        or st_record.status == "running"
+        or vj_record.status == "running"
+        or build_record.status == "running"
+    )
+    any_failed = (
+        failed_probs > 0
+        or st_record.status == "failed"
+        or vj_record.status == "failed"
+        or build_record.status == "failed"
+    )
+    if build_record.status == "done" and (prob_count == 0 or done_probs == prob_count):
+        ready_status = "done"
+    elif any_running:
+        ready_status = "running"
+    elif any_failed:
+        ready_status = "failed"
+    else:
+        ready_status = "pending"
+
+    ready_step = StepRecord(
+        key="gym_ready",
+        label="Completed",
+        status=ready_status,
+        detail=f"{done_probs}/{prob_count} problems | build: {build_record.status}",
+    )
+
+    steps: list[StepRecord] = [
+        source_step,
+        st_record,
+        vj_record,
+        problems_step,
+        build_record,
+        ready_step,
+    ]
+    edges: list[dict[str, str]] = [
+        {"source": "gym_source", "target": "dump_standings", "kind": "branch"},
+        {"source": "dump_standings", "target": "virtual_json", "kind": "next"},
+        {"source": "gym_source", "target": "completed_problems", "kind": "branch"},
+        {"source": "virtual_json", "target": "build_contest", "kind": "next"},
+        {"source": "completed_problems", "target": "build_contest", "kind": "next"},
+        {"source": "build_contest", "target": "gym_ready", "kind": "next"},
+    ]
+
+    overall = (
+        "running"
+        if any_running
+        else "done"
+        if ready_status == "done"
+        else "failed"
+        if any_failed
+        else "pending"
+    )
+    return ProblemFlowState(
+        index="__overview__",
+        overall_status=overall,
+        current_step_label=contest.title or f"{contest.kind.title()} #{contest.contest_id}",
+        steps=steps,
+        edges=edges,
+    )
+
+
+def format_contest_overview_statement(contest: DetectedContest) -> str:
+    """Format contest/gym summary markdown for the Workbench overview inspector."""
+    lines = [
+        f"# {contest.title or f'{contest.kind.title()} #{contest.contest_id}'}",
+        f"Source: {contest.url}",
+        f"Problems: {len(contest.problems)}",
+        "",
+        "## Problems in Contest",
+    ]
+    for prob in contest.problems:
+        limits = prob.limits_summary() or "-"
+        lines.append(f"- {prob.index}. {prob.name}  ({limits})")
+    return "\n".join(lines)
+
+
+def format_contest_standings_info(
+    contest: DetectedContest,
+    standings_payload: dict[str, Any] | None,
+    contest_dir: Path | None = None,
+) -> str:
+    """Format dumped Codeforces standings / virtual_teams.json preview for Workbench."""
+    header = [
+        f"Contest     : {contest.title or contest.contest_id} ({contest.kind} #{contest.contest_id})",
+        f"Contest Dir : {contest_dir}" if contest_dir else "Contest Dir : (not saved yet)",
+    ]
+    if not standings_payload:
+        header.extend(
+            [
+                "",
+                "Standings not dumped yet.",
+                "Select 'Dump Standings' in the Gym Overview graph and click 'Run This Step Only' or 'Run Full Pipeline'.",
+            ]
+        )
+        return "\n".join(header)
+
+    teams = extract_standings_teams(standings_payload)
+    src = standings_payload.get("source") or "cache"
+    prob_idx = ", ".join(standings_payload.get("problem_indices") or []) or "-"
+    sub_teams = sum(1 for t in teams if isinstance(t, dict) and isinstance(t.get("subs"), list))
+    total_subs = sum(
+        len(t["subs"])
+        for t in teams
+        if isinstance(t, dict) and isinstance(t.get("subs"), list)
+    )
+    lines = [
+        *header,
+        f"Source      : {src}",
+        f"Problems    : {prob_idx}",
+        f"Teams Saved : {len(teams)} (excluded Practice upsolves)",
+        f"Timelines   : {sub_teams} team(s), {total_subs} wrong/AC submission timestamp(s)",
+        f"Fetched At  : {standings_payload.get('fetched_at') or '-'}",
+        "",
+        "Preview (first 20 teams in virtual.json):",
+    ]
+    for idx, team in enumerate(teams[:20], start=1):
+        if isinstance(team.get("subs"), list):
+            subs_list = team["subs"]
+            sub_parts = [
+                f"{s.get('problem')}:{s.get('verdict')}@{s.get('time', 0)}m"
+                for s in subs_list[:10]
+            ]
+            if len(subs_list) > 10:
+                sub_parts.append(f"+{len(subs_list) - 10} more")
+            summary_str = ", ".join(sub_parts)
+        else:
+            solves = team.get("solves") or {}
+            solved_parts = [
+                f"{k}:{'+' if v.get('accepted') else '-'}{v.get('wrong', 0) if not v.get('accepted') else ''}({v.get('time', 0)}m)"
+                for k, v in solves.items()
+            ]
+            summary_str = ", ".join(solved_parts)
+        lines.append(f"  {idx:>2}. {team.get('team', 'Virtual')}  ->  {summary_str}")
+    if len(teams) > 20:
+        lines.append(f"  ... and {len(teams) - 20} more team(s)")
+    return "\n".join(lines)

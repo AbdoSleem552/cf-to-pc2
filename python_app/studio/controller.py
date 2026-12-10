@@ -13,6 +13,7 @@ from typing import Any, Literal
 
 from ai_bridge.backends import list_google_models, test_model_profile
 from ai_bridge.models import ApiKeyEntry, ModelProfile
+from pc2_bridge.cdp import sanitize_cdp_short_name
 from pc2_bridge.models import (
     CUSTOM_PC2_RELEASE_TAG,
     DEFAULT_PC2_DIR_NAME,
@@ -26,6 +27,8 @@ from ..cf import (
     DetectedProblem,
     SolutionDumpConfig,
     SolutionFetcher,
+    extract_standings_teams,
+    load_cached_contest_standings,
 )
 from ..core import (
     CONFIG_PATH,
@@ -66,6 +69,7 @@ from ..services import (
     build_single_step_spec,
     ensure_problem_dir_seeded,
     save_contest_problems_to_db,
+    save_contest_standings_to_db,
 )
 from .runtime import AsyncBridgeRuntime
 
@@ -73,6 +77,7 @@ logger = logging.getLogger("cf_bridge.studio")
 
 StageName = Literal["import", "workbench", "export", "system"]
 SystemSubtab = Literal["models", "credentials", "settings"]
+WorkbenchScope = Literal["overview", "problem"]
 MAX_NOTIFICATION_HISTORY = 50
 
 
@@ -130,7 +135,19 @@ class StudioController:
         self.current_contest: DetectedContest | None = None
         self.selected_indices: set[str] = set()
         self.active_problem_index: str | None = None
+        self.workbench_scope: WorkbenchScope = "overview"
         self.selected_step_key: str = "detect_type"
+        self.selected_overview_key: str = "dump_standings"
+        self.standings_step: StepRecord = StepRecord(
+            key="dump_standings", label="Dump Standings"
+        )
+        self.virtual_json_step: StepRecord = StepRecord(
+            key="virtual_json", label="Virtual JSON (Wrong Times)"
+        )
+        self.build_contest_step: StepRecord = StepRecord(
+            key="build_contest", label="Build Contest"
+        )
+        self.standings_payload: dict[str, Any] | None = None
         self.problem_flows: dict[str, ProblemFlowState] = {}
         self.last_dump_dir: Path | None = None
         self.user_hints: str = ""
@@ -215,6 +232,7 @@ class StudioController:
             save_samples=self.config.save_samples,
             download_attachments=self.config.download_attachments,
             download_images=self.config.download_images,
+            enable_dump_standings=self.config.enable_dump_standings,
             use_cache=self.config.use_cache,
         )
 
@@ -377,10 +395,109 @@ class StudioController:
 
         self.runtime.submit(self.runtime.server.get_page_info(), _ok, _err)
 
+    def _sync_standings_from_disk(self) -> None:
+        contest = self.current_contest
+        if contest is None:
+            self.standings_payload = None
+            self.standings_step = StepRecord(
+                key="dump_standings", label="Dump Standings"
+            )
+            self.virtual_json_step = StepRecord(
+                key="virtual_json", label="Virtual JSON (Wrong Times)"
+            )
+            return
+        contest_dir = self.runtime.dumper.contest_output_dir(contest, self.output_dir)
+        cached = (
+            load_cached_contest_standings(contest_dir)
+            or self.problem_db.load_contest_standings(contest.kind, contest.contest_id)
+        )
+        self.standings_payload = cached
+        if cached is not None:
+            teams = extract_standings_teams(cached)
+            cnt = int(cached.get("team_count") or len(teams))
+            src = str(cached.get("source") or "cache")
+            self.standings_step = StepRecord(
+                key="dump_standings",
+                label="Dump Standings",
+                status="done",
+                detail=f"{cnt} virtual team(s) ({src})",
+                visits=1,
+            )
+            sub_teams = int(
+                cached.get("subs_team_count")
+                or sum(1 for t in teams if isinstance(t, dict) and isinstance(t.get("subs"), list))
+            )
+            total_subs = int(
+                cached.get("subs_count")
+                or sum(
+                    len(t["subs"])
+                    for t in teams
+                    if isinstance(t, dict) and isinstance(t.get("subs"), list)
+                )
+            )
+            wrong_subs = int(
+                cached.get("wrong_subs_count")
+                or sum(
+                    1
+                    for t in teams
+                    if isinstance(t, dict) and isinstance(t.get("subs"), list)
+                    for s in t["subs"]
+                    if isinstance(s, dict) and str(s.get("verdict") or "").upper() != "AC"
+                )
+            )
+            tot_parts = int(cached.get("total_participants") or cnt or sub_teams)
+            if sub_teams > 0:
+                self.virtual_json_step = StepRecord(
+                    key="virtual_json",
+                    label="Virtual JSON (Wrong Times)",
+                    status="done",
+                    detail=f"{sub_teams}/{tot_parts} teams · {total_subs} subs ({wrong_subs} wrong)",
+                    visits=1,
+                )
+            elif not self.config.enable_dump_standings:
+                self.virtual_json_step = StepRecord(
+                    key="virtual_json",
+                    label="Virtual JSON (Wrong Times)",
+                    status="skipped",
+                    detail="Disabled in Preferences",
+                )
+            else:
+                self.virtual_json_step = StepRecord(
+                    key="virtual_json",
+                    label="Virtual JSON (Wrong Times)",
+                    detail=f"0/{tot_parts} teams" if tot_parts > 0 else "Run to fetch wrong/AC timestamps",
+                )
+        elif not self.config.enable_dump_standings:
+            self.standings_step = StepRecord(
+                key="dump_standings",
+                label="Dump Standings",
+                status="skipped",
+                detail="Disabled in Preferences",
+            )
+            self.virtual_json_step = StepRecord(
+                key="virtual_json",
+                label="Virtual JSON (Wrong Times)",
+                status="skipped",
+                detail="Disabled in Preferences",
+            )
+        else:
+            self.standings_step = StepRecord(
+                key="dump_standings", label="Dump Standings"
+            )
+            self.virtual_json_step = StepRecord(
+                key="virtual_json", label="Virtual JSON (Wrong Times)"
+            )
+
     def apply_detected_contest(self, contest: DetectedContest) -> None:
         self.current_contest = contest
         self.selected_indices = {p.index for p in contest.problems}
         self.active_problem_index = contest.problems[0].index if contest.problems else None
+        self.workbench_scope = "overview"
+        self.selected_overview_key = "dump_standings"
+        self.build_contest_step = StepRecord(
+            key="build_contest", label="Build Contest"
+        )
+        self._sync_standings_from_disk()
         self.rebuild_flows()
         self.emit("contest", contest)
 
@@ -418,14 +535,299 @@ class StudioController:
             self.selected_indices.clear()
         self.emit("contest", self.current_contest)
 
+    def open_gym_overview(self) -> None:
+        if not self.current_contest:
+            return
+        self.workbench_scope = "overview"
+        self.set_stage("workbench")
+        self.emit("workbench_scope", "overview")
+
     def open_problem_in_workbench(self, index: str) -> None:
         if not self.current_contest:
             return
         if index not in self.problem_flows:
             return
         self.active_problem_index = index
+        self.workbench_scope = "problem"
         self.set_stage("workbench")
         self.emit("active_problem", index)
+
+    def dump_contest_standings(
+        self, *, force: bool = True, include_subs: bool = False
+    ) -> bool:
+        """Fetch Codeforces standings snapshot (and optionally `subs`) into `virtual_teams.json`."""
+        if self.busy:
+            self.notify("Busy", "Wait for the current task to finish.", level="warn")
+            return False
+        if not self.current_contest:
+            self.notify("No Contest Loaded", "Detect a contest or gym first.", level="warn")
+            return False
+        if not self.runtime.server.is_connected:
+            self.notify(
+                "Extension Not Connected",
+                "Connect the Chrome extension before dumping standings.",
+                level="warn",
+            )
+            return False
+
+        contest = self.current_contest
+        if contest.kind not in {"contest", "gym", "group"}:
+            self.standings_step.status = "skipped"
+            self.standings_step.detail = f"Not applicable for {contest.kind}"
+            self.virtual_json_step.status = "skipped"
+            self.virtual_json_step.detail = f"Not applicable for {contest.kind}"
+            self.emit("standings_updated", self.standings_payload)
+            return False
+
+        self.set_busy(
+            True, f"Dumping standings for {contest.kind} #{contest.contest_id}...", 0.05
+        )
+        self.standings_step.status = "running"
+        self.standings_step.detail = "Fetching Codeforces standings..."
+        self.standings_step.visits += 1
+        self.emit("standings_updated", self.standings_payload)
+
+        def _on_log(msg: str) -> None:
+            self.runtime.enqueue_ui(functools.partial(self.set_busy, True, msg))
+
+        def _on_prog(pct: float, msg: str) -> None:
+            self.runtime.enqueue_ui(functools.partial(self.set_busy, True, msg, pct))
+
+        coro = self.runtime.dumper.dump_standings(
+            contest,
+            self.output_dir,
+            include_subs=include_subs,
+            use_cache=not force,
+            on_log=_on_log,
+            on_progress=_on_prog,
+        )
+
+        def _ok(payload: dict[str, Any]) -> None:
+            self.standings_payload = payload
+            save_contest_standings_to_db(contest, payload, self.problem_db)
+            self._sync_standings_from_disk()
+            cnt = int(
+                payload.get("team_count")
+                or len(extract_standings_teams(payload))
+            )
+            src = str(payload.get("source") or "api")
+            self.standings_step.status = "done"
+            self.standings_step.detail = f"{cnt} virtual team(s) ({src})"
+            self.set_busy(False, f"Dumped {cnt} virtual team(s)", 1.0)
+            self.emit("standings_updated", payload)
+            self.notify(
+                "Standings Dumped",
+                f"Saved {cnt} virtual team(s) into virtual.json ({src}).",
+                level="info",
+            )
+
+        def _err(exc: Exception) -> None:
+            if isinstance(exc, TaskCancelledError):
+                self.standings_step.status = "failed"
+                self.standings_step.detail = "Stopped by user"
+                self.set_busy(False, "Standings dump stopped", 0.0)
+                self.emit("standings_updated", self.standings_payload)
+                return
+            self.standings_step.status = "failed"
+            self.standings_step.detail = str(exc)
+            self.set_busy(False, "Standings dump failed", 0.0)
+            self.emit("standings_updated", self.standings_payload)
+            self.notify("Standings Error", str(exc), level="error")
+
+        self.runtime.submit(coro, _ok, _err)
+        return True
+
+    def dump_virtual_json_details(self, *, force: bool = True) -> bool:
+        """Fetch wrong & accepted submission timestamps into `virtual.json` / `virtual_teams.json`."""
+        if self.busy:
+            self.notify("Busy", "Wait for the current task to finish.", level="warn")
+            return False
+        if not self.current_contest:
+            self.notify("No Contest Loaded", "Detect a contest or gym first.", level="warn")
+            return False
+        if not self.runtime.server.is_connected:
+            self.notify(
+                "Extension Not Connected",
+                "Connect the Chrome extension before fetching submission timelines.",
+                level="warn",
+            )
+            return False
+
+        contest = self.current_contest
+        if contest.kind not in {"contest", "gym", "group"}:
+            self.virtual_json_step.status = "skipped"
+            self.virtual_json_step.detail = f"Not applicable for {contest.kind}"
+            self.emit("standings_updated", self.standings_payload)
+            return False
+
+        self.set_busy(
+            True,
+            f"Fetching wrong & AC times for {contest.kind} #{contest.contest_id}...",
+            0.05,
+        )
+        self.virtual_json_step.status = "running"
+        self.virtual_json_step.detail = "Fetching /api/contest.status..."
+        self.virtual_json_step.visits += 1
+        self.emit("standings_updated", self.standings_payload)
+
+        def _on_log(msg: str) -> None:
+            self.runtime.enqueue_ui(functools.partial(self.set_busy, True, msg))
+
+        def _on_prog(pct: float, msg: str) -> None:
+            self.runtime.enqueue_ui(functools.partial(self.set_busy, True, msg, pct))
+
+        def _on_team_prog(done_cnt: int, total_cnt: int, _team_name: str) -> None:
+            def _update_node() -> None:
+                self.virtual_json_step.detail = f"{done_cnt}/{total_cnt} teams"
+                self.emit("standings_updated", self.standings_payload)
+
+            self.runtime.enqueue_ui(_update_node)
+
+        coro = self.runtime.dumper.dump_standings_details(
+            contest,
+            self.output_dir,
+            use_cache=not force,
+            on_log=_on_log,
+            on_progress=_on_prog,
+            on_team_progress=_on_team_prog,
+        )
+
+        def _ok(payload: dict[str, Any]) -> None:
+            self.standings_payload = payload
+            save_contest_standings_to_db(contest, payload, self.problem_db)
+            self._sync_standings_from_disk()
+            teams = extract_standings_teams(payload)
+            sub_teams = int(
+                payload.get("subs_team_count")
+                or sum(1 for t in teams if isinstance(t, dict) and isinstance(t.get("subs"), list))
+            )
+            tot_parts = int(payload.get("total_participants") or len(teams) or sub_teams)
+            total_subs = int(
+                payload.get("subs_count")
+                or sum(
+                    len(t["subs"])
+                    for t in teams
+                    if isinstance(t, dict) and isinstance(t.get("subs"), list)
+                )
+            )
+            wrong_subs = int(
+                payload.get("wrong_subs_count")
+                or sum(
+                    1
+                    for t in teams
+                    if isinstance(t, dict) and isinstance(t.get("subs"), list)
+                    for s in t["subs"]
+                    if isinstance(s, dict) and str(s.get("verdict") or "").upper() != "AC"
+                )
+            )
+            if self.standings_step.status != "done":
+                self.standings_step.status = "done"
+                self.standings_step.detail = (
+                    f"{len(teams)} virtual team(s) ({payload.get('source') or 'data/standings'})"
+                )
+            self.virtual_json_step.status = "done"
+            self.virtual_json_step.detail = (
+                f"{sub_teams}/{tot_parts} teams · {total_subs} subs ({wrong_subs} wrong)"
+                if tot_parts > 0
+                else "0 eligible teams (Practice excluded)"
+            )
+            self.set_busy(False, f"Virtual JSON ready ({sub_teams}/{tot_parts} teams)", 1.0)
+            self.emit("standings_updated", payload)
+            self.notify(
+                "Virtual JSON Saved",
+                f"Saved {total_subs} submission timestamp(s) ({wrong_subs} wrong) across {sub_teams}/{tot_parts} team(s) into virtual.json.",
+                level="info",
+            )
+
+        def _err(exc: Exception) -> None:
+            if isinstance(exc, TaskCancelledError):
+                self.virtual_json_step.status = "failed"
+                self.virtual_json_step.detail = "Stopped by user"
+                self.set_busy(False, "Virtual JSON stopped", 0.0)
+                self.emit("standings_updated", self.standings_payload)
+                return
+            self.virtual_json_step.status = "failed"
+            self.virtual_json_step.detail = str(exc)
+            self.set_busy(False, "Virtual JSON failed", 0.0)
+            self.emit("standings_updated", self.standings_payload)
+            self.notify("Virtual JSON Error", str(exc), level="error")
+
+        self.runtime.submit(coro, _ok, _err)
+        return True
+
+    def build_active_contest(self, *, create_zip: bool = False) -> bool:
+        """Save done contest problems to DB and build the PC^2 CDP + `Virtual.json` package."""
+        if self.busy:
+            self.notify("Busy", "Wait for the current task to finish.", level="warn")
+            return False
+        contest = self.current_contest
+        if contest is None:
+            self.notify("No Contest Loaded", "Detect a contest or gym first.", level="warn")
+            return False
+
+        saved = save_contest_problems_to_db(
+            contest,
+            self.problem_flows,
+            self.runtime.dumper,
+            self.output_dir,
+            self.problem_db,
+            selected_indices=set(self.selected_indices),
+            active_index=self.active_problem_index,
+            use_selected_only=True,
+            done_only=True,
+        )
+        ready_entries = [entry for entry in saved if entry.pc2_ready]
+        if not ready_entries:
+            self.build_contest_step.status = "failed"
+            self.build_contest_step.detail = "0 Done & PC^2-ready problems"
+            self.emit("standings_updated", self.standings_payload)
+            self.notify(
+                "No Done Problems Ready",
+                "Finish at least one problem pipeline (status Done) before building the contest.",
+                level="warn",
+            )
+            return False
+
+        self.db_selected_order = [entry.id for entry in ready_entries]
+        self.emit("db", None)
+
+        contest_title = contest.title or f"{contest.kind.title()} #{contest.contest_id}"
+        short_fallback = f"{contest.kind}_{contest.contest_id}"
+        short_name = sanitize_cdp_short_name(contest_title, short_fallback)
+        export_dir = self.output_dir.parent / "pc2_contests" / short_name
+
+        self.build_contest_step.status = "running"
+        self.build_contest_step.detail = f"Building {len(ready_entries)} problem(s)..."
+        self.build_contest_step.visits += 1
+        self.emit("standings_updated", self.standings_payload)
+
+        def _on_done(res: dict[str, Any]) -> None:
+            self.build_contest_step.status = "done"
+            self.build_contest_step.detail = (
+                f"{res['problem_count']} prob(s) -> {Path(res['export_dir']).name}"
+            )
+            self.emit("standings_updated", self.standings_payload)
+
+        def _on_fail(exc: Exception) -> None:
+            self.build_contest_step.status = "failed"
+            self.build_contest_step.detail = str(exc)
+            self.emit("standings_updated", self.standings_payload)
+
+        vt_payload: dict[str, Any] | None = (
+            self.standings_payload
+            if self.standings_payload is not None
+            else self.problem_db.load_contest_standings(contest.kind, contest.contest_id)
+        )
+        self.start_build_pc2_contest_export(
+            export_dir,
+            contest_name=contest_title,
+            short_name=short_name,
+            virtual_teams=vt_payload,
+            create_zip=create_zip,
+            on_done=_on_done,
+            on_fail=_on_fail,
+        )
+        return True
 
     def dump_selected_contest(self) -> None:
         if self.busy or not self.current_contest:
@@ -444,12 +846,29 @@ class StudioController:
             return
 
         self.set_busy(True, "Running dump pipeline...", 0.0)
+        contest = self.current_contest
+        if (
+            self.config.enable_dump_standings
+            and contest.kind in {"contest", "gym", "group"}
+        ):
+            self.standings_step.status = "running"
+            self.standings_step.detail = "Fetching Codeforces standings..."
+            self.emit("standings_updated", self.standings_payload)
 
         def _on_progress(msg: str, done: int, total: int) -> None:
             pct = done / max(1, total)
-            self.runtime.enqueue_ui(
-                functools.partial(self.set_busy, True, msg, pct)
-            )
+
+            def _ui_tick() -> None:
+                self.set_busy(True, msg, pct)
+                if "standings" in msg.lower():
+                    self._sync_standings_from_disk()
+                    if self.standings_payload is not None and self.current_contest is not None:
+                        save_contest_standings_to_db(
+                            self.current_contest, self.standings_payload, self.problem_db
+                        )
+                    self.emit("standings_updated", self.standings_payload)
+
+            self.runtime.enqueue_ui(_ui_tick)
 
         def _on_prob_upd(idx: str, flow: ProblemFlowState) -> None:
             snap = flow.copy()
@@ -470,10 +889,18 @@ class StudioController:
 
         def _ok(dump_path: Path) -> None:
             self.last_dump_dir = dump_path
+            self._sync_standings_from_disk()
+            if self.standings_payload is not None and self.current_contest is not None:
+                save_contest_standings_to_db(
+                    self.current_contest, self.standings_payload, self.problem_db
+                )
+            self.emit("standings_updated", self.standings_payload)
             self.set_busy(False, f"Saved to {dump_path}", 1.0)
             self.notify("Dump Complete", f"Saved contest to:\n{dump_path}", level="info")
 
         def _err(exc: Exception) -> None:
+            self._sync_standings_from_disk()
+            self.emit("standings_updated", self.standings_payload)
             self.set_busy(False, f"Dump stopped: {exc}", 0.0)
             self.notify("Dump Error", str(exc), level="error")
 
@@ -482,7 +909,17 @@ class StudioController:
     # ── Stage 2: Workbench (Flow, Steps, AI Chat) ──────────────────────────────
 
     def _apply_flow_snapshot(self, index: str, flow: ProblemFlowState) -> None:
+        prev = self.problem_flows.get(index)
+        prev_status = prev.overall_status if prev is not None else None
         self.problem_flows[index] = flow
+        if (
+            self.build_contest_step.status == "done"
+            and flow.overall_status == "done"
+            and prev_status != "done"
+        ):
+            self.build_contest_step.status = "pending"
+            self.build_contest_step.detail = "New problem done — rebuild contest"
+            self.emit("standings_updated", self.standings_payload)
         self.emit("flow_updated", index)
 
     def ensure_active_problem_seeded(self, index: str) -> tuple[DetectedProblem, ProblemFlowState, Path] | None:
@@ -766,10 +1203,21 @@ class StudioController:
     def clear_problem_cache(self) -> None:
         if self.current_contest is not None:
             clear_contest_step_cache(self.current_contest.contest_id, self.output_dir)
+            cdir = self.runtime.dumper.contest_output_dir(
+                self.current_contest, self.output_dir
+            )
+            (cdir / "standings.json").unlink(missing_ok=True)
+            (cdir / "virtual_teams.json").unlink(missing_ok=True)
+            (cdir / "virtual.json").unlink(missing_ok=True)
         elif self.output_dir.is_dir():
             for cache_file in self.output_dir.rglob("step_cache.json"):
                 cache_file.unlink(missing_ok=True)
+        self.build_contest_step = StepRecord(
+            key="build_contest", label="Build Contest"
+        )
+        self._sync_standings_from_disk()
         self.rebuild_flows()
+        self.emit("standings_updated", self.standings_payload)
         self.notify("Cache Cleared", "Removed saved step caches in output folder.", level="info")
 
     # ── Stage 3: Problem DB & PC² Contest Export ───────────────────────────────

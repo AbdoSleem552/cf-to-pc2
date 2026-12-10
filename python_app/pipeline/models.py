@@ -25,6 +25,7 @@ class DumpOptions:
     save_samples: bool = True
     download_attachments: bool = True
     download_images: bool = True
+    enable_dump_standings: bool = True
     use_cache: bool = True
     max_repair_cycles: int = 2
 

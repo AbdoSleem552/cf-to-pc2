@@ -283,15 +283,7 @@ class ImportView:
         if not contest or not contest.problems:
             self.ctrl.set_stage("workbench")
             return
-        idx = self.ctrl.active_problem_index
-        if not idx or idx not in {p.index for p in contest.problems}:
-            selected = [
-                p.index
-                for p in contest.problems
-                if p.index in self.ctrl.selected_indices
-            ]
-            idx = selected[0] if selected else contest.problems[0].index
-        self.ctrl.open_problem_in_workbench(idx)
+        self.ctrl.open_gym_overview()
 
     def set_grabbed_url(self, url: str) -> None:
         dpg.set_value(self.input_field, url)

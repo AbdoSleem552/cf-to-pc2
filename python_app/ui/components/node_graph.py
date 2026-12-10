@@ -64,6 +64,12 @@ _SHORT_TITLES: dict[str, str] = {
     "download_images": "4. Images",
     "pdf_extract": "5. Extract PDF",
     "detect_type": "6. Detect Type",
+    "gym_source": "Contest Source",
+    "dump_standings": "Dump Standings",
+    "virtual_json": "Virtual JSON",
+    "completed_problems": "Completed Probs",
+    "build_contest": "Build Contest",
+    "gym_ready": "Completed",
     "dump_solutions": "Dump Solutions",
     "generate_tests": "Gen Tests (AI)",
     "run_ac_pc2": "Run AC (PC^2)",
@@ -113,11 +119,13 @@ class WorkflowNodeGraph:
     _CARD_W: float = 146.0
     _CARD_H: float = 60.0
     _PITCH_X: float = 186.0
-    _PITCH_Y: float = 94.0
+    _PITCH_Y: float = 96.0
+    _OVERVIEW_PITCH_Y: float = 104.0
     _ORIGIN_X: float = 28.0
     _ORIGIN_Y: float = 24.0
     _DEFAULT_PAN: tuple[float, float] = (14.0, 14.0)
     _MIN_ZOOM: float = 0.50
+    _OVERVIEW_MIN_ZOOM: float = 0.22
     _MAX_ZOOM: float = 1.50
 
     def __init__(
@@ -130,6 +138,7 @@ class WorkflowNodeGraph:
         on_run_step: Callable[[str], Any] | None = None,
         on_start_from_step: Callable[[str], Any] | None = None,
         on_stop_run: Callable[[], Any] | None = None,
+        on_open_overview_problem: Callable[[str], Any] | None = None,
         can_start_from_step: Callable[[str], bool] | None = None,
         is_busy: Callable[[], bool] | None = None,
         controls_parent: int | str | None = None,
@@ -141,6 +150,7 @@ class WorkflowNodeGraph:
         self._on_run_step = on_run_step
         self._on_start_from_step = on_start_from_step
         self._on_stop_run = on_stop_run
+        self._on_open_overview_problem = on_open_overview_problem
         self._can_start_from_step = can_start_from_step
         self._is_busy = is_busy
         self._flow: ProblemFlowState | None = None
@@ -234,6 +244,14 @@ class WorkflowNodeGraph:
                 with dpg.tooltip(self.zoom_in_btn):
                     dpg.add_text("Zoom In Graph Nodes (Alt+Wheel)")
 
+                self.fit_btn = dpg.add_button(
+                    label="Fit",
+                    callback=self.fit_to_view,
+                )
+                dpg.bind_item_theme(self.fit_btn, themes.subtle_btn)
+                with dpg.tooltip(self.fit_btn):
+                    dpg.add_text("Fit Entire Graph Inside Canvas")
+
                 self.reset_btn = dpg.add_image_button(
                     themes.icons["reset"],
                     width=16,
@@ -268,6 +286,7 @@ class WorkflowNodeGraph:
                 dpg.bind_item_theme(self.canvas_viewport, themes.transparent_child)
                 self.editor = dpg.add_drawlist(width=820, height=max(160, height))
                 self.grid_layer = dpg.add_draw_layer(parent=self.editor)
+                self.swimlanes_layer = dpg.add_draw_layer(parent=self.editor)
                 self.links_layer = dpg.add_draw_layer(parent=self.editor)
 
         # Floating context menu shown when right-clicking / double-clicking any step node
@@ -303,6 +322,14 @@ class WorkflowNodeGraph:
             callback=self._on_menu_start_from_step,
         )
         dpg.bind_item_theme(self.menu_start_from_btn, themes.primary_btn)
+        self.menu_open_prob_btn = dpg.add_button(
+            label="Open Problem View ->",
+            width=215,
+            show=False,
+            parent=self.step_menu,
+            callback=self._on_menu_open_problem,
+        )
+        dpg.bind_item_theme(self.menu_open_prob_btn, themes.secondary_btn)
         self.menu_stop_btn = dpg.add_button(
             label="Stop Active Run",
             width=215,
@@ -364,7 +391,12 @@ class WorkflowNodeGraph:
             if dpg.does_item_exist(btn):
                 dpg.configure_item(btn, width=icon_px, height=icon_px)
         menu_w = max(180, round(215 * self._ui_scale))
-        for mb in (self.menu_run_btn, self.menu_start_from_btn, self.menu_stop_btn):
+        for mb in (
+            self.menu_run_btn,
+            self.menu_start_from_btn,
+            self.menu_open_prob_btn,
+            self.menu_stop_btn,
+        ):
             if dpg.does_item_exist(mb):
                 dpg.configure_item(mb, width=menu_w)
         self._dirty_canvas = True
@@ -416,6 +448,11 @@ class WorkflowNodeGraph:
         if self._flow is not None:
             self.reset_layout()
 
+    def _min_zoom_for_current_flow(self) -> float:
+        if self._flow is not None and self._is_overview_flow(self._flow.steps):
+            return self._OVERVIEW_MIN_ZOOM
+        return self._MIN_ZOOM
+
     def set_graph_zoom(
         self,
         scale: float,
@@ -423,7 +460,9 @@ class WorkflowNodeGraph:
         anchor_screen: tuple[float, float] | None = None,
     ) -> float:
         old_z = self._graph_zoom
-        new_z = round(min(self._MAX_ZOOM, max(self._MIN_ZOOM, float(scale))), 2)
+        new_z = round(
+            min(self._MAX_ZOOM, max(self._min_zoom_for_current_flow(), float(scale))), 2
+        )
         if anchor_screen is None:
             anchor_screen = (
                 self._viewport_size[0] * 0.5,
@@ -458,8 +497,55 @@ class WorkflowNodeGraph:
         self._pan_x, self._pan_y = self._DEFAULT_PAN
         if self._flow is not None:
             self._logical_pos = self._compute_layout(self._flow.steps)
+            if self._is_overview_flow(self._flow.steps):
+                self.fit_to_view()
+                return
+        self._graph_zoom = 1.0
+        if dpg.does_item_exist(self.zoom_pct_btn):
+            dpg.configure_item(self.zoom_pct_btn, label="100%")
         self._dirty_canvas = True
         self._sync_editor_size()
+        self._redraw_canvas()
+
+    def fit_to_view(self) -> None:
+        """Zoom and pan cleanly so every visible node fits inside the graph canvas."""
+        self._sync_editor_size()
+        vw, vh = self._viewport_size
+        if not self._visible_keys or vw < 80.0 or vh < 80.0:
+            self._pan_x, self._pan_y = self._DEFAULT_PAN
+            self._graph_zoom = 1.0
+            if dpg.does_item_exist(self.zoom_pct_btn):
+                dpg.configure_item(self.zoom_pct_btn, label="100%")
+            self._dirty_canvas = True
+            self._redraw_canvas()
+            return
+
+        xs = [self._logical_pos[k][0] for k in self._visible_keys if k in self._logical_pos]
+        ys = [self._logical_pos[k][1] for k in self._visible_keys if k in self._logical_pos]
+        if not xs or not ys:
+            return
+
+        pad = 28.0
+        min_x = min(xs) - 18.0
+        max_x = max(xs) + self._CARD_W + 18.0
+        min_y = min(ys) - 34.0
+        max_y = max(ys) + self._CARD_H + 34.0
+        world_w = max(120.0, max_x - min_x)
+        world_h = max(80.0, max_y - min_y)
+
+        avail_w = max(80.0, vw - pad * 2.0)
+        avail_h = max(60.0, vh - pad * 2.0)
+        raw_zoom = min(avail_w / (world_w * self._ui_scale), avail_h / (world_h * self._ui_scale))
+        new_z = round(
+            min(1.0, max(self._min_zoom_for_current_flow(), raw_zoom)), 2
+        )
+        self._graph_zoom = new_z
+        ez = self._ui_scale * new_z
+        self._pan_x = (vw - world_w * ez) * 0.5 - min_x * ez
+        self._pan_y = (vh - world_h * ez) * 0.5 - min_y * ez
+        if dpg.does_item_exist(self.zoom_pct_btn):
+            dpg.configure_item(self.zoom_pct_btn, label=f"{round(new_z * 100)}%")
+        self._dirty_canvas = True
         self._redraw_canvas()
 
     def _pan_by(self, dx: float, dy: float) -> None:
@@ -562,18 +648,46 @@ class WorkflowNodeGraph:
         """Open the step action context popup for `step_key` near `pos`."""
         self._menu_step_key = step_key
         step = self._step_map.get(step_key)
-        title = step.label if step is not None else _SHORT_TITLES.get(step_key, step_key)
+        base_label = step.label if step is not None else _SHORT_TITLES.get(step_key, step_key)
+        title = f"{base_label} · {step_key}" if base_label != step_key else step_key
         status = step.status.upper() if step is not None else "PENDING"
         col = STATUS_RGBA.get(step.status, PALETTE["muted"]) if step is not None else PALETTE["muted"]
-        dpg.configure_item(self.menu_title_txt, default_value=f"{title}  ({step_key})")
+        dpg.configure_item(self.menu_title_txt, default_value=title)
         dpg.configure_item(self.menu_status_txt, default_value=f"Status: {status}", color=col)
+
+        is_bookend = step_key in {"gym_source", "gym_ready"}
+        busy = bool(self._is_busy()) if self._is_busy is not None else False
         can_start = (
             bool(self._can_start_from_step(step_key))
-            if self._can_start_from_step is not None
-            else True
+            if (self._can_start_from_step is not None and not is_bookend)
+            else (not is_bookend)
         )
-        busy = bool(self._is_busy()) if self._is_busy is not None else False
-        dpg.configure_item(self.menu_start_from_btn, enabled=can_start)
+        run_label = (
+            "Run All Problems"
+            if step_key == "completed_problems"
+            else "Dump Wrong Times"
+            if step_key == "virtual_json"
+            else "Build Contest Now"
+            if step_key == "build_contest"
+            else "Run This Step Only"
+        )
+        start_label = (
+            "Run Contest Pipeline ->"
+            if step_key in {"dump_standings", "virtual_json", "completed_problems", "build_contest"}
+            else "Start Pipeline From Here ->"
+        )
+        dpg.configure_item(
+            self.menu_run_btn,
+            label=run_label,
+            enabled=(not is_bookend) and (not busy),
+        )
+        dpg.configure_item(
+            self.menu_start_from_btn,
+            label=start_label,
+            enabled=can_start and not busy,
+        )
+        dpg.configure_item(self.menu_open_prob_btn, show=False)
+
         dpg.configure_item(self.menu_stop_btn, show=busy)
         if pos is not None:
             dpg.set_item_pos(
@@ -585,6 +699,11 @@ class WorkflowNodeGraph:
         dpg.configure_item(self.step_menu, show=False)
         if self._on_run_step is not None:
             self._on_run_step(self._menu_step_key)
+
+    def _on_menu_open_problem(self) -> None:
+        dpg.configure_item(self.step_menu, show=False)
+        if self._menu_step_key.startswith("prob:") and self._on_open_overview_problem is not None:
+            self._on_open_overview_problem(self._menu_step_key.split(":", 1)[1])
 
     def _on_menu_start_from_step(self) -> None:
         dpg.configure_item(self.step_menu, show=False)
@@ -730,6 +849,8 @@ class WorkflowNodeGraph:
                 dpg.delete_item(node_layer)
         if dpg.does_item_exist(self.links_layer):
             dpg.delete_item(self.links_layer, children_only=True)
+        if dpg.does_item_exist(self.swimlanes_layer):
+            dpg.delete_item(self.swimlanes_layer, children_only=True)
         if dpg.does_item_exist(self.grid_layer):
             dpg.delete_item(self.grid_layer, children_only=True)
         self._link_ids.clear()
@@ -750,8 +871,14 @@ class WorkflowNodeGraph:
                         return b_name
         return "standard"
 
+    @staticmethod
+    def _is_overview_flow(steps: list[StepRecord]) -> bool:
+        return any(s.key == "gym_source" for s in steps)
+
     def _compute_visible_keys(self, steps: list[StepRecord], branch: str) -> set[str]:
         all_keys = {s.key for s in steps}
+        if "gym_source" in all_keys:
+            return all_keys
         if not self._active_only:
             return all_keys
         wanted = set(_TRUNK_KEYS) | set(_LANE_KEYS.get(branch, _LANE_KEYS["standard"])) | {"finish"}
@@ -760,51 +887,107 @@ class WorkflowNodeGraph:
                 wanted.add(st.key)
         return all_keys & wanted
 
+    def _compute_overview_layout(self, steps: list[StepRecord]) -> dict[str, tuple[float, float]]:
+        pos: dict[str, tuple[float, float]] = {}
+        col_gap = self._PITCH_X + 24.0
+        row_gap = self._OVERVIEW_PITCH_Y + 12.0
+        top_y = self._ORIGIN_Y + 26.0
+        bot_y = top_y + row_gap
+        mid_y = (top_y + bot_y) * 0.5
+
+        pos["gym_source"] = (self._ORIGIN_X, mid_y)
+        pos["dump_standings"] = (self._ORIGIN_X + col_gap, top_y)
+        pos["completed_problems"] = (self._ORIGIN_X + col_gap, bot_y)
+        pos["virtual_json"] = (self._ORIGIN_X + col_gap * 2.0, top_y)
+        pos["build_contest"] = (self._ORIGIN_X + col_gap * 3.0, mid_y)
+        pos["gym_ready"] = (self._ORIGIN_X + col_gap * 4.0, mid_y)
+
+        extra_y = bot_y + row_gap
+        extra_idx = 0
+        for st in steps:
+            if st.key not in pos:
+                pos[st.key] = (
+                    self._ORIGIN_X + (extra_idx % 5) * col_gap,
+                    extra_y + (extra_idx // 5) * row_gap,
+                )
+                extra_idx += 1
+        return pos
+
     def _compute_layout(self, steps: list[StepRecord]) -> dict[str, tuple[float, float]]:
+        if self._is_overview_flow(steps):
+            return self._compute_overview_layout(steps)
+
         pos: dict[str, tuple[float, float]] = {}
         visible = self._visible_keys or {s.key for s in steps}
-        row_y = self._ORIGIN_Y
 
-        lane_rows: list[tuple[str, ...]] = [
-            _TRUNK_KEYS,
-            _LANE_KEYS["standard"],
+        trunk_seq = [
+            k
+            for k in (
+                "fetch_statement",
+                "save_files",
+                "save_samples",
+                "download_images",
+                "pdf_extract",
+                "detect_type",
+                "dump_solutions",
+            )
+            if k in visible
+        ]
+
+        branch_defs: list[tuple[str, ...]] = [
+            tuple(k for k in _LANE_KEYS["standard"] if k != "dump_solutions"),
             tuple(k for k in _LANE_KEYS["custom_checker"] if k != "dump_solutions"),
             tuple(k for k in _LANE_KEYS["interactive"] if k != "dump_solutions"),
             tuple(k for k in _LANE_KEYS["communication"] if k != "dump_solutions"),
             tuple(k for k in _LANE_KEYS["output_only"] if k != "dump_solutions"),
         ]
-        max_x = self._ORIGIN_X
-        branch_row_y = self._ORIGIN_Y + self._PITCH_Y
-        for row_idx, row_keys in enumerate(lane_rows):
-            row_vis = [k for k in row_keys if k in visible]
-            if not row_vis:
-                continue
-            if row_idx > 0 and row_y < branch_row_y + self._PITCH_Y:
-                branch_row_y = row_y
-            for idx, key in enumerate(row_vis):
-                x = self._ORIGIN_X + idx * self._PITCH_X
-                pos[key] = (x, row_y)
-                max_x = max(max_x, x)
-            row_y += self._PITCH_Y
+        active_lanes = [
+            [k for k in lane if k in visible]
+            for lane in branch_defs
+            if any(k in visible for k in lane)
+        ]
 
-        hidden = [s.key for s in steps if s.key not in visible]
-        for h_idx, h_key in enumerate(hidden):
-            pos[h_key] = (
-                self._ORIGIN_X + (h_idx % 6) * self._PITCH_X,
-                row_y + 44.0,
-            )
+        start_branch_col = len(trunk_seq)
+        max_lane_len = max((len(lane) for lane in active_lanes), default=0)
 
+        if len(active_lanes) <= 1:
+            row_y = self._ORIGIN_Y + 18.0
+            for idx, trunk_key in enumerate(trunk_seq):
+                pos[trunk_key] = (self._ORIGIN_X + idx * self._PITCH_X, row_y)
+            if active_lanes:
+                for l_idx, lane_key in enumerate(active_lanes[0]):
+                    pos[lane_key] = (
+                        self._ORIGIN_X + (start_branch_col + l_idx) * self._PITCH_X,
+                        row_y,
+                    )
+            fin_col = start_branch_col + max_lane_len
+            if "finish" in visible:
+                pos["finish"] = (self._ORIGIN_X + fin_col * self._PITCH_X, row_y)
+        else:
+            top_y = self._ORIGIN_Y + 22.0
+            for l_row, lane in enumerate(active_lanes):
+                ly = top_y + l_row * self._PITCH_Y
+                for l_col, lane_key in enumerate(lane):
+                    pos[lane_key] = (
+                        self._ORIGIN_X + (start_branch_col + l_col) * self._PITCH_X,
+                        ly,
+                    )
+            mid_y = top_y + (len(active_lanes) - 1) * self._PITCH_Y * 0.5
+            for idx, trunk_key in enumerate(trunk_seq):
+                pos[trunk_key] = (self._ORIGIN_X + idx * self._PITCH_X, mid_y)
+            if "finish" in visible:
+                fin_col = start_branch_col + max_lane_len
+                pos["finish"] = (self._ORIGIN_X + fin_col * self._PITCH_X, mid_y)
+
+        extra_y = self._ORIGIN_Y + max(1, len(active_lanes)) * self._PITCH_Y + 24.0
+        extra_idx = 0
         for step in steps:
             if step.key not in pos:
-                if step.key == "finish":
-                    fin_y = (
-                        branch_row_y
-                        if self._active_only
-                        else (self._ORIGIN_Y + self._PITCH_Y)
-                    )
-                    pos["finish"] = (max_x + self._PITCH_X, fin_y)
-                else:
-                    pos[step.key] = (self._ORIGIN_X, row_y)
+                pos[step.key] = (
+                    self._ORIGIN_X + (extra_idx % 6) * self._PITCH_X,
+                    extra_y + (extra_idx // 6) * self._PITCH_Y,
+                )
+                extra_idx += 1
         return pos
 
     @staticmethod
@@ -856,6 +1039,120 @@ class WorkflowNodeGraph:
                 dpg.draw_line([0.0, y], [vw, y], color=col, thickness=1.0, parent=self.grid_layer)
             iy += 1
 
+    def _redraw_swimlanes(self) -> None:
+        if not dpg.does_item_exist(self.swimlanes_layer):
+            return
+        dpg.delete_item(self.swimlanes_layer, children_only=True)
+        if not self._visible_keys:
+            return
+
+        z = self._effective_zoom
+        cw = self._CARD_W * z
+        ch = self._CARD_H * z
+
+        def _draw_lane_band(
+            label: str,
+            keys: list[str],
+            *,
+            accent: tuple[int, int, int, int],
+            fill: tuple[int, int, int, int],
+        ) -> None:
+            pts = [self.get_node_pos(k) for k in keys if k in self._visible_keys]
+            if not pts:
+                return
+            x0 = min(p[0] for p in pts) - 14.0 * z
+            x1 = max(p[0] for p in pts) + cw + 14.0 * z
+            y0 = min(p[1] for p in pts) - 22.0 * z
+            y1 = max(p[1] for p in pts) + ch + 14.0 * z
+            dpg.draw_rectangle(
+                [x0, y0],
+                [x1, y1],
+                color=(accent[0], accent[1], accent[2], 70),
+                fill=fill,
+                rounding=8.0 * z,
+                thickness=1.0,
+                parent=self.swimlanes_layer,
+            )
+            dpg.draw_rectangle(
+                [x0, y0],
+                [x0 + 4.0 * z, y1],
+                color=(0, 0, 0, 0),
+                fill=accent,
+                rounding=4.0 * z,
+                parent=self.swimlanes_layer,
+            )
+            lbl_px, lbl_font = self._pick_crisp_font(max(10.0, 12.0 * z))
+            tid = dpg.draw_text(
+                [round(x0 + 10.0 * z), round(y0 + 4.0 * z)],
+                label,
+                color=accent,
+                size=lbl_px,
+                parent=self.swimlanes_layer,
+            )
+            if lbl_font is not None:
+                with contextlib.suppress(Exception):
+                    dpg.bind_item_font(tid, lbl_font)
+
+        if "gym_source" in self._visible_keys:
+            standings_keys: list[str] = [
+                k for k in ("dump_standings", "virtual_json") if k in self._visible_keys
+            ]
+            if standings_keys:
+                _draw_lane_band(
+                    "STANDINGS · TEAMS & WRONG TIMES",
+                    standings_keys,
+                    accent=PALETTE["teal"],
+                    fill=(20, 32, 30, 110),
+                )
+            if "completed_problems" in self._visible_keys:
+                cp_step = self._step_map.get("completed_problems")
+                cp_status = cp_step.status if cp_step is not None else "pending"
+                cp_accent = (
+                    PALETTE["error"]
+                    if cp_status == "failed"
+                    else PALETTE["accent"]
+                    if cp_status == "running"
+                    else PALETTE["success"]
+                    if cp_status == "done"
+                    else (170, 166, 152, 220)
+                )
+                _draw_lane_band(
+                    "PROBLEMS",
+                    ["completed_problems"],
+                    accent=cp_accent,
+                    fill=(26, 26, 23, 125),
+                )
+            if "build_contest" in self._visible_keys:
+                bc_step = self._step_map.get("build_contest")
+                bc_status = bc_step.status if bc_step is not None else "pending"
+                bc_accent = (
+                    PALETTE["error"]
+                    if bc_status == "failed"
+                    else PALETTE["accent"]
+                    if bc_status == "running"
+                    else PALETTE["success"]
+                    if bc_status == "done"
+                    else PALETTE["blue"]
+                )
+                _draw_lane_band(
+                    "EXPORT",
+                    ["build_contest"],
+                    accent=bc_accent,
+                    fill=(22, 26, 32, 115),
+                )
+        elif not self._active_only:
+            lane_specs = (
+                ("STANDARD VERIFY", _LANE_KEYS["standard"], PALETTE["blue"]),
+                ("CUSTOM CHECKER", _LANE_KEYS["custom_checker"], PALETTE["accent"]),
+                ("INTERACTIVE", _LANE_KEYS["interactive"], PALETTE["teal"]),
+                ("COMMUNICATION", _LANE_KEYS["communication"], PALETTE["warn"]),
+                ("OUTPUT-ONLY", _LANE_KEYS["output_only"], PALETTE["muted"]),
+            )
+            for lbl, raw_keys, accent in lane_specs:
+                lkeys = [k for k in raw_keys if k != "dump_solutions" and k in self._visible_keys]
+                if lkeys:
+                    _draw_lane_band(lbl, lkeys, accent=accent, fill=(24, 24, 21, 110))
+
     def _redraw_links(self) -> None:
         if not dpg.does_item_exist(self.links_layer):
             return
@@ -864,8 +1161,8 @@ class WorkflowNodeGraph:
         z = self._effective_zoom
         cw = self._CARD_W * z
         ch = self._CARD_H * z
-        thick = max(1.2, 2.1 * z)
-        arrow_len = max(4.5, 6.5 * z)
+        thick = max(1.1, 2.0 * z)
+        arrow_len = max(4.2, 6.2 * z)
 
         for src, dst, kind in self._visible_edges:
             if src not in self._visible_keys or dst not in self._visible_keys:
@@ -882,11 +1179,22 @@ class WorkflowNodeGraph:
                 else (126, 122, 112, 210)
             )
             dx = p_end[0] - p_start[0]
+            dy = p_end[1] - p_start[1]
             if kind == "cycle" or dx < -18.0 * z:
-                # Route repair feedback loops cleanly under intermediate nodes
-                arc_h = max(36.0, 52.0 * z)
-                c1 = [p_start[0] + max(28.0 * z, abs(dx) * 0.15), max(p_start[1], p_end[1]) + arc_h]
-                c2 = [p_end[0] - max(28.0 * z, abs(dx) * 0.15), max(p_start[1], p_end[1]) + arc_h]
+                arc_h = max(28.0, 38.0 * z)
+                c1 = [p_start[0] + max(24.0 * z, abs(dx) * 0.14), max(p_start[1], p_end[1]) + arc_h]
+                c2 = [p_end[0] - max(24.0 * z, abs(dx) * 0.14), max(p_start[1], p_end[1]) + arc_h]
+            elif src == "dump_standings" and dst == "gym_ready" and dx > self._PITCH_X * 1.5 * z:
+                arch_y = p_start[1] - max(38.0, 56.0 * z)
+                c1 = [p_start[0] + dx * 0.28, arch_y]
+                c2 = [p_end[0] - dx * 0.28, arch_y]
+            elif abs(dy) > 12.0 * z and dx > self._PITCH_X * z:
+                if src in {"gym_source", "dump_solutions"}:
+                    c1 = [p_start[0] + min(dx * 0.4, 52.0 * z), p_start[1] + dy * 0.85]
+                    c2 = [p_end[0] - 40.0 * z, p_end[1]]
+                else:
+                    c1 = [p_start[0] + 40.0 * z, p_start[1]]
+                    c2 = [p_end[0] - min(dx * 0.4, 52.0 * z), p_end[1] - dy * 0.85]
             else:
                 handle = max(24.0 * z, abs(dx) * 0.45)
                 c1 = [p_start[0] + handle, p_start[1]]
@@ -1040,7 +1348,11 @@ class WorkflowNodeGraph:
             parent=layer_id,
         )
         st_text = _STATUS_LABEL.get(step.status, step.status.title())
-        if step.visits > 1:
+        if step.key in {"completed_problems", "virtual_json"} and step.detail:
+            frac = step.detail.split(",", 1)[0].split()[0]
+            if "/" in frac:
+                st_text = f"{frac} · {st_text}"
+        elif step.visits > 1:
             st_text = f"{st_text} x{step.visits}"
         st_tid = dpg.draw_text(
             [round(sx_i + pad_x + dot_r * 2.5 + 4.0 * z), round(row_mid_y - sub_target_px * 0.52)],
@@ -1061,6 +1373,7 @@ class WorkflowNodeGraph:
         vw = max(bounds_w, self._viewport_size[0])
         vh = max(bounds_h, self._viewport_size[1])
         self._redraw_grid(vw, vh)
+        self._redraw_swimlanes()
         self._redraw_links()
         for key in self._rendered_keys:
             step = self._step_map.get(key)
@@ -1078,14 +1391,19 @@ class WorkflowNodeGraph:
         if selected_key:
             self._selected_key = selected_key
 
-        self._active_branch = self._resolve_branch(flow)
+        is_overview = self._is_overview_flow(flow.steps)
+        if dpg.does_item_exist(self.focus_btn):
+            dpg.configure_item(self.focus_btn, show=not is_overview)
+
+        self._active_branch = "overview" if is_overview else self._resolve_branch(flow)
         new_visible = self._compute_visible_keys(flow.steps, self._active_branch)
         vis_changed = new_visible != self._visible_keys
         self._visible_keys = new_visible
         self._step_map = {s.key: s for s in flow.steps}
 
         keys = tuple(s.key for s in flow.steps)
-        if keys != self._rendered_keys:
+        keys_changed = keys != self._rendered_keys
+        if keys_changed:
             self._clear_editor()
             self._pan_x, self._pan_y = self._DEFAULT_PAN
             positions = self._compute_layout(flow.steps)
@@ -1133,6 +1451,13 @@ class WorkflowNodeGraph:
             default_value=summary_str,
             color=PALETTE["warn"] if flow.cycle_count else PALETTE["muted"],
         )
+        if keys_changed:
+            if is_overview:
+                self.fit_to_view()
+                return
+            self._graph_zoom = 1.0
+            if dpg.does_item_exist(self.zoom_pct_btn):
+                dpg.configure_item(self.zoom_pct_btn, label="100%")
         self._dirty_canvas = True
         self._sync_editor_size()
         self._redraw_canvas()

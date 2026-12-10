@@ -15,7 +15,14 @@ from pc2_bridge.cdp import (
     sanitize_cdp_short_name,
 )
 
-from ..cf import ParsedTarget, parse_contest_input, sanitize_filename
+from ..cf import (
+    ParsedTarget,
+    extract_standings_teams,
+    load_cached_contest_standings,
+    parse_contest_input,
+    remap_virtual_teams_for_slots,
+    sanitize_filename,
+)
 from ..verifier.specs import parse_epsilon, parse_time_limit_seconds
 
 if TYPE_CHECKING:
@@ -358,6 +365,64 @@ class ProblemDatabase:
         self.db_dir = db_dir
 
     @property
+    def standings_dir(self) -> Path:
+        return self.db_dir / "_standings"
+
+    @staticmethod
+    def _standings_filename(kind: str, contest_id: int) -> str:
+        clean_kind = sanitize_filename(kind or "contest", "contest").lower()
+        return f"{clean_kind}_{int(contest_id)}.json"
+
+    def save_contest_standings(
+        self, kind: str, contest_id: int, payload: dict[str, Any]
+    ) -> Path:
+        """Persist Codeforces standings snapshot so contest exports auto-populate virtual_teams.json."""
+        self.standings_dir.mkdir(parents=True, exist_ok=True)
+        target = self.standings_dir / self._standings_filename(kind, contest_id)
+        target.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        return target
+
+    def load_contest_standings(
+        self, kind: str, contest_id: int
+    ) -> dict[str, Any] | None:
+        target = self.standings_dir / self._standings_filename(kind, contest_id)
+        if not target.is_file():
+            return None
+        try:
+            data = json.loads(target.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except (OSError, json.JSONDecodeError):
+            return None
+
+    def resolve_virtual_teams_for_entries(
+        self,
+        slotted_entries: list[tuple[str, ProblemDBEntry]],
+    ) -> dict[str, Any] | None:
+        """Remap saved Codeforces contest standings to exported PC^2 slot letters (`A`, `B`, ...)."""
+        by_contest: dict[tuple[str, int], dict[str, str]] = {}
+        for slot_letter, entry in slotted_entries:
+            if entry.contest_id is None or not entry.problem_index.strip():
+                continue
+            key = (entry.kind or "contest", int(entry.contest_id))
+            by_contest.setdefault(key, {})[entry.problem_index.strip().upper()] = slot_letter
+
+        merged: list[dict[str, Any]] = []
+        for (kind, cid), index_map in by_contest.items():
+            cached = self.load_contest_standings(kind, cid)
+            if not cached:
+                continue
+            teams = extract_standings_teams(cached)
+            if teams:
+                merged.extend(remap_virtual_teams_for_slots(teams, index_map))
+
+        if not merged:
+            return None
+        return {"teams": merged}
+
+    @property
     def index_path(self) -> Path:
         return self.db_dir / _DB_INDEX_FILENAME
 
@@ -481,6 +546,8 @@ class ProblemDatabase:
         for contest_dir in sorted(dumps_root.iterdir()):
             if not contest_dir.is_dir():
                 continue
+            cached_st = load_cached_contest_standings(contest_dir)
+            saved_st = False
             for prob_dir in sorted(contest_dir.iterdir()):
                 if not prob_dir.is_dir():
                     continue
@@ -489,7 +556,17 @@ class ProblemDatabase:
                 ).is_dir()
                 if not has_core:
                     continue
-                imported.append(self.add_from_problem_dir(prob_dir))
+                entry = self.add_from_problem_dir(prob_dir)
+                imported.append(entry)
+                if (
+                    cached_st is not None
+                    and not saved_st
+                    and entry.contest_id is not None
+                ):
+                    self.save_contest_standings(
+                        entry.kind or "contest", entry.contest_id, cached_st
+                    )
+                    saved_st = True
         return imported
 
     def remove_entry(self, entry_id: str, *, delete_files: bool = True) -> bool:
@@ -534,6 +611,7 @@ class ProblemDatabase:
         _emit(0.02, f"Checking {len(entry_ids)} selected problem(s)...")
         entries_map = self._load_entries_map()
         specs: list[ContestProblemSpec] = []
+        slotted_entries: list[tuple[str, ProblemDBEntry]] = []
         total = len(entry_ids)
         for idx, eid in enumerate(entry_ids):
             entry = entries_map.get(eid)
@@ -561,6 +639,13 @@ class ProblemDatabase:
                 else f"P{idx + 1}"
             )
             specs.append(fresh.to_contest_problem_spec(self.db_dir, letter))
+            slotted_entries.append((letter, fresh))
+
+        resolved_virtual_teams = virtual_teams
+        if include_standings and resolved_virtual_teams is None:
+            auto_vt = self.resolve_virtual_teams_for_entries(slotted_entries)
+            if auto_vt is not None:
+                resolved_virtual_teams = auto_vt
 
         return build_multi_problem_cdp(
             export_dir,
@@ -575,7 +660,7 @@ class ProblemDatabase:
             running=running,
             include_submissions=include_submissions,
             include_standings=include_standings,
-            virtual_teams=virtual_teams,
+            virtual_teams=resolved_virtual_teams,
             create_zip=create_zip,
             on_progress=lambda p, m: _emit(0.12 + 0.88 * p, m),
         )

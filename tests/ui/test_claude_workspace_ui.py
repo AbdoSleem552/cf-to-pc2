@@ -1198,3 +1198,275 @@ def test_separated_credentials_tab_multi_keys_and_model_form_visibility(
     finally:
         app.close()
         gc.collect()
+
+
+def test_workbench_global_gym_overview_dump_standings_and_drill_down(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import dearpygui.dearpygui as dpg
+
+    from python_app.ui import DearPyGuiStudioApp
+
+    def _fire(item_id: int | str, app_data: object = None) -> None:
+        cb = dpg.get_item_callback(item_id)
+        ud = dpg.get_item_user_data(item_id)
+        dpg.run_callbacks([[cb, item_id, app_data, ud]])
+
+    app = DearPyGuiStudioApp(
+        host="127.0.0.1",
+        port=0,
+        default_output_dir=tmp_path,
+        config_path=tmp_path / "config.json",
+        headless=True,
+    )
+    try:
+        wb = app.workbench_view
+        contest = DetectedContest(
+            contest_id=104857,
+            kind="gym",
+            title="ACPC Regional Gym",
+            url="https://codeforces.com/gym/104857",
+            base_path="/gym/104857",
+            problems=[
+                DetectedProblem(
+                    index="A",
+                    name="Alpha",
+                    url="https://codeforces.com/gym/104857/problem/A",
+                    statement_text="Alpha body",
+                ),
+                DetectedProblem(
+                    index="B",
+                    name="Beta",
+                    url="https://codeforces.com/gym/104857/problem/B",
+                    statement_text="Beta body",
+                ),
+            ],
+        )
+        app.ctrl.apply_detected_contest(contest)
+        app.ctrl.open_gym_overview()
+
+        assert app.ctrl.active_stage == "workbench"
+        assert app.ctrl.workbench_scope == "overview"
+        assert wb.overview_btn is not None
+        assert "Gym Overview" in str(dpg.get_item_configuration(wb.overview_btn)["label"])
+
+        # Contest-only Overview Graph shows only contest nodes:
+        # gym_source -> dump_standings -> virtual_json + completed_problems -> build_contest -> gym_ready
+        nodes = wb.graph.node_map()
+        assert set(nodes) == {
+            "gym_source",
+            "dump_standings",
+            "virtual_json",
+            "completed_problems",
+            "build_contest",
+            "gym_ready",
+        }
+
+        # Verify logical left-to-right columns & non-overlapping vertical separation
+        assert wb.graph.get_node_pos("gym_source")[0] < wb.graph.get_node_pos("dump_standings")[0]
+        assert wb.graph.get_node_pos("dump_standings")[0] < wb.graph.get_node_pos("virtual_json")[0]
+        assert wb.graph.get_node_pos("virtual_json")[0] < wb.graph.get_node_pos("build_contest")[0]
+        assert wb.graph.get_node_pos("build_contest")[0] < wb.graph.get_node_pos("gym_ready")[0]
+        assert (
+            abs(
+                wb.graph.get_node_pos("dump_standings")[0]
+                - wb.graph.get_node_pos("completed_problems")[0]
+            )
+            < 1.0
+        )
+        assert (
+            wb.graph.get_node_pos("dump_standings")[1]
+            < wb.graph.get_node_pos("completed_problems")[1]
+        )
+
+        ov_initial = wb.graph._flow
+        assert ov_initial is not None
+        step_by_k = {s.key: s for s in ov_initial.steps}
+        assert step_by_k["completed_problems"].label == "Completed Problems (0/2)"
+        assert step_by_k["completed_problems"].detail == "0/2 completed"
+        assert step_by_k["build_contest"].label == "Build Contest"
+        assert step_by_k["gym_ready"].label == "Completed"
+        assert dpg.get_value(wb.progress_bar) == pytest.approx(0.0)
+
+        # Step 1: Dump Standings -> Step 2: Virtual JSON (with wrong+AC submission timestamps & progress bar)
+        async def _fake_dump_standings(*_args: object, **kwargs: object) -> dict[str, Any]:
+            on_prog = kwargs.get("on_progress")
+            if callable(on_prog):
+                on_prog(0.5, "Fetching standings snapshot...")
+            return {
+                "contest_id": 104857,
+                "kind": "gym",
+                "source": "api",
+                "team_count": 3,
+                "problem_indices": ["A", "B"],
+                "teams": [
+                    {
+                        "team": "Cairo Hawks",
+                        "solves": {"A": {"accepted": True, "time": 10, "wrong": 1}},
+                    }
+                ],
+            }
+
+        async def _fake_dump_standings_details(*_args: object, **kwargs: object) -> dict[str, Any]:
+            on_prog = kwargs.get("on_progress")
+            on_tp = kwargs.get("on_team_progress")
+            if callable(on_tp):
+                on_tp(1, 3, "Cairo Hawks")
+                on_tp(3, 3, "Gamma")
+            if callable(on_prog):
+                on_prog(0.45, "Virtual JSON: 1/3 teams (Cairo Hawks)")
+                on_prog(1.0, "Virtual JSON: 3/3 teams")
+            return {
+                "contest_id": 104857,
+                "kind": "gym",
+                "source": "data/standings",
+                "team_count": 3,
+                "total_participants": 3,
+                "subs_team_count": 1,
+                "subs_count": 2,
+                "wrong_subs_count": 1,
+                "problem_indices": ["A", "B"],
+                "teams": [
+                    {
+                        "team": "Cairo Hawks",
+                        "subs": [
+                            {"problem": "A", "time": 4, "verdict": "WA"},
+                            {"problem": "A", "time": 10, "verdict": "AC"},
+                        ],
+                    }
+                ],
+            }
+
+        app.ctrl.extension_connected = True
+        monkeypatch.setattr(
+            type(app.ctrl.runtime.server),
+            "is_connected",
+            property(lambda _self: True),
+        )
+        monkeypatch.setattr(app.ctrl.runtime.dumper, "dump_standings", _fake_dump_standings)
+        monkeypatch.setattr(
+            app.ctrl.runtime.dumper,
+            "dump_standings_details",
+            _fake_dump_standings_details,
+        )
+
+        wb._run_step("dump_standings")
+        deadline = time.monotonic() + 5.0
+        while app.ctrl.busy and time.monotonic() < deadline:
+            app.pump()
+            time.sleep(0.01)
+        app.pump()
+
+        assert app.ctrl.standings_step.status == "done"
+        assert app.ctrl.virtual_json_step.status == "pending"
+        assert dpg.get_value(wb.progress_bar) == pytest.approx(0.20)
+
+        wb._run_step("virtual_json")
+        deadline = time.monotonic() + 5.0
+        while app.ctrl.busy and time.monotonic() < deadline:
+            app.pump()
+            time.sleep(0.01)
+        app.pump()
+
+        assert app.ctrl.virtual_json_step.status == "done"
+        assert "1/3 teams" in app.ctrl.virtual_json_step.detail
+        assert "1 wrong" in app.ctrl.virtual_json_step.detail
+        assert "Cairo Hawks" in str(dpg.get_value(wb.samples_input))
+        assert "A:WA@4m" in str(dpg.get_value(wb.samples_input))
+        assert dpg.get_value(wb.progress_bar) == pytest.approx(0.40)
+
+        # Completed Problems tracks x/total and Workbench progress bar advances cleanly
+        cdir = app.ctrl.runtime.dumper.contest_output_dir(contest, app.ctrl.output_dir)
+        for idx in ("A", "B"):
+            pdir = cdir / idx
+            (pdir / "inputs").mkdir(parents=True, exist_ok=True)
+            (pdir / "inputs" / "1.in").write_text("1\n", encoding="utf-8")
+            (pdir / "inputs" / "1.ans").write_text("1\n", encoding="utf-8")
+            (pdir / "problem_type.json").write_text(
+                json.dumps({"problem_type": "standard"}), encoding="utf-8"
+            )
+            app.ctrl.problem_flows[idx].output_dir = pdir
+
+        app.ctrl.problem_flows["A"].overall_status = "done"
+        wb.refresh(force=True)
+        assert wb.graph._flow is not None
+        mid_steps = {s.key: s for s in wb.graph._flow.steps}
+        assert mid_steps["completed_problems"].label == "Completed Problems (1/2)"
+        assert mid_steps["completed_problems"].status == "pending"
+        assert mid_steps["gym_ready"].status == "pending"
+        assert dpg.get_value(wb.progress_bar) == pytest.approx(0.60)
+
+        # Building while only A is Done (even though B has files on disk) exports ONLY A and data/xsl/Virtual.json
+        wb._run_step("build_contest")
+        deadline = time.monotonic() + 8.0
+        while app.ctrl.busy and time.monotonic() < deadline:
+            app.pump()
+            time.sleep(0.01)
+        app.pump()
+        assert app.ctrl.build_contest_step.status == "done"
+        assert app.ctrl.db_selected_order == ["cf_gym_104857_A"]
+        assert app.ctrl.last_export_root is not None
+        assert (app.ctrl.last_export_root / "data" / "xsl" / "Virtual.json").is_file()
+        assert not (app.ctrl.last_export_root / "data" / "xsl" / "virtual_teams.json").exists()
+
+        flow_b = app.ctrl.problem_flows["B"].copy()
+        flow_b.overall_status = "done"
+        app.ctrl._apply_flow_snapshot("B", flow_b)
+        wb.refresh(force=True)
+        assert wb.graph._flow is not None
+        done_steps = {s.key: s for s in wb.graph._flow.steps}
+        assert done_steps["completed_problems"].label == "Completed Problems (2/2)"
+        assert done_steps["completed_problems"].status == "done"
+        assert done_steps["gym_ready"].status == "pending"
+        assert dpg.get_value(wb.progress_bar) == pytest.approx(0.80)
+
+        # Building after both A and B are Done exports both problems -> 100% Completed
+        wb._run_step("build_contest")
+        deadline = time.monotonic() + 8.0
+        while app.ctrl.busy and time.monotonic() < deadline:
+            app.pump()
+            time.sleep(0.01)
+        app.pump()
+
+        assert app.ctrl.build_contest_step.status == "done"
+        assert app.ctrl.db_selected_order == ["cf_gym_104857_A", "cf_gym_104857_B"]
+        assert app.ctrl.last_export_root is not None
+        assert (app.ctrl.last_export_root / "data" / "xsl" / "Virtual.json").is_file()
+        assert dpg.get_value(wb.progress_bar) == pytest.approx(1.0)
+        assert wb.graph._flow is not None
+        final_steps = {s.key: s for s in wb.graph._flow.steps}
+        assert final_steps["build_contest"].status == "done"
+        assert final_steps["gym_ready"].status == "done"
+
+        # Clicking a problem in the left rail opens its full per-problem workflow graph
+        _fire(wb._rail_btns["B"])
+        assert app.ctrl.workbench_scope == "problem"
+        assert app.ctrl.active_problem_index == "B"
+        assert "check_tle" in wb.graph.node_map()
+        assert "Beta body" in str(dpg.get_value(wb.stmt_input))
+
+        # Switching to All 5 Branches keeps branch lanes strictly to the right of dump_solutions
+        wb.graph._toggle_active_only()
+        assert (
+            wb.graph.get_node_pos("checker_setup")[0]
+            > wb.graph.get_node_pos("dump_solutions")[0]
+        )
+        assert (
+            wb.graph.get_node_pos("finish")[0]
+            > wb.graph.get_node_pos("check_re")[0]
+        )
+
+        # Clicking Gym Overview button in left rail returns cleanly to contest-only graph
+        _fire(wb.overview_btn)
+        assert app.ctrl.workbench_scope == "overview"
+        assert set(wb.graph.node_map()) == {
+            "gym_source",
+            "dump_standings",
+            "virtual_json",
+            "completed_problems",
+            "build_contest",
+            "gym_ready",
+        }
+    finally:
+        app.close()
+        gc.collect()

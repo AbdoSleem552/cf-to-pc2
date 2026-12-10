@@ -417,3 +417,479 @@ async def test_detect_single_problem_url_and_defaults(
     monkeypatch.setattr("shutil.which", lambda name: r"C:\Python313\python.exe" if name == "python" else None)
     assert resolve_python_executable() == r"C:\Python313\python.exe"
 
+
+@pytest.mark.asyncio
+async def test_dump_standings_and_auto_remap_to_pc2_export(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from python_app.cf import (
+        DetectedContest,
+        DetectedProblem,
+        parse_api_standings_to_virtual_teams,
+        parse_api_status_to_team_subs,
+        parse_standings_html_to_virtual_teams,
+        remap_virtual_teams_for_slots,
+    )
+    from python_app.library import ProblemDatabase
+    from python_app.services import save_contest_problems_to_db
+
+    # 1. API status & standings exclude pure PRACTICE upsolvers and post-contest upsolves,
+    # while keeping detailed WA / TLE / RE / AC submission timestamps for Official/Virtual teams.
+    api_result = {
+        "contest": {"id": 104857, "durationSeconds": 18000},
+        "problems": [{"index": "A"}, {"index": "B"}],
+        "rows": [
+            {
+                "party": {
+                    "participantType": "CONTESTANT",
+                    "teamName": "Cairo Hawks",
+                    "members": [{"handle": "alice"}, {"handle": "bob"}],
+                },
+                "problemResults": [
+                    {"points": 1.0, "rejectedAttemptCount": 0, "bestSubmissionTimeSeconds": 300},
+                    {"points": 1.0, "rejectedAttemptCount": 2, "bestSubmissionTimeSeconds": 1500},
+                ],
+            },
+            {
+                "party": {
+                    "participantType": "VIRTUAL",
+                    "members": [{"handle": "ghost_v"}],
+                },
+                "problemResults": [
+                    {"points": 0.0, "rejectedAttemptCount": 1},
+                    {"points": 1.0, "rejectedAttemptCount": 0, "bestSubmissionTimeSeconds": 900},
+                ],
+            },
+            {
+                "party": {
+                    "participantType": "PRACTICE",
+                    "members": [{"handle": "upsolver_only"}],
+                },
+                "problemResults": [
+                    {"points": 1.0, "rejectedAttemptCount": 0},
+                    {"points": 1.0, "rejectedAttemptCount": 1},
+                ],
+            },
+        ],
+    }
+    status_rows = [
+        {
+            "id": 1001,
+            "relativeTimeSeconds": 300,
+            "problem": {"index": "A"},
+            "verdict": "OK",
+            "author": {
+                "participantType": "CONTESTANT",
+                "teamName": "Cairo Hawks",
+                "members": [{"handle": "alice"}, {"handle": "bob"}],
+            },
+        },
+        {
+            "id": 1002,
+            "relativeTimeSeconds": 600,
+            "problem": {"index": "B"},
+            "verdict": "WRONG_ANSWER",
+            "author": {
+                "participantType": "CONTESTANT",
+                "teamName": "Cairo Hawks",
+                "members": [{"handle": "alice"}, {"handle": "bob"}],
+            },
+        },
+        {
+            "id": 1003,
+            "relativeTimeSeconds": 1080,
+            "problem": {"index": "B"},
+            "verdict": "TIME_LIMIT_EXCEEDED",
+            "author": {
+                "participantType": "CONTESTANT",
+                "teamName": "Cairo Hawks",
+                "members": [{"handle": "alice"}, {"handle": "bob"}],
+            },
+        },
+        {
+            "id": 1004,
+            "relativeTimeSeconds": 1500,
+            "problem": {"index": "B"},
+            "verdict": "OK",
+            "author": {
+                "participantType": "CONTESTANT",
+                "teamName": "Cairo Hawks",
+                "members": [{"handle": "alice"}, {"handle": "bob"}],
+            },
+        },
+        {
+            "id": 1005,
+            "relativeTimeSeconds": 900,
+            "problem": {"index": "A"},
+            "verdict": "RUNTIME_ERROR",
+            "author": {
+                "participantType": "VIRTUAL",
+                "members": [{"handle": "ghost_v"}],
+            },
+        },
+        {
+            "id": 1006,
+            "relativeTimeSeconds": 900,
+            "problem": {"index": "B"},
+            "verdict": "OK",
+            "author": {
+                "participantType": "VIRTUAL",
+                "members": [{"handle": "ghost_v"}],
+            },
+        },
+        {
+            "id": 2001,
+            "relativeTimeSeconds": 2147483647,
+            "problem": {"index": "A"},
+            "verdict": "OK",
+            "author": {
+                "participantType": "PRACTICE",
+                "members": [{"handle": "upsolver_only"}],
+            },
+        },
+    ]
+
+    team_subs = parse_api_status_to_team_subs(status_rows, duration_seconds=18000)
+    p_indices, vt_list = parse_api_standings_to_virtual_teams(
+        api_result, team_subs_map=team_subs
+    )
+    assert p_indices == ["A", "B"]
+    assert [t["team"] for t in vt_list] == [
+        "Cairo Hawks (alice, bob)",
+        "ghost_v (Virtual)",
+    ]
+    assert set(vt_list[0]) == {"team", "subs"}
+    assert vt_list[0]["subs"] == [
+        {"problem": "A", "time": 5, "verdict": "AC"},
+        {"problem": "B", "time": 10, "verdict": "WA"},
+        {"problem": "B", "time": 18, "verdict": "TLE"},
+        {"problem": "B", "time": 25, "verdict": "AC"},
+    ]
+    assert vt_list[1]["subs"] == [
+        {"problem": "A", "time": 15, "verdict": "RE"},
+        {"problem": "B", "time": 15, "verdict": "AC"},
+    ]
+
+    # 2. HTML fallback parser excludes pure upsolvers (empty rank or '+' without time)
+    sample_standings_html = """
+    <table class="standings">
+      <tr><th>#</th><th>Who</th><th>=</th><th>Penalty</th><th><a href="#">A</a></th><th><a href="#">B</a></th></tr>
+      <tr participantid="1">
+        <td>1</td><td>*tourist</td><td>2</td><td>45</td>
+        <td>+ 0:04</td><td>+1 0:20</td>
+      </tr>
+      <tr participantid="2">
+        <td></td><td>#petr</td><td>0</td><td>0</td>
+        <td>-3</td><td>+</td>
+      </tr>
+      <tr participantid="3">
+        <td></td><td>pure_upsolver</td><td>1</td><td>0</td>
+        <td>+</td><td>.</td>
+      </tr>
+    </table>
+    """
+    h_idx, h_vt = parse_standings_html_to_virtual_teams(sample_standings_html)
+    assert h_idx == ["A", "B"]
+    assert [t["team"] for t in h_vt] == ["tourist (Unofficial)", "petr (Virtual)"]
+    assert h_vt[0]["solves"]["B"] == {"accepted": True, "time": 20, "wrong": 1}
+    assert h_vt[1]["solves"] == {"A": {"accepted": False, "time": 0, "wrong": 3}}
+
+    # 3. ContestDumper.dump_standings -> ProblemDatabase -> Export auto-remap (B -> A, A -> B)
+    remapped = remap_virtual_teams_for_slots(vt_list, {"B": "A", "A": "B"})
+    assert remapped[0]["subs"] == [
+        {"problem": "B", "time": 5, "verdict": "AC"},
+        {"problem": "A", "time": 10, "verdict": "WA"},
+        {"problem": "A", "time": 18, "verdict": "TLE"},
+        {"problem": "A", "time": 25, "verdict": "AC"},
+    ]
+
+    contest = DetectedContest(
+        contest_id=104857,
+        kind="gym",
+        title="Gym Mock",
+        url="https://codeforces.com/gym/104857",
+        base_path="/gym/104857",
+        problems=[
+            DetectedProblem(index="A", name="Alpha", url="https://codeforces.com/gym/104857/problem/A"),
+            DetectedProblem(index="B", name="Beta", url="https://codeforces.com/gym/104857/problem/B"),
+        ],
+    )
+
+    async def _fake_cf_get(endpoint: str, **_kwargs: Any) -> SimpleNamespace:
+        if "contest.standings" in endpoint:
+            return SimpleNamespace(
+                ok=True,
+                status=200,
+                url="https://codeforces.com/api/contest.standings",
+                body="",
+                json={"status": "OK", "result": api_result},
+                error="",
+                status_text="",
+            )
+        return SimpleNamespace(
+            ok=True,
+            status=200,
+            url="https://codeforces.com/api/contest.status",
+            body="",
+            json={"status": "OK", "result": status_rows},
+            error="",
+            status_text="",
+        )
+
+    server = CodeforcesBridgeServer()
+    server.get = AsyncMock(side_effect=_fake_cf_get)  # type: ignore[method-assign]
+    dumper = ContestDumper(server)
+    dumps_root = tmp_path / "dumps"
+    cdir = dumper.contest_output_dir(contest, dumps_root)
+
+    # Step 1: fast snapshot (include_subs=False) -> Step 2: paginated wrong+AC timestamps with progress bar
+    snap_st = await dumper.dump_standings(
+        contest, dumps_root, include_subs=False, use_cache=False
+    )
+    assert snap_st["source"] == "api"
+    assert snap_st["team_count"] == 2
+    assert (cdir / "virtual.json").is_file()
+    assert not (cdir / "virtual_teams.json").exists()
+
+    prog_events: list[tuple[float, str]] = []
+    saved_st = await dumper.dump_standings_details(
+        contest,
+        dumps_root,
+        use_cache=False,
+        on_progress=lambda p, m: prog_events.append((p, m)),
+    )
+    assert saved_st["team_count"] == 2
+    assert saved_st["source"] == "api+status"
+    assert saved_st["wrong_subs_count"] == 3
+    assert any(0.1 <= p < 1.0 for p, _m in prog_events)
+    assert prog_events[-1][0] == pytest.approx(1.0)
+    # Single virtual JSON file only (no duplicate copies), matching {"teams": [{"team", "subs"}]}
+    assert not (cdir / "virtual_teams.json").exists()
+    v_disk = json.loads((cdir / "virtual.json").read_text(encoding="utf-8"))
+    assert list(v_disk.keys()) == ["teams"]
+    assert v_disk["teams"][0] == {
+        "team": "Cairo Hawks (alice, bob)",
+        "subs": [
+            {"problem": "A", "time": 5, "verdict": "AC"},
+            {"problem": "B", "time": 10, "verdict": "WA"},
+            {"problem": "B", "time": 18, "verdict": "TLE"},
+            {"problem": "B", "time": 25, "verdict": "AC"},
+        ],
+    }
+
+    # Verify HTML status fallback works when /api/contest.status returns FAILED (e.g. Group/Private Gym)
+    html_status_page = """
+    <table class="status-frame-datatable">
+      <tr data-submission-id="901">
+        <td>901</td><td>Dec/09/2026 20:05</td>
+        <td><a href="/profile/alice">alice</a></td>
+        <td><a href="/gym/104857/problem/A">A</a></td>
+        <td>C++20</td>
+        <td><span class="submissionVerdictWrapper" submissionverdict="WRONG_ANSWER">Wrong answer</span></td>
+      </tr>
+      <tr data-submission-id="902">
+        <td>902</td><td>Dec/09/2026 20:10</td>
+        <td><a href="/profile/alice">alice</a></td>
+        <td><a href="/gym/104857/problem/A">A</a></td>
+        <td>C++20</td>
+        <td><span class="submissionVerdictWrapper" submissionverdict="OK">Accepted</span></td>
+      </tr>
+    </table>
+    """
+
+    async def _fake_cf_blocked_status_api(endpoint: str, **_kwargs: Any) -> SimpleNamespace:
+        if "contest.standings" in endpoint:
+            return SimpleNamespace(
+                ok=True, status=200, url="", body="",
+                json={"status": "OK", "result": api_result}, error="", status_text="",
+            )
+        if "contest.status" in endpoint:
+            return SimpleNamespace(
+                ok=False, status=400, url="", body="",
+                json={"status": "FAILED", "comment": "contestId: Only contest managers"},
+                error="HTTP 400", status_text="",
+            )
+        return SimpleNamespace(
+            ok=True, status=200, url="", body=html_status_page,
+            json=None, error="", status_text="",
+        )
+
+    fallback_root = tmp_path / "fallback_dumps"
+    srv_fb = CodeforcesBridgeServer()
+    srv_fb.get = AsyncMock(side_effect=_fake_cf_blocked_status_api)  # type: ignore[method-assign]
+    fb_res = await ContestDumper(srv_fb).dump_standings_details(contest, fallback_root, use_cache=False)
+    assert fb_res["source"] == "api+html_status"
+    fb_disk = json.loads(
+        (ContestDumper(srv_fb).contest_output_dir(contest, fallback_root) / "virtual.json").read_text(encoding="utf-8")
+    )
+    assert fb_disk["teams"][0]["subs"] == [
+        {"problem": "A", "time": 0, "verdict": "WA"},
+        {"problem": "A", "time": 5, "verdict": "AC"},
+    ]
+
+    # 4. Group contest: HTML standings participantId + POST /group/<gid>/data/standings
+    from python_app.cf import parse_data_standings_events
+
+    raw_data_events = [
+        {
+            "type": "SUBMIT",
+            "problem": '<a title="The Forgotten Village" href="/group/Rilx5irOux/contest/720395/problem/A">A</a>',
+            "contestTime": "00:20:20",
+            "verdict": "<span class='verdict-accepted'>Accepted</span>",
+            "submissionId": 396384532,
+        },
+        {
+            "type": "SUBMIT",
+            "problem": '<a title="Negev" href="/group/Rilx5irOux/contest/720395/problem/E">E</a>',
+            "contestTime": "01:26:44",
+            "verdict": "<span class='verdict-rejected'>Time limit exceeded on test <span class=\"verdict-format-judged\">10</span></span>",
+            "submissionId": 396392010,
+        },
+        {
+            "type": "SUBMIT",
+            "problem": '<a title="Negev" href="/group/Rilx5irOux/contest/720395/problem/E">E</a>',
+            "contestTime": "01:58:29",
+            "verdict": "<span class='verdict-accepted'>Accepted</span>",
+            "submissionId": 396395406,
+        },
+        {
+            "type": "SUBMIT",
+            "problem": '<a title="Negev" href="/group/Rilx5irOux/contest/720395/problem/E">E</a>',
+            "contestTime": "04:00:04",
+            "verdict": "<span class='verdict-rejected'>Time limit exceeded on test 10</span>",
+            "submissionId": 396407459,
+        },
+    ]
+    parsed_ev = parse_data_standings_events(raw_data_events)
+    assert parsed_ev == [
+        {"problem": "A", "time": 20, "verdict": "AC"},
+        {"problem": "E", "time": 86, "verdict": "TLE"},
+        {"problem": "E", "time": 118, "verdict": "AC"},
+    ]
+
+    group_contest = DetectedContest(
+        contest_id=720395,
+        kind="group",
+        group_id="Rilx5irOux",
+        title="Group Round",
+        url="https://codeforces.com/group/Rilx5irOux/contest/720395",
+        base_path="/group/Rilx5irOux/contest/720395",
+        problems=[
+            DetectedProblem(index="A", name="Village", url="https://codeforces.com/group/Rilx5irOux/contest/720395/problem/A"),
+            DetectedProblem(index="E", name="Negev", url="https://codeforces.com/group/Rilx5irOux/contest/720395/problem/E"),
+        ],
+    )
+    group_standings_html = """
+    <table class="standings">
+      <tr><th>#</th><th>Who</th><th>=</th><th>Penalty</th><th><a href="#">A</a></th><th><a href="#">E</a></th></tr>
+      <tr participantid="249484234">
+        <td>1</td>
+        <td><a href="/team/213140" title="Full Team Name">Full Team...Name</a>: <a href="/profile/alice">alice</a><sup title="Virtual participant"><a href="#">#</a></sup></td>
+        <td>2</td><td>224</td>
+        <td>+ 0:20</td><td>+1 1:58</td>
+      </tr>
+      <tr participantid="999999999">
+        <td></td>
+        <td>pure_upsolver</td>
+        <td>1</td><td>0</td>
+        <td>+</td><td>.</td>
+      </tr>
+    </table>
+    """
+
+    async def _fake_group_get(endpoint: str, **_kwargs: Any) -> SimpleNamespace:
+        return SimpleNamespace(
+            ok=True, status=200, url="", body=group_standings_html,
+            json=None, error="", status_text="",
+        )
+
+    async def _fake_group_post(endpoint: str, **_kwargs: Any) -> SimpleNamespace:
+        assert endpoint == "/group/Rilx5irOux/data/standings"
+        return SimpleNamespace(
+            ok=True, status=200, url="", body="",
+            json=raw_data_events, error="", status_text="",
+        )
+
+    grp_srv = CodeforcesBridgeServer()
+    grp_srv.get = AsyncMock(side_effect=_fake_group_get)  # type: ignore[method-assign]
+    grp_srv.post = AsyncMock(side_effect=_fake_group_post)  # type: ignore[method-assign]
+    team_prog: list[tuple[int, int, str]] = []
+    grp_root = tmp_path / "grp_dumps"
+    grp_res = await ContestDumper(grp_srv).dump_standings_details(
+        group_contest,
+        grp_root,
+        use_cache=False,
+        on_team_progress=lambda d, tot, n: team_prog.append((d, tot, n)),
+    )
+    assert grp_res["source"] == "data/standings"
+    assert team_prog == [(1, 1, "Full Team Name (alice) (Virtual)")]
+    grp_vjson = json.loads(
+        (ContestDumper(grp_srv).contest_output_dir(group_contest, grp_root) / "virtual.json").read_text(encoding="utf-8")
+    )
+    assert grp_vjson == {
+        "teams": [
+            {
+                "team": "Full Team Name (alice) (Virtual)",
+                "subs": [
+                    {"problem": "A", "time": 20, "verdict": "AC"},
+                    {"problem": "E", "time": 86, "verdict": "TLE"},
+                    {"problem": "E", "time": 118, "verdict": "AC"},
+                ],
+            }
+        ]
+    }
+    for idx, pname in (("A", "Alpha"), ("B", "Beta")):
+        pdir = cdir / idx
+        (pdir / "inputs").mkdir(parents=True, exist_ok=True)
+        (pdir / "inputs" / "1.in").write_text("1\n", encoding="utf-8")
+        (pdir / "inputs" / "1.ans").write_text("1\n", encoding="utf-8")
+        (pdir / "problem.json").write_text(
+            json.dumps({"index": idx, "name": pname, "url": f"https://codeforces.com/gym/104857/problem/{idx}"}),
+            encoding="utf-8",
+        )
+        (pdir / "problem_type.json").write_text(json.dumps({"problem_type": "standard"}), encoding="utf-8")
+
+    db = ProblemDatabase(tmp_path / "db")
+    flows = dumper.build_initial_flows(contest, dumps_root, use_cache=False)
+    saved_entries = save_contest_problems_to_db(
+        contest,
+        flows,
+        dumper,
+        dumps_root,
+        db,
+        selected_indices={"A", "B"},
+        use_selected_only=True,
+    )
+    assert len(saved_entries) == 2
+
+    # Export in reverse order [B, A] -> exported virtual_teams.json remaps subs (CF B->slot A, CF A->slot B)
+    export_dir = tmp_path / "pc2_export"
+    res = db.build_pc2_contest(
+        ["cf_gym_104857_B", "cf_gym_104857_A"],
+        export_dir,
+        contest_name="Gym Replay",
+    )
+    exported_vt = json.loads(Path(res["virtual_teams_path"]).read_text(encoding="utf-8"))
+    assert exported_vt == {
+        "teams": [
+            {
+                "team": "Cairo Hawks (alice, bob)",
+                "subs": [
+                    {"problem": "B", "time": 5, "verdict": "AC"},
+                    {"problem": "A", "time": 10, "verdict": "WA"},
+                    {"problem": "A", "time": 18, "verdict": "TLE"},
+                    {"problem": "A", "time": 25, "verdict": "AC"},
+                ],
+            },
+            {
+                "team": "ghost_v (Virtual)",
+                "subs": [
+                    {"problem": "B", "time": 15, "verdict": "RE"},
+                    {"problem": "A", "time": 15, "verdict": "AC"},
+                ],
+            },
+        ]
+    }
+
+

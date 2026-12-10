@@ -25,6 +25,7 @@
   "enable_pdf_extract": true,
   "enable_ai_generate_tests": true,
   "enable_dump_solutions": true,
+  "enable_dump_standings": true,
   "enable_run_ac_pc2": true,
   "enable_verify_outputs": true,
   "enable_check_wa": true,
