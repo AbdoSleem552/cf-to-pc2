@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import json
+import shutil
+import zlib
 from pathlib import Path
 from typing import Any
 
+from ai_bridge import get_pdf_page_count, split_pdf_pages
+
 from ..cf import (
+    DetectedAttachment,
     DetectedContest,
     DetectedProblem,
     extract_standings_teams,
     load_cached_contest_standings,
+    sanitize_filename,
 )
 from ..library import ProblemDatabase, ProblemDBEntry
 from ..pipeline import (
@@ -545,3 +551,175 @@ def format_contest_standings_info(
     if len(teams) > 20:
         lines.append(f"  ... and {len(teams) - 20} more team(s)")
     return "\n".join(lines)
+
+
+def stage_local_pdf_contest_dir(
+    pdf_paths: list[Path],
+    output_root: Path,
+    *,
+    contest_title_hint: str = "",
+) -> tuple[int, Path, list[Path]]:
+    """Copy uploaded PDF(s) into `<output_root>/<contest_id>/attachments/` and return staged paths."""
+    clean_pdfs = [Path(p) for p in pdf_paths if Path(p).is_file()]
+    if not clean_pdfs:
+        raise FileNotFoundError("Select at least one existing PDF file to import.")
+
+    sig_parts = [contest_title_hint.strip().lower()]
+    for p in clean_pdfs:
+        try:
+            sz = p.stat().st_size
+        except OSError:
+            sz = 0
+        sig_parts.append(f"{p.name.lower()}:{sz}")
+    crc = zlib.crc32("|".join(sig_parts).encode("utf-8"))
+    contest_id = 900000 + (crc % 99999)
+
+    contest_dir = output_root / str(contest_id)
+    att_dir = contest_dir / "attachments"
+    att_dir.mkdir(parents=True, exist_ok=True)
+
+    staged: list[Path] = []
+    used_names: set[str] = set()
+    for src in clean_pdfs:
+        safe_name = sanitize_filename(src.name, fallback="statement.pdf")
+        if not safe_name.lower().endswith(".pdf"):
+            safe_name += ".pdf"
+        stem = Path(safe_name).stem
+        candidate = safe_name
+        suffix_num = 2
+        while candidate.lower() in used_names:
+            candidate = f"{stem}_{suffix_num}.pdf"
+            suffix_num += 1
+        used_names.add(candidate.lower())
+
+        dest = att_dir / candidate
+        try:
+            same_file = dest.is_file() and src.resolve() == dest.resolve()
+        except OSError:
+            same_file = False
+        if not same_file:
+            shutil.copy2(src, dest)
+        staged.append(dest)
+
+    return contest_id, contest_dir, staged
+
+
+def build_local_pdf_contest(
+    contest_id: int,
+    contest_dir: Path,
+    staged_pdfs: list[Path],
+    parsed_result: dict[str, Any],
+) -> DetectedContest:
+    """Split contest PDF(s) into per-problem PDFs and seed minimal problem metadata for Workbench."""
+    contest_title = (
+        str(parsed_result.get("contest_title") or "").strip()
+        or (staged_pdfs[0].stem if staged_pdfs else f"PDF Contest #{contest_id}")
+    )
+    raw_problems = [
+        item
+        for item in (parsed_result.get("problems") or [])
+        if isinstance(item, dict) and str(item.get("index") or "").strip()
+    ]
+    if not raw_problems:
+        raise ValueError("No problems were extracted from the uploaded PDF(s).")
+
+    by_name = {p.name.lower(): p for p in staged_pdfs}
+    by_stem = {p.stem.lower(): p for p in staged_pdfs}
+    page_counts = {p: get_pdf_page_count(p) for p in staged_pdfs}
+
+    def _resolve_source_pdf(raw_src: str, pos_i: int) -> Path | None:
+        if raw_src:
+            matched = by_name.get(raw_src.lower()) or by_stem.get(
+                Path(raw_src).stem.lower()
+            )
+            if matched is not None:
+                return matched
+        if len(staged_pdfs) == 1:
+            return staged_pdfs[0]
+        if len(staged_pdfs) == len(raw_problems):
+            return staged_pdfs[pos_i]
+        return staged_pdfs[0] if staged_pdfs else None
+
+    resolved_items: list[tuple[dict[str, Any], Path | None, int | None, int | None]] = []
+    for pos_i, item in enumerate(raw_problems):
+        src_pdf = _resolve_source_pdf(str(item.get("source_pdf") or "").strip(), pos_i)
+        s_pg = item.get("start_page")
+        e_pg = item.get("end_page")
+        s_int = int(s_pg) if isinstance(s_pg, int) and s_pg >= 1 else None
+        e_int = int(e_pg) if isinstance(e_pg, int) and e_pg >= 1 else None
+        resolved_items.append((item, src_pdf, s_int, e_int))
+
+    # Fill missing end_page cleanly from the next problem sharing the same source PDF
+    for i, (item, src_pdf, s_int, e_int) in enumerate(resolved_items):
+        if src_pdf is None:
+            continue
+        tot_pg = page_counts.get(src_pdf, 1)
+        if s_int is not None and e_int is None:
+            next_start: int | None = None
+            for _, next_pdf, next_s, _ in resolved_items[i + 1 :]:
+                if next_pdf == src_pdf and next_s is not None:
+                    next_start = next_s
+                    break
+            e_int = max(s_int, (next_start - 1) if next_start and next_start > s_int else tot_pg)
+            resolved_items[i] = (item, src_pdf, s_int, e_int)
+
+    detected_problems: list[DetectedProblem] = []
+    for item, src_pdf, s_int, e_int in resolved_items:
+        idx = str(item.get("index") or "").strip()
+        name = str(item.get("name") or f"Problem {idx}").strip()
+        safe_idx = sanitize_filename(idx, fallback="problem")
+
+        prob = DetectedProblem(
+            index=idx,
+            name=name,
+            url=f"local-pdf://{contest_id}/{idx}",
+        )
+        detected_problems.append(prob)
+
+        prob_dir = contest_dir / safe_idx
+        prob_dir.mkdir(parents=True, exist_ok=True)
+        (prob_dir / "problem.json").write_text(
+            json.dumps(prob.to_dict(), indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+        split_rel = ""
+        if src_pdf is not None and src_pdf.is_file():
+            dest_pdf = prob_dir / "attachments" / f"{safe_idx}.pdf"
+            split_pdf_pages(src_pdf, dest_pdf, start_page=s_int, end_page=e_int)
+            split_rel = f"attachments/{dest_pdf.name}"
+
+        pt_payload: dict[str, Any] = {
+            "problem_index": idx,
+            "problem_name": name,
+            "problem_type": "pdf_only",
+            "is_interactive": False,
+            "extracted_from_pdf": False,
+            "source_pdf": src_pdf.name if src_pdf is not None else "",
+            "start_page": s_int,
+            "end_page": e_int,
+            "split_pdf": split_rel,
+        }
+        (prob_dir / "problem_type.json").write_text(
+            json.dumps(pt_payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+    attachments = [
+        DetectedAttachment(title=p.name, url=p.as_uri()) for p in staged_pdfs
+    ]
+    contest = DetectedContest(
+        contest_id=contest_id,
+        kind="local_pdf",
+        title=contest_title,
+        url=f"local-pdf://{contest_id}",
+        base_path=f"/local_pdf/{contest_id}",
+        problems=detected_problems,
+        attachments=attachments,
+        source="pdf_ai",
+    )
+    (contest_dir / "contest.json").write_text(
+        json.dumps(contest.to_dict(), indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return contest

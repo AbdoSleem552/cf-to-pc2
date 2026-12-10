@@ -16,18 +16,35 @@ from .client import ChatEventCallback
 def extract_json_object(raw_text: str) -> dict[str, Any]:
     """Extract a JSON object from raw model output (supports fenced code blocks and pre/post prose)."""
     text = raw_text.strip()
-    fenced = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.DOTALL)
-    if fenced:
-        parsed = json.loads(fenced.group(1))
-    else:
-        start = text.find("{")
-        if start != -1:
-            parsed, _ = json.JSONDecoder().raw_decode(text[start:])
-        else:
-            parsed = json.loads(text)
-    if not isinstance(parsed, dict):
-        raise TypeError("Expected JSON object in AI response.")
-    return parsed
+    if not text:
+        raise ValueError("AI returned an empty response (expected a JSON object).")
+
+    decoder = json.JSONDecoder()
+    # 1) Try any ```json ... ``` or ``` ... ``` fenced blocks first
+    for m in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL | re.IGNORECASE):
+        try:
+            parsed = json.loads(m.group(1))
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+
+    # 2) Scan candidate `{` offsets with raw_decode (handles prose before/after JSON)
+    pos = 0
+    while True:
+        start = text.find("{", pos)
+        if start == -1:
+            break
+        try:
+            parsed, _ = decoder.raw_decode(text[start:])
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+        pos = start + 1
+
+    preview = text[:240].replace("\n", " ")
+    raise ValueError(f"AI response did not contain a valid JSON object (preview: {preview!r}).")
 
 
 _PYTHON_FENCE_INFO_RE = re.compile(
@@ -149,6 +166,41 @@ def extract_python_code(raw_text: str) -> str:
     raise ValueError(
         "AI output did not contain a ```python``` code block (prose only)."
     )
+
+
+_CPP_FENCE_RE = re.compile(
+    r"```(?:c\+\+|cpp|cxx|cc|c)\b[^\n]*\r?\n(.*?)(?:\r?\n```|$)",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def extract_cpp_code(raw_text: str) -> str:
+    """Extract a C++ solution source block from model output."""
+    if not raw_text or not raw_text.strip():
+        raise ValueError("AI returned an empty response instead of C++ code.")
+
+    matches = [m.strip() for m in _CPP_FENCE_RE.findall(raw_text) if m.strip()]
+    if matches:
+        best = max(matches, key=len)
+        return best + "\n"
+
+    generic = re.findall(r"```\s*\r?\n(.*?)(?:\r?\n```|$)", raw_text, re.DOTALL)
+    cpp_generic = [
+        b.strip()
+        for b in generic
+        if b.strip() and ("#include" in b or "int main" in b)
+    ]
+    if cpp_generic:
+        return max(cpp_generic, key=len) + "\n"
+
+    lines = raw_text.splitlines()
+    for i, line in enumerate(lines):
+        if line.strip().startswith("#include"):
+            tail = "\n".join(lines[i:]).strip()
+            if "main" in tail:
+                return tail + "\n"
+
+    raise ValueError("AI response did not contain a valid C++ code block.")
 
 
 def _split_combined_dual_scripts(
@@ -295,6 +347,11 @@ def extract_interactive_scripts(raw_text: str) -> tuple[str, str]:
     )
 
 
+def _sanitize_extracted_text(text: str) -> str:
+    """Strip embedded NUL and non-printable control characters unsafe for subprocess CLI args."""
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text)
+
+
 def _decode_pdf_literal_strings(data: bytes) -> list[str]:
     """Extract readable PDF text fragments from raw/decompressed PDF content operators."""
     chunks: list[str] = []
@@ -308,51 +365,229 @@ def _decode_pdf_literal_strings(data: bytes) -> list[str]:
             .replace(rb"\r", b" ")
             .replace(rb"\t", b" ")
         )
-        txt = unescaped.decode("latin-1", errors="ignore").strip()
+        if unescaped.startswith(b"\xfe\xff"):
+            txt = unescaped[2:].decode("utf-16-be", errors="ignore")
+        else:
+            txt = unescaped.decode("latin-1", errors="ignore")
+        txt = _sanitize_extracted_text(txt).strip()
         if txt and any(ch.isalnum() for ch in txt):
             chunks.append(txt)
     return chunks
 
 
-def extract_local_pdf_text(pdf_path: Path, *, max_chars: int = 24000) -> str:
-    """Best-effort PDF text extraction using optional `pypdf` or stdlib FlateDecode."""
+def extract_local_pdf_pages(pdf_path: Path) -> list[str]:
+    """Extract cleaned per-page text from a PDF using PyMuPDF (`fitz`), `pypdf`, or stdlib fallback."""
     try:
-        import pypdf  # type: ignore[import-not-found]
+        import fitz
+    except ImportError:
+        fitz = None
+
+    if fitz is not None:
+        try:
+            with fitz.open(str(pdf_path)) as doc:
+                pages = [
+                    _sanitize_extracted_text(str(page.get_text("text") or "")).strip()
+                    for page in doc
+                ]
+                if any(pages):
+                    return pages
+        except (OSError, ValueError, RuntimeError):
+            pass
+
+    try:
+        import pypdf
     except ImportError:
         pypdf = None
 
     if pypdf is not None:
         try:
             reader = pypdf.PdfReader(str(pdf_path))
-            pages = [page.extract_text() or "" for page in reader.pages]
-            joined = "\n\n".join(p.strip() for p in pages if p.strip())
-            if joined:
-                return joined[:max_chars]
+            pages = [
+                _sanitize_extracted_text(page.extract_text() or "").strip()
+                for page in reader.pages
+            ]
+            if any(pages):
+                return pages
         except (OSError, ValueError, RuntimeError):
-            # Fall back to stdlib PDF literal/stream parsing if pypdf fails on malformed PDF.
             pass
 
     try:
         raw_bytes = pdf_path.read_bytes()
     except OSError as exc:
-        return f"[Failed to read {pdf_path.name}: {exc}]"
+        return [f"[Failed to read {pdf_path.name}: {exc}]"]
 
     collected: list[str] = []
     collected.extend(_decode_pdf_literal_strings(raw_bytes))
     for sm in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", raw_bytes, re.DOTALL):
         payload = sm.group(1)
-        for cand in (payload,):
-            try:
-                decompressed = zlib.decompress(cand)
-            except zlib.error:
-                continue
-            collected.extend(_decode_pdf_literal_strings(decompressed))
+        try:
+            decompressed = zlib.decompress(payload)
+        except zlib.error:
+            continue
+        collected.extend(_decode_pdf_literal_strings(decompressed))
 
-    text = " ".join(collected)
+    text = _sanitize_extracted_text(" ".join(collected))
     text = re.sub(r"\s+", " ", text).strip()
-    if len(text) > max_chars:
-        return text[:max_chars] + "\n... [truncated]"
-    return text or f"[No extractable plain text in {pdf_path.name} ({len(raw_bytes)} bytes)]"
+    return [text or f"[No extractable plain text in {pdf_path.name} ({len(raw_bytes)} bytes)]"]
+
+
+def get_pdf_page_count(pdf_path: Path) -> int:
+    """Return the number of pages in a PDF (falling back to 1 if unreadable)."""
+    try:
+        import fitz
+    except ImportError:
+        fitz = None
+    if fitz is not None:
+        try:
+            with fitz.open(str(pdf_path)) as doc:
+                return max(1, int(doc.page_count))
+        except (OSError, ValueError, RuntimeError):
+            pass
+
+    try:
+        import pypdf
+    except ImportError:
+        pypdf = None
+    if pypdf is not None:
+        try:
+            return max(1, len(pypdf.PdfReader(str(pdf_path)).pages))
+        except (OSError, ValueError, RuntimeError):
+            pass
+
+    return 1
+
+
+def split_pdf_pages(
+    src_pdf: Path,
+    dest_pdf: Path,
+    start_page: int | None = None,
+    end_page: int | None = None,
+) -> Path:
+    """Write 1-based inclusive `[start_page, end_page]` slice of `src_pdf` to `dest_pdf`."""
+    dest_pdf.parent.mkdir(parents=True, exist_ok=True)
+
+    try:
+        import fitz
+    except ImportError:
+        fitz = None
+
+    if fitz is not None:
+        try:
+            with fitz.open(str(src_pdf)) as src_doc:
+                total = int(src_doc.page_count)
+                if total > 0:
+                    s_pg = max(1, min(total, int(start_page or 1)))
+                    e_pg = max(s_pg, min(total, int(end_page or total)))
+                    if s_pg == 1 and e_pg == total:
+                        shutil.copy2(src_pdf, dest_pdf)
+                        return dest_pdf
+                    out_doc = fitz.open()
+                    try:
+                        out_doc.insert_pdf(src_doc, from_page=s_pg - 1, to_page=e_pg - 1)
+                        out_doc.save(str(dest_pdf))
+                    finally:
+                        out_doc.close()
+                    return dest_pdf
+        except (OSError, ValueError, RuntimeError):
+            pass
+
+    try:
+        import pypdf
+    except ImportError:
+        pypdf = None
+
+    if pypdf is not None:
+        try:
+            reader = pypdf.PdfReader(str(src_pdf))
+            total = len(reader.pages)
+            if total > 0:
+                s_pg = max(1, min(total, int(start_page or 1)))
+                e_pg = max(s_pg, min(total, int(end_page or total)))
+                if s_pg == 1 and e_pg == total:
+                    shutil.copy2(src_pdf, dest_pdf)
+                    return dest_pdf
+                writer = pypdf.PdfWriter()
+                for page_idx in range(s_pg - 1, e_pg):
+                    writer.add_page(reader.pages[page_idx])
+                with dest_pdf.open("wb") as fh:
+                    writer.write(fh)
+                return dest_pdf
+        except (OSError, ValueError, RuntimeError):
+            pass
+
+    shutil.copy2(src_pdf, dest_pdf)
+    return dest_pdf
+
+
+def extract_local_pdf_images(
+    pdf_path: Path,
+    output_dir: Path,
+    *,
+    min_dim: int = 16,
+    max_images: int = 24,
+) -> list[str]:
+    """Extract embedded raster images from `pdf_path` into `output_dir`, returning saved filenames."""
+    try:
+        import fitz
+    except ImportError:
+        fitz = None
+
+    if fitz is None or not pdf_path.is_file():
+        return []
+
+    saved_names: list[str] = []
+    seen_xrefs: set[int] = set()
+    try:
+        with fitz.open(str(pdf_path)) as doc:
+            for page_idx, page in enumerate(doc, start=1):
+                for img_idx, img_info in enumerate(page.get_images(full=True), start=1):
+                    if len(saved_names) >= max_images:
+                        return saved_names
+                    xref = int(img_info[0])
+                    if xref <= 0 or xref in seen_xrefs:
+                        continue
+                    seen_xrefs.add(xref)
+                    extracted = doc.extract_image(xref)
+                    if not isinstance(extracted, dict):
+                        continue
+                    img_bytes = extracted.get("image")
+                    if not isinstance(img_bytes, (bytes, bytearray)) or not img_bytes:
+                        continue
+                    width = int(extracted.get("width") or 0)
+                    height = int(extracted.get("height") or 0)
+                    if (width and width < min_dim) or (height and height < min_dim):
+                        continue
+                    ext = str(extracted.get("ext") or "png").lower().lstrip(".")
+                    if ext not in {"png", "jpg", "jpeg", "webp", "bmp", "gif"}:
+                        ext = "png"
+                    output_dir.mkdir(parents=True, exist_ok=True)
+                    fname = f"page_{page_idx}_img_{img_idx}.{ext}"
+                    (output_dir / fname).write_bytes(bytes(img_bytes))
+                    saved_names.append(fname)
+    except (OSError, ValueError, RuntimeError):
+        return saved_names
+
+    return saved_names
+
+
+def extract_local_pdf_text(
+    pdf_path: Path,
+    *,
+    max_chars: int = 24000,
+    include_page_markers: bool = False,
+) -> str:
+    """Best-effort PDF text extraction using PyMuPDF, optional `pypdf`, or stdlib FlateDecode."""
+    pages = extract_local_pdf_pages(pdf_path)
+    total = len(pages)
+    if include_page_markers and total >= 1:
+        joined = "\n\n".join(
+            f"--- PAGE {idx} of {total} ---\n{p}" for idx, p in enumerate(pages, start=1) if p
+        )
+    else:
+        joined = "\n\n".join(p for p in pages if p)
+    if len(joined) > max_chars:
+        return joined[:max_chars] + "\n... [truncated]"
+    return joined or f"[No extractable plain text in {pdf_path.name}]"
 
 
 def _resolve_python_executable() -> str:

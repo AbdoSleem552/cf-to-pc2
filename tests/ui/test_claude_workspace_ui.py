@@ -1663,3 +1663,142 @@ def test_workbench_global_gym_overview_dump_standings_and_drill_down(
     finally:
         app.close()
         gc.collect()
+
+
+def test_import_view_pdf_subtab_multi_pdf_ai_cli_and_workbench_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    import dearpygui.dearpygui as dpg
+
+    from python_app.ui import DearPyGuiStudioApp
+
+    def _fire(item_id: int | str, app_data: object = None) -> None:
+        dpg.run_callbacks(
+            [[dpg.get_item_callback(item_id), item_id, app_data, dpg.get_item_user_data(item_id)]]
+        )
+
+    import fitz  # type: ignore[import-untyped]
+
+    pdf_1 = tmp_path / "Problem_A.pdf"
+    pdf_2 = tmp_path / "Problem_B.pdf"
+    for pdf_file, text in ((pdf_1, "Problem A. Alpha From PDF"), (pdf_2, "Problem B. Beta From PDF")):
+        doc = fitz.open()
+        try:
+            doc.new_page().insert_text((72, 72), text)
+            doc.save(str(pdf_file))
+        finally:
+            doc.close()
+
+    captured: dict[str, object] = {}
+
+    async def _fake_import_pdf(
+        pdf_paths: list[Path],
+        *,
+        workspace_dir: Path | None = None,
+        contest_title_hint: str = "",
+        model: str | None = None,
+        **_kwargs: object,
+    ) -> dict[str, object]:
+        captured["count"] = len(pdf_paths)
+        captured["workspace_dir"] = workspace_dir
+        captured["title_hint"] = contest_title_hint
+        captured["model"] = model
+        return {
+            "contest_title": contest_title_hint or "Uploaded PDF Contest",
+            "problems": [
+                {
+                    "index": "A",
+                    "name": "Alpha From PDF",
+                    "source_pdf": "Problem_A.pdf",
+                    "start_page": 1,
+                    "end_page": 1,
+                },
+                {
+                    "index": "B",
+                    "name": "Beta From PDF",
+                    "source_pdf": "Problem_B.pdf",
+                    "start_page": 1,
+                    "end_page": 1,
+                },
+            ],
+        }
+
+    monkeypatch.setattr(
+        "python_app.ui.views.import_view._open_os_pdf_picker",
+        lambda: [str(pdf_1), str(pdf_2)],
+    )
+    monkeypatch.setattr(
+        "python_app.studio.controller.import_pdf_contest_with_ai",
+        _fake_import_pdf,
+    )
+
+    app = DearPyGuiStudioApp(
+        host="127.0.0.1",
+        port=0,
+        default_output_dir=tmp_path / "dumps",
+        config_path=tmp_path / "config.json",
+        headless=True,
+    )
+    try:
+        iv = app.import_view
+        assert iv.active_subtab == "link"
+        assert bool(dpg.get_item_configuration(iv.intake_card)["auto_resize_y"]) is True
+        assert int(dpg.get_item_configuration(iv.input_field)["width"]) == -1
+        assert bool(dpg.get_item_configuration(iv.link_panel)["show"]) is True
+        assert bool(dpg.get_item_configuration(iv.pdf_panel)["show"]) is False
+
+        # Switch to Upload PDFs sub-tab
+        _fire(iv._subtab_btns["pdf"])
+        assert iv.active_subtab == "pdf"
+        assert bool(dpg.get_item_configuration(iv.link_panel)["show"]) is False
+        assert bool(dpg.get_item_configuration(iv.pdf_panel)["show"]) is True
+
+        # Add multiple PDFs via picker button & set optional contest title
+        _fire(iv.pdf_add_btn)
+        assert "Problem_A.pdf" in str(dpg.get_value(iv.pdf_paths_input))
+        assert "Problem_B.pdf" in str(dpg.get_value(iv.pdf_paths_input))
+        assert "2 PDF(s) queued" in str(dpg.get_value(iv.pdf_summary_txt))
+        dpg.set_value(iv.pdf_title_input, "ACPC Local Packet")
+
+        # Extract with AI (Chrome extension intentionally offline)
+        assert app.ctrl.extension_connected is False
+        _fire(iv.pdf_extract_btn)
+        deadline = time.monotonic() + 8.0
+        while app.ctrl.busy and time.monotonic() < deadline:
+            app.pump()
+            time.sleep(0.01)
+        app.pump()
+
+        assert captured["count"] == 2
+        assert captured["title_hint"] == "ACPC Local Packet"
+        contest = app.ctrl.current_contest
+        assert contest is not None
+        assert contest.kind == "local_pdf"
+        assert contest.title == "ACPC Local Packet"
+        assert [(p.index, p.name) for p in contest.problems] == [
+            ("A", "Alpha From PDF"),
+            ("B", "Beta From PDF"),
+        ]
+        assert all(p.time_limit == "" and p.memory_limit == "" for p in contest.problems)
+        contest_dir = Path(str(captured["workspace_dir"]))
+        assert (contest_dir / "A" / "attachments" / "A.pdf").is_file()
+        assert (contest_dir / "B" / "attachments" / "B.pdf").is_file()
+        assert bool(dpg.get_item_configuration(iv.problems_table)["show"]) is True
+        assert app.ctrl.standings_step.status == "skipped"
+        assert app.ctrl.virtual_json_step.status == "skipped"
+
+        # Open extracted problem directly in Workbench and verify PDF-native 2D graph is ready
+        app.ctrl.open_problem_in_workbench("A")
+        app.pump()
+        wb = app.workbench_view
+        assert app.ctrl.active_stage == "workbench"
+        assert "Alpha From PDF" in str(dpg.get_value(wb.stmt_input))
+        node_keys = set(wb.graph.node_map().keys())
+        assert {"pdf_extract", "detect_type", "generate_solution", "generate_tests", "run_ac_pc2", "verify_outputs", "finish"} <= node_keys
+        assert "fetch_statement" not in node_keys
+        assert "dump_solutions" not in node_keys
+    finally:
+        app.close()
+        gc.collect()

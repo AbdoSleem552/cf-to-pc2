@@ -15,10 +15,12 @@ from ..ai import (
     generate_custom_checker_suite_with_ai,
     generate_interactive_suite_with_ai,
     generate_output_only_suite_with_ai,
+    generate_reference_solution_with_ai,
     generate_standard_tests_with_ai,
     make_checker_setup_pipeline_step,
     make_comm_setup_pipeline_step,
     make_detect_type_pipeline_step,
+    make_generate_solution_pipeline_step,
     make_generate_tests_pipeline_step,
     make_interactive_setup_pipeline_step,
     make_output_only_setup_pipeline_step,
@@ -103,11 +105,65 @@ class SingleStepSpec:
     require_extension: bool = False
 
 
-def build_pipeline_steps(cfg: PipelineRunConfig) -> list[PipelineStep]:
+def build_pipeline_steps(
+    cfg: PipelineRunConfig, *, contest_kind: str = "contest"
+) -> list[PipelineStep]:
     """Assemble the ordered list of enabled `PipelineStep` nodes for a contest run."""
     steps: list[PipelineStep] = []
     pc2_path = cfg.pc2_dir
     model_ref = cfg.model_ref
+
+    if contest_kind == "local_pdf":
+        # Dedicated PDF-native workflow across all 5 problem types:
+        # 1) Extract statement/samples/images from split PDF
+        # 2) Detect problem type
+        # 3) Generate verified AC C++17 reference solution + fill missing limits
+        # 4) Branch: generate tests/judge + run AC solution to verify & build answers
+        steps.append(make_pdf_extract_pipeline_step(model=model_ref))
+        if cfg.enable_ai_detect_type:
+            steps.append(make_detect_type_pipeline_step(model=model_ref))
+        steps.append(make_generate_solution_pipeline_step(model=model_ref))
+
+        if cfg.enable_ai_generate_tests:
+            steps.append(make_generate_tests_pipeline_step(model=model_ref))
+        if cfg.enable_run_ac_pc2:
+            steps.append(
+                make_run_ac_pc2_pipeline_step(max_ac=cfg.max_ac, pc2_dir=pc2_path)
+            )
+        if cfg.enable_verify_outputs:
+            steps.append(make_verify_outputs_pipeline_step())
+
+        if cfg.enable_custom_checker_pipeline:
+            steps.extend(
+                [
+                    make_checker_setup_pipeline_step(model=model_ref),
+                    make_checker_test_ac_pipeline_step(max_ac=cfg.max_ac, pc2_dir=pc2_path),
+                ]
+            )
+        if cfg.enable_interactive_pipeline:
+            steps.extend(
+                [
+                    make_interactive_setup_pipeline_step(model=model_ref),
+                    make_interactive_test_ac_pipeline_step(max_ac=cfg.max_ac, pc2_dir=pc2_path),
+                ]
+            )
+        if cfg.enable_communication_pipeline:
+            steps.extend(
+                [
+                    make_comm_setup_pipeline_step(model=model_ref),
+                    make_comm_test_ac_pipeline_step(max_ac=cfg.max_ac, pc2_dir=pc2_path),
+                ]
+            )
+        if cfg.enable_output_only_pipeline:
+            steps.extend(
+                [
+                    make_output_only_setup_pipeline_step(model=model_ref),
+                    make_output_only_test_ac_pipeline_step(max_ac=cfg.max_ac, pc2_dir=pc2_path),
+                ]
+            )
+        steps.append(make_finish_pipeline_step())
+        return steps
+
     if cfg.enable_pdf_extract:
         steps.append(make_pdf_extract_pipeline_step(model=model_ref))
     if cfg.enable_ai_detect_type:
@@ -246,6 +302,10 @@ def build_single_step_spec(
 
         def _coro_dump(prob_dir: Path, on_chat: ChatFn) -> Coroutine[Any, Any, dict[str, Any]]:
             async def _run() -> dict[str, Any]:
+                if contest.kind == "local_pdf":
+                    raise SkipStep(
+                        "Local PDF contest (add reference solutions in solutions/AC/)"
+                    )
                 res = await cfg.solution_fetcher.dump_solutions_for_problem(
                     contest,
                     target,
@@ -273,7 +333,7 @@ def build_single_step_spec(
             step_label="Dump Solutions",
             coro_factory=_coro_dump,
             finish_handler=_finish_dump,
-            require_extension=True,
+            require_extension=contest.kind != "local_pdf",
         )
 
     if step_key == "detect_type":
@@ -401,9 +461,22 @@ def build_single_step_spec(
     if step_key == "pdf_extract":
         def _finish_pdf(result: dict[str, Any], flow: ProblemFlowState) -> str:
             _append_saved_files(
-                flow, ("statement.md", "problem_type.json", *(result.get("saved_samples") or []))
+                flow,
+                [
+                    "problem.json",
+                    "statement.md",
+                    "problem_type.json",
+                    *(["statement.html"] if result.get("statement_html_saved") else []),
+                    *(result.get("saved_samples") or []),
+                    *(result.get("saved_images") or []),
+                ],
             )
-            return f"Extracted {result.get('problem_type', 'standard')} statement from PDF"
+            n_samples = len(result.get("samples") or [])
+            n_imgs = len(result.get("saved_images") or [])
+            bits = [f"{n_samples} sample(s)"]
+            if n_imgs:
+                bits.append(f"{n_imgs} image(s)")
+            return f"Extracted statement ({', '.join(bits)}) from PDF"
 
         return SingleStepSpec(
             step_key="pdf_extract",
@@ -412,6 +485,30 @@ def build_single_step_spec(
                 prob_dir, model=model_ref, on_chat_event=on_chat
             ),
             finish_handler=_finish_pdf,
+        )
+
+    if step_key == "generate_solution":
+        def _finish_sol(result: dict[str, Any], flow: ProblemFlowState) -> str:
+            _append_saved_files(flow, result.get("saved_files") or [])
+            tl = str(result.get("time_limit") or "")
+            ml = str(result.get("memory_limit") or "")
+            v_cnt = int(result.get("verified_samples") or 0)
+            parts = ["ai_solution.cpp"]
+            if v_cnt > 0:
+                parts.append(f"{v_cnt} sample(s) OK")
+            elif result.get("compiled"):
+                parts.append("compiled OK")
+            if tl or ml:
+                parts.append(f"{tl} / {ml}".strip(" /"))
+            return " · ".join(parts)
+
+        return SingleStepSpec(
+            step_key="generate_solution",
+            step_label="Generate Solution (AI)",
+            coro_factory=lambda prob_dir, on_chat: generate_reference_solution_with_ai(
+                prob_dir, model=model_ref, on_chat_event=on_chat
+            ),
+            finish_handler=_finish_sol,
         )
 
     scripted_setup_specs: dict[str, tuple[str, str, str, str, str, Any]] = {

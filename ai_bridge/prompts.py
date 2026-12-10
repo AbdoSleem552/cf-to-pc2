@@ -4,7 +4,11 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .code_extract import extract_local_pdf_text
+from .code_extract import (
+    extract_local_pdf_pages,
+    extract_local_pdf_text,
+    get_pdf_page_count,
+)
 
 
 def _append_problem_sections(
@@ -404,9 +408,13 @@ def build_pdf_extract_message(problem_dir: Path) -> str:
     _append_problem_sections(parts, problem_dir, include_extras=True, include_type=True)
 
     pdf_candidates: list[Path] = []
-    for root in (problem_dir / "attachments", problem_dir.parent / "attachments"):
-        if root.is_dir():
-            pdf_candidates.extend(sorted(root.glob("*.pdf")))
+    prob_att = problem_dir / "attachments"
+    if prob_att.is_dir():
+        pdf_candidates = sorted(prob_att.glob("*.pdf"))
+    if not pdf_candidates:
+        parent_att = problem_dir.parent / "attachments"
+        if parent_att.is_dir():
+            pdf_candidates = sorted(parent_att.glob("*.pdf"))
 
     if pdf_candidates:
         for pdf_p in pdf_candidates[:3]:
@@ -415,7 +423,152 @@ def build_pdf_extract_message(problem_dir: Path) -> str:
     else:
         parts.append("No local *.pdf attachment files were found alongside this problem directory.")
 
+    images_dir = problem_dir / "images"
+    if images_dir.is_dir():
+        img_names = sorted(p.name for p in images_dir.iterdir() if p.is_file())
+        if img_names:
+            parts.append(
+                "## Extracted PDF Images\n"
+                + "\n".join(f"- `images/{name}`" for name in img_names[:20])
+            )
+
     parts.append("Return ONLY valid JSON following the extract_pdf_statement schema.")
+    return "\n\n".join(parts)
+
+
+def build_pdf_contest_import_message(
+    pdf_paths: list[Path],
+    *,
+    contest_title_hint: str = "",
+    workspace_dir: Path | None = None,
+    total_max_chars: int = 16000,
+) -> str:
+    """Build compact page-indexed prompt for listing contest name, problem letters, names, and PDF page ranges."""
+    if not pdf_paths:
+        raise ValueError("At least one PDF file is required.")
+
+    parts: list[str] = [
+        (
+            "Index the uploaded contest PDF file(s) below and return ONLY the contest name and "
+            "each problem's letter (`index`), name (`name`), `source_pdf`, `start_page`, and `end_page`. "
+            "Do NOT extract time limits, memory limits, full statements, or samples."
+        )
+    ]
+    if contest_title_hint.strip():
+        parts.append(f"## Contest Title Hint\n{contest_title_hint.strip()}")
+    if workspace_dir is not None:
+        parts.append(f"## Workspace Directory\n{workspace_dir}")
+
+    file_lines: list[str] = []
+    pdf_pages_list: list[tuple[Path, list[str], int]] = []
+    total_pages = 0
+    for idx, pdf_p in enumerate(pdf_paths, start=1):
+        try:
+            rel = (
+                str(pdf_p.relative_to(workspace_dir))
+                if workspace_dir is not None
+                else str(pdf_p)
+            )
+        except ValueError:
+            rel = str(pdf_p)
+        size_kb = (pdf_p.stat().st_size / 1024.0) if pdf_p.is_file() else 0.0
+        pages = extract_local_pdf_pages(pdf_p)
+        page_cnt = max(len(pages), get_pdf_page_count(pdf_p))
+        total_pages += page_cnt
+        file_lines.append(
+            f"{idx}. `{pdf_p.name}` ({page_cnt} page(s), {size_kb:.1f} KB) — path: `{rel}`"
+        )
+        pdf_pages_list.append((pdf_p, pages, page_cnt))
+    parts.append("## Uploaded PDF Files\n" + "\n".join(file_lines))
+
+    full_sections: list[tuple[Path, str]] = []
+    for pdf_p, pages, page_cnt in pdf_pages_list:
+        marked = "\n\n".join(
+            f"--- PAGE {p_i} of {page_cnt} ---\n{p_txt}"
+            for p_i, p_txt in enumerate(pages, start=1)
+        )
+        full_sections.append((pdf_p, marked))
+
+    total_extracted_chars = sum(len(txt) for _, txt in full_sections)
+    extracted_dump_rel = ""
+    if workspace_dir is not None:
+        att_dir = workspace_dir / "attachments"
+        att_dir.mkdir(parents=True, exist_ok=True)
+        dump_path = att_dir / "_extracted_pdf_text.txt"
+        dump_body = "\n\n".join(
+            f"==================== FILE: {pdf_p.name} ====================\n{txt}"
+            for pdf_p, txt in full_sections
+        )
+        dump_path.write_text(dump_body, encoding="utf-8")
+        try:
+            extracted_dump_rel = str(dump_path.relative_to(workspace_dir))
+        except ValueError:
+            extracted_dump_rel = str(dump_path)
+
+    if total_extracted_chars <= total_max_chars:
+        for pdf_p, txt in full_sections:
+            parts.append(f"## Page-Indexed Text: {pdf_p.name}\n```text\n{txt}\n```")
+    else:
+        if extracted_dump_rel:
+            parts.append(
+                f"## Full Page-Indexed PDF Text File\n"
+                f"Full page-by-page text ({total_extracted_chars} chars, {total_pages} pages) "
+                f"is saved at `{extracted_dump_rel}`. Below is a header preview of EVERY page; "
+                f"read `{extracted_dump_rel}` only if any page title is unclear."
+            )
+        per_page_chars = max(160, min(550, (total_max_chars - 1200) // max(1, total_pages)))
+        for pdf_p, pages, page_cnt in pdf_pages_list:
+            outline_blocks: list[str] = []
+            for p_i, p_txt in enumerate(pages, start=1):
+                head = p_txt[:per_page_chars].strip()
+                if len(p_txt) > per_page_chars:
+                    head += " ..."
+                outline_blocks.append(f"[Page {p_i}/{page_cnt}]\n{head}")
+            parts.append(
+                f"## Page Headers Outline: {pdf_p.name}\n```text\n"
+                + "\n\n".join(outline_blocks)
+                + "\n```"
+            )
+
+    parts.append(
+        "Return ONLY valid JSON with `contest_title` and `problems` "
+        "(each item having ONLY `index`, `name`, `source_pdf`, `start_page`, `end_page`)."
+    )
+    return "\n\n".join(parts)
+
+
+def build_solution_generator_message(
+    problem_dir: Path,
+    *,
+    feedback: str = "",
+) -> str:
+    """Build the user message for `prompts/generate_solution.md` (reference AC C++17 + missing limits)."""
+    parts: list[str] = [f"Workspace problem directory: {problem_dir}"]
+    _append_problem_sections(
+        parts,
+        problem_dir,
+        include_extras=True,
+        include_type=True,
+        include_samples=True,
+    )
+
+    existing_sol = problem_dir / "solutions" / "AC" / "ai_solution.cpp"
+    if feedback.strip() and existing_sol.is_file():
+        prev_src = existing_sol.read_text(encoding="utf-8", errors="replace")[:12000]
+        parts.append(f"## Previous ai_solution.cpp\n```cpp\n{prev_src.rstrip()}\n```")
+
+    if feedback.strip():
+        parts.append(
+            "## Verification Failure Feedback (FIX THIS)\n"
+            f"{feedback.strip()}\n\n"
+            "Fix the bug or compile error and output BOTH the updated ```json``` metadata block "
+            "and the corrected ```cpp``` solution block."
+        )
+    else:
+        parts.append(
+            "Output the ```json``` metadata block (filling any missing `time_limit`, `memory_limit`, "
+            "`input_output`) followed by ONE complete, optimal ```cpp``` C++17 reference AC solution."
+        )
     return "\n\n".join(parts)
 
 

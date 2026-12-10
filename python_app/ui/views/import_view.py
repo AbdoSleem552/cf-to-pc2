@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import dearpygui.dearpygui as dpg
@@ -25,6 +26,48 @@ EXAMPLE_SOURCES: tuple[tuple[str, str], ...] = (
     ("Gym 104857", "https://codeforces.com/gym/104857"),
 )
 
+_IMPORT_SUBTABS: tuple[tuple[str, str], ...] = (
+    ("link", "Codeforces Link"),
+    ("pdf", "Upload PDFs (AI CLI)"),
+)
+
+_CLI_BACKENDS: frozenset[str] = frozenset(
+    {"antigravity_cli", "codex_cli", "qoder_cli", "opencode_cli"}
+)
+
+
+def _open_os_pdf_picker() -> list[str]:
+    """Open a native OS multi-file picker for selecting one or more PDF files."""
+    import tkinter as tk
+    from tkinter import filedialog
+
+    root = tk.Tk()
+    try:
+        root.withdraw()
+        root.attributes("-topmost", True)
+        picked = filedialog.askopenfilenames(
+            title="Select Contest or Problem PDF File(s)",
+            filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")],
+        )
+        return [str(p) for p in picked if str(p).strip()]
+    finally:
+        root.destroy()
+
+
+def _parse_pdf_paths_text(raw: str) -> list[str]:
+    """Split semicolon- or newline-delimited PDF path strings cleanly."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for line in raw.replace(";", "\n").splitlines():
+        cleaned = line.strip().strip('"').strip("'")
+        if not cleaned:
+            continue
+        key = cleaned.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(cleaned)
+    return out
+
 
 class ImportView:
     """First workflow stage: detect a Codeforces contest/gym/group/problem and select problems."""
@@ -41,30 +84,92 @@ class ImportView:
         self._table_rows: list[int | str] = []
         self._rendered_sig: tuple[object, ...] = ()
         self._example_btns: dict[str, int | str] = {}
+        self.active_subtab: str = "link"
+        self._subtab_btns: dict[str, int | str] = {}
+        self._subtab_panels: dict[str, int | str] = {}
+        self._pdf_paths: list[str] = []
+        self._pdf_model_map: dict[str, str] = {}
+        self._pdf_models_sig: tuple[object, ...] = ()
 
         with dpg.group(parent=parent) as self.root:
-            # Top Intake Card
-            with card(themes, kind="card", height=104) as self.intake_card:
-                with dpg.group(horizontal=True):
-                    heading_text("1 · Import Codeforces Source", themes)
-                    dpg.add_spacer(width=14)
+            # Top Intake Card with segmented Link / Upload PDFs sub-tabs (auto-sized so boxes never clip)
+            with card(
+                themes, kind="card", height=0, auto_resize_y=True
+            ) as self.intake_card:
+                with toolbar_row():
+                    heading_text("1 · Import Contest Source", themes)
+                    with dpg.group(horizontal=True):
+                        for tab_key, tab_lbl in _IMPORT_SUBTABS:
+                            tbtn = dpg.add_button(
+                                label=tab_lbl,
+                                user_data=tab_key,
+                                callback=self._on_subtab_clicked,
+                            )
+                            self._subtab_btns[tab_key] = tbtn
+
+                # Sub-tab 1: Codeforces Link / ID
+                with dpg.group(show=True) as self.link_panel:
+                    self._subtab_panels["link"] = self.link_panel
                     dpg.add_text(
                         "Paste a contest, gym, group, or problem URL / ID (detected automatically).",
                         color=PALETTE["muted"],
                     )
+                    with toolbar_row():
+                        self.input_field = dpg.add_input_text(
+                            width=-1,
+                            hint="1950, 104857, /group/.../contest/720395, or /contest/1950/problem/A",
+                            on_enter=True,
+                            callback=self._on_detect,
+                        )
+                        self.detect_btn = dpg.add_button(
+                            label="Detect Source",
+                            callback=self._on_detect,
+                        )
+                        dpg.bind_item_theme(self.detect_btn, themes.primary_btn)
 
-                with toolbar_row():
-                    self.input_field = dpg.add_input_text(
-                        width=-1,
-                        hint="1950, 104857, /group/.../contest/720395, or /contest/1950/problem/A",
-                        on_enter=True,
-                        callback=self._on_detect,
+                # Sub-tab 2: Upload Single or Multiple PDFs -> AI CLI problem extractor
+                with dpg.group(show=False) as self.pdf_panel:
+                    self._subtab_panels["pdf"] = self.pdf_panel
+                    with toolbar_row():
+                        self.pdf_title_input = dpg.add_input_text(
+                            width=-1,
+                            hint="Optional contest title (auto-detected from PDF cover if blank)",
+                        )
+                        with dpg.group(horizontal=True):
+                            dpg.add_text("AI CLI / Model:", color=PALETTE["muted"])
+                            self.pdf_model_combo = dpg.add_combo(
+                                items=["Auto (Active Model)"],
+                                default_value="Auto (Active Model)",
+                                width=240,
+                            )
+                    with toolbar_row():
+                        self.pdf_paths_input = dpg.add_input_text(
+                            width=-1,
+                            hint="Click 'Add PDF(s)...' or paste one or more .pdf paths (separated by ';')",
+                            callback=self._on_pdf_paths_typed,
+                        )
+                        with dpg.group(horizontal=True):
+                            self.pdf_add_btn = dpg.add_button(
+                                label="Add PDF(s)...",
+                                callback=self._on_pick_pdfs,
+                            )
+                            dpg.bind_item_theme(self.pdf_add_btn, themes.secondary_btn)
+                            self.pdf_clear_btn = dpg.add_button(
+                                label="Clear",
+                                callback=self._on_clear_pdfs,
+                            )
+                            dpg.bind_item_theme(self.pdf_clear_btn, themes.subtle_btn)
+                            self.pdf_extract_btn = dpg.add_button(
+                                label="Extract Problems (AI)",
+                                callback=self._on_import_pdfs,
+                            )
+                            dpg.bind_item_theme(
+                                self.pdf_extract_btn, themes.primary_btn
+                            )
+                    self.pdf_summary_txt = dpg.add_text(
+                        "Select 1 contest PDF or multiple per-problem PDFs to extract problem labels & names for Workbench.",
+                        color=PALETTE["muted"],
                     )
-                    self.detect_btn = dpg.add_button(
-                        label="Detect Source",
-                        callback=self._on_detect,
-                    )
-                    dpg.bind_item_theme(self.detect_btn, themes.primary_btn)
 
             # Spacious Problem Queue Card (or Getting-Started Onboarding when empty)
             with card(themes, kind="card", scrollable=True) as self.queue_card:
@@ -229,6 +334,8 @@ class ImportView:
                             )
                             dpg.bind_item_theme(self.stop_btn, themes.danger_btn)
 
+        self.select_subtab("link")
+        self.refresh_pdf_models()
         self.refresh_onboarding()
 
     def _actions_bar_offset(self) -> int:
@@ -236,7 +343,10 @@ class ImportView:
 
     def apply_zoom(self, scale: float) -> None:
         self._zoom = scale
-        dpg.configure_item(self.intake_card, height=max(88, round(104 * scale)))
+        if dpg.does_item_exist(self.pdf_model_combo):
+            dpg.configure_item(
+                self.pdf_model_combo, width=max(190, round(240 * scale))
+            )
         if self.ctrl.current_contest is not None:
             show_actions = bool(self.ctrl.selected_indices) or self.ctrl.busy
             dpg.configure_item(
@@ -244,10 +354,140 @@ class ImportView:
                 height=-self._actions_bar_offset() if show_actions else -1,
             )
 
+    def _on_subtab_clicked(
+        self, _sender: int | str, _app_data: Any, user_data: Any
+    ) -> None:
+        if isinstance(user_data, str) and user_data in self._subtab_panels:
+            self.select_subtab(user_data)
+
+    def select_subtab(self, key: str) -> None:
+        if key not in self._subtab_panels:
+            return
+        self.active_subtab = key
+        for tab_k, panel_id in self._subtab_panels.items():
+            dpg.configure_item(panel_id, show=(tab_k == key))
+        for tab_k, btn_id in self._subtab_btns.items():
+            dpg.bind_item_theme(
+                btn_id,
+                self.themes.subtab_active
+                if tab_k == key
+                else self.themes.subtab_idle,
+            )
+
+    def refresh_pdf_models(self) -> None:
+        """Populate the PDF import AI CLI / Model selector from configured profiles."""
+        if not dpg.does_item_exist(self.pdf_model_combo):
+            return
+        active_prof = self.ctrl.active_profile()
+        enabled_profiles = [p for p in self.ctrl.config.models if p.enabled]
+        cli_first = sorted(
+            enabled_profiles,
+            key=lambda p: (0 if p.backend in _CLI_BACKENDS else 1, p.name.lower()),
+        )
+        sig = (
+            active_prof.id,
+            active_prof.backend,
+            tuple((p.id, p.name, p.backend) for p in cli_first),
+        )
+        if sig == self._pdf_models_sig:
+            return
+        self._pdf_models_sig = sig
+
+        auto_lbl = f"Auto ({active_prof.name} [{active_prof.backend}])"
+        items: list[str] = [auto_lbl]
+        mapping: dict[str, str] = {auto_lbl: ""}
+        for prof in cli_first:
+            tag = "CLI" if prof.backend in _CLI_BACKENDS else prof.backend
+            lbl = f"[{tag}] {prof.name} ({prof.backend})"
+            if lbl not in mapping:
+                items.append(lbl)
+                mapping[lbl] = prof.id
+
+        cur_val = str(dpg.get_value(self.pdf_model_combo) or "")
+        self._pdf_model_map = mapping
+        dpg.configure_item(self.pdf_model_combo, items=items)
+        if cur_val not in mapping:
+            dpg.set_value(self.pdf_model_combo, auto_lbl)
+
+    def _sync_pdf_summary(self) -> None:
+        if not self._pdf_paths:
+            dpg.configure_item(
+                self.pdf_summary_txt,
+                default_value=(
+                    "Select 1 contest PDF or multiple per-problem PDFs to extract "
+                    "problem labels & names for Workbench."
+                ),
+                color=PALETTE["muted"],
+            )
+            return
+        names = [Path(p).name for p in self._pdf_paths]
+        preview = ", ".join(names[:5])
+        if len(names) > 5:
+            preview += f", +{len(names) - 5} more"
+        dpg.configure_item(
+            self.pdf_summary_txt,
+            default_value=f"● {len(names)} PDF(s) queued: {preview}",
+            color=PALETTE["teal"],
+        )
+
+    def set_pdf_paths(self, paths: list[str], *, append: bool = False) -> None:
+        """Update selected PDF paths cleanly (deduplicated) and refresh input + summary."""
+        base = list(self._pdf_paths) if append else []
+        seen = {p.lower() for p in base}
+        for raw in paths:
+            cleaned = str(raw).strip().strip('"').strip("'")
+            if cleaned and cleaned.lower() not in seen:
+                seen.add(cleaned.lower())
+                base.append(cleaned)
+        self._pdf_paths = base
+        dpg.set_value(self.pdf_paths_input, "; ".join(self._pdf_paths))
+        self._sync_pdf_summary()
+
+    def _on_pdf_paths_typed(self, _sender: int | str, app_data: Any) -> None:
+        self._pdf_paths = _parse_pdf_paths_text(str(app_data or ""))
+        self._sync_pdf_summary()
+
+    def _on_pick_pdfs(self) -> None:
+        if self.ctrl.busy:
+            return
+        try:
+            picked = _open_os_pdf_picker()
+        except Exception as exc:  # noqa: BLE001
+            self.ctrl.notify(
+                "File Picker Unavailable",
+                f"Could not open OS file picker ({exc}). Paste .pdf paths directly separated by ';'.",
+                level="warn",
+            )
+            return
+        if picked:
+            self.set_pdf_paths(picked, append=True)
+
+    def _on_clear_pdfs(self) -> None:
+        if self.ctrl.busy:
+            return
+        self.set_pdf_paths([], append=False)
+
+    def _on_import_pdfs(self) -> None:
+        if self.ctrl.busy:
+            return
+        raw_paths = str(dpg.get_value(self.pdf_paths_input) or "")
+        paths = _parse_pdf_paths_text(raw_paths)
+        self._pdf_paths = paths
+        self._sync_pdf_summary()
+        title = str(dpg.get_value(self.pdf_title_input) or "").strip()
+        sel_lbl = str(dpg.get_value(self.pdf_model_combo) or "")
+        model_ref = self._pdf_model_map.get(sel_lbl, "")
+        self.ctrl.import_pdf_contest(
+            paths,
+            contest_title=title,
+            model_ref=model_ref,
+        )
+
     def _on_fill_example(
         self, _sender: int | str, _app_data: Any, user_data: Any
     ) -> None:
         if isinstance(user_data, str) and user_data:
+            self.select_subtab("link")
             dpg.set_value(self.input_field, user_data)
             dpg.focus_item(self.input_field)
 
@@ -286,6 +526,7 @@ class ImportView:
         self.ctrl.open_gym_overview()
 
     def set_grabbed_url(self, url: str) -> None:
+        self.select_subtab("link")
         dpg.set_value(self.input_field, url)
 
     def refresh_onboarding(self) -> None:
@@ -322,9 +563,12 @@ class ImportView:
             )
 
     def refresh_busy_state(self) -> None:
-        """Keep Detect, Dump, Save, and Stop buttons gated accurately while tasks run."""
+        """Keep Detect, PDF import, Dump, Save, and Stop buttons gated accurately while tasks run."""
         busy = bool(self.ctrl.busy)
         set_item_enabled(self.detect_btn, not busy)
+        set_item_enabled(self.pdf_add_btn, not busy)
+        set_item_enabled(self.pdf_clear_btn, not busy)
+        set_item_enabled(self.pdf_extract_btn, not busy)
         set_item_enabled(self.dump_btn, not busy)
         set_item_enabled(self.save_db_btn, not busy)
         set_item_enabled(self.stop_btn, busy)
@@ -347,6 +591,7 @@ class ImportView:
             )
 
     def refresh(self, *, force: bool = False) -> None:
+        self.refresh_pdf_models()
         self.refresh_onboarding()
         self.refresh_busy_state()
 

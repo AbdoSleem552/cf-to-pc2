@@ -127,6 +127,36 @@ async def run_scripted_bucket_check(
             status = "matched" if matched else "ac_failed"
             if matched:
                 matched_count += 1
+                # Persist reference `.ans` outputs from the first passing AC solution
+                # for custom_checker / output_only problems so PC^2 CDP has judge answers.
+                if (
+                    matched_count == 1
+                    and subdir_name in {"custom_checker", "output_only"}
+                    and getattr(res, "testcase_outputs", None)
+                ):
+                    outputs_dir = problem_dir / "outputs"
+                    outputs_dir.mkdir(parents=True, exist_ok=True)
+                    for tc_stem, raw_out in sorted(res.testcase_outputs.items()):
+                        ans_text: str | None = None
+                        if isinstance(raw_out, Path) and raw_out.is_file():
+                            ans_text = raw_out.read_text(
+                                encoding="utf-8", errors="replace"
+                            )
+                        elif isinstance(raw_out, str):
+                            ans_text = raw_out
+                        if ans_text is not None:
+                            (outputs_dir / f"{tc_stem}.ans").write_text(
+                                ans_text, encoding="utf-8"
+                            )
+                            (inputs_dir / f"{tc_stem}.ans").write_text(
+                                ans_text, encoding="utf-8"
+                            )
+                            for rel_ans in (
+                                f"outputs/{tc_stem}.ans",
+                                f"inputs/{tc_stem}.ans",
+                            ):
+                                if rel_ans not in saved_files:
+                                    saved_files.append(rel_ans)
             else:
                 msg = (
                     f"[WARNING] {mode_label} AC solution {sol_name} failed ({actual}: {verdict_line})"

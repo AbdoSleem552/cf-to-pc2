@@ -6,7 +6,8 @@ import json
 import os
 import shutil
 import subprocess
-from collections.abc import Callable
+import uuid
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,42 @@ EFFORT_MAP: dict[str, str] = {
 }
 
 WIN32_SAFE_CMD_LIMIT = 29_000
+
+
+@contextlib.contextmanager
+def prepare_win32_cli_prompt(
+    prompt: str,
+    workspace_dir: Path | None,
+    *,
+    cli_flag_label: str,
+    limit: int = WIN32_SAFE_CMD_LIMIT,
+) -> Iterator[str]:
+    """Return a Windows-safe CLI prompt, spilling oversized prompts into `workspace_dir`."""
+    prompt = prompt.replace("\x00", "")
+    if os.name != "nt" or len(prompt) <= limit:
+        yield prompt
+        return
+
+    if workspace_dir is None:
+        raise RuntimeError(
+            f"Prompt length ({len(prompt)} chars) exceeds Windows CLI limit for `{cli_flag_label}`."
+        )
+
+    workspace_dir.mkdir(parents=True, exist_ok=True)
+    spill_name = f".cf_cli_prompt_{uuid.uuid4().hex[:8]}.md"
+    spill_path = workspace_dir / spill_name
+    spill_path.write_text(prompt, encoding="utf-8")
+    pointer_prompt = (
+        f"Read the complete instructions and input context from `{spill_name}` "
+        f"(full path: `{spill_path}`) in the current workspace directory.\n"
+        "Follow every requirement and output format schema inside that file verbatim, "
+        "and return ONLY the requested final output."
+    )
+    try:
+        yield pointer_prompt
+    finally:
+        with contextlib.suppress(OSError):
+            spill_path.unlink(missing_ok=True)
 
 
 def _prefer_win32_runnable(resolved: str) -> str:
@@ -110,8 +147,9 @@ async def run_streaming_json_cli(
         if stdin_text is not None
         else (asyncio.subprocess.DEVNULL if use_devnull_stdin else None)
     )
+    safe_cmd = [arg.replace("\x00", "") for arg in cmd]
     proc = await asyncio.create_subprocess_exec(
-        *cmd,
+        *safe_cmd,
         stdin=stdin_cfg,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
