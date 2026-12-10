@@ -427,6 +427,14 @@ def main(argv: list[str] | None = None) -> int:
             else (REPO_ROOT / "polygon_exports" / src_dir.name).resolve()
         )
         try:
+            if getattr(args, "gen_testlib", False):
+                from ..ai import generate_polygon_testlib_files_with_ai
+
+                asyncio.run(
+                    generate_polygon_testlib_files_with_ai(
+                        src_dir, model=getattr(args, "model", None)
+                    )
+                )
             exp_res = export_problem_to_polygon_folder(
                 src_dir,
                 dest_dir,

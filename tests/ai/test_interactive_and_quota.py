@@ -839,6 +839,7 @@ def test_gui_branched_canvas_and_interactive_toggle(tmp_path: Path) -> None:
             "output_only_setup",
             "output_only_test_ac",
             "output_only_test_wrong",
+            "polygon_testlib",
             "finish",
         ]
 
@@ -853,6 +854,7 @@ def test_gui_branched_canvas_and_interactive_toggle(tmp_path: Path) -> None:
             "enable_interactive_pipeline",
             "enable_communication_pipeline",
             "enable_output_only_pipeline",
+            "enable_polygon_testlib",
         ):
             app.ctrl.set_node_toggle(key, False)
         assert [s.key for s in build_pipeline_steps(app.ctrl.pipeline_run_config())] == [

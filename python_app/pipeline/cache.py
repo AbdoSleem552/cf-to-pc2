@@ -6,7 +6,43 @@ from pathlib import Path
 from typing import Any
 
 from ..cf import DetectedProblem, is_valid_submission_source, sanitize_filename
-from .models import STEP_CACHE_FILENAME, DumpOptions, ProblemFlowState
+from .models import (
+    STEP_CACHE_FILENAME,
+    DumpOptions,
+    ProblemFlowState,
+    resolve_active_branch,
+)
+
+
+def _has_required_polygon_testlib(prob_dir: Path) -> bool:
+    """Return True if the problem already has all required Polygon `testlib.h` C++ files."""
+    poly_dir = prob_dir / "polygon"
+    has_val = (poly_dir / "validator.cpp").is_file() or (
+        prob_dir / "validator.cpp"
+    ).is_file()
+    if not has_val:
+        return False
+    branch = resolve_active_branch(prob_dir)
+    if branch == "interactive":
+        return any(
+            p.is_file()
+            for p in (
+                poly_dir / "interactor.cpp",
+                prob_dir / "interactive" / "interactor.cpp",
+                prob_dir / "interactor.cpp",
+            )
+        )
+    if branch in {"custom_checker", "output_only"}:
+        return any(
+            p.is_file()
+            for p in (
+                poly_dir / "checker.cpp",
+                prob_dir / "custom_checker" / "checker.cpp",
+                prob_dir / "output_only" / "checker.cpp",
+                prob_dir / "checker.cpp",
+            )
+        )
+    return True
 
 
 def _manifest_solutions_valid(prob_dir: Path) -> bool:
@@ -252,6 +288,24 @@ def _infer_disk_cache(prob_dir: Path, _prob: DetectedProblem) -> dict[str, Any]:
                     pass
                 steps[step_key] = {"status": "done", "detail": detail, "duration_ms": 0}
 
+    if _has_required_polygon_testlib(prob_dir):
+        poly_dir = prob_dir / "polygon"
+        poly_files = (
+            sorted(p.name for p in poly_dir.glob("*.cpp"))
+            if poly_dir.is_dir()
+            else []
+        )
+        saved_files.extend(f"polygon/{name}" for name in poly_files)
+        steps["polygon_testlib"] = {
+            "status": "done",
+            "detail": (
+                f"Cached: {', '.join(poly_files)}"
+                if poly_files
+                else "Cached Polygon testlib C++"
+            ),
+            "duration_ms": 0,
+        }
+
     if not steps:
         return {}
     return {"steps": steps, "saved_files": saved_files, "chat_log": []}
@@ -448,6 +502,10 @@ def is_cached_step_valid(
         return (prob_dir / "statement.md").is_file() and (
             prob_dir / "problem_type.json"
         ).is_file()
+    if step_key == "polygon_testlib":
+        if status == "skipped":
+            return True
+        return _has_required_polygon_testlib(prob_dir)
     scripted_cache_map: dict[str, tuple[str, str, str | None]] = {
         "interactive_setup": ("interactive", "validator.py", "generator.py"),
         "interactive_test_ac": ("interactive", "ac_summary.json", None),

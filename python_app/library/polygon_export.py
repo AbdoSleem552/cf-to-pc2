@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import html as _html
 import json
 import os
 import random
@@ -47,11 +48,16 @@ _EXT_TO_POLYGON_SOURCE_TYPE: dict[str, str] = {
     ".go": "go",
 }
 
+# Polygon's strict WA/TL/RE tags reject a package build if a wrong solution gets
+# a *different* failure verdict on any test (e.g. a CF RE submission getting WA
+# or a CF WA submission hitting TL). Tagging all non-AC buckets as "RJ"
+# (Rejected / Incorrect) verifies every wrong solution fails without false
+# package build failures.
 _BUCKET_TO_POLYGON_TAG: dict[str, str] = {
     "AC": "OK",
-    "WA": "WA",
-    "TLE": "TL",
-    "RE": "RE",
+    "WA": "RJ",
+    "TLE": "RJ",
+    "RE": "RJ",
 }
 
 
@@ -303,16 +309,159 @@ def _parse_io_files(raw: str) -> tuple[str, str]:
     return "stdin", "stdout"
 
 
+_MATH_SPAN_RE = re.compile(
+    r"(\$\$.*?\$\$|\$(?:\\.|[^$\n])+\$|\\\[.*?\\\]|\\\(.*?\\\))",
+    re.DOTALL,
+)
+
+_UNICODE_TEX_MAP: tuple[tuple[str, str], ...] = (
+    ("≤", r"$\le$"),
+    ("≥", r"$\ge$"),
+    ("≠", r"$\ne$"),
+    ("×", r"$\times$"),
+    ("→", r"$\to$"),
+    ("←", r"$\leftarrow$"),
+    ("·", r"$\cdot$"),
+    ("…", r"\dots"),
+    ("−", "-"),
+    ("“", "``"),
+    ("”", "''"),
+    ("‘", "`"),
+    ("’", "'"),
+)
+
+
+def _escape_tex_prose(segment: str) -> str:
+    """Format a non-math prose segment according to Polygon's LaTeX linter rules."""
+    s = _html.unescape(segment)
+    # Remove Markdown image embeds ![alt](path) (Polygon API does not accept binary images)
+    s = re.sub(r"!\[[^\]]*\]\([^)]+\)", "", s)
+    # Remove stray triple-backtick fences (keep inner text cleanly)
+    s = re.sub(r"```[A-Za-z0-9_+-]*\n?", "", s)
+
+    # Protect inline code spans `...` and convert to \t{...} with escaped specials
+    code_placeholders: list[str] = []
+
+    def _stash_code(m: re.Match[str]) -> str:
+        inner = m.group(1)
+        inner = re.sub(r"(?<!\\)([%&#_])", r"\\\1", inner)
+        token = f"\x00CODE{len(code_placeholders)}\x00"
+        code_placeholders.append(f"\\t{{{inner}}}")
+        return token
+
+    s = re.sub(r"`([^`\n]+)`", _stash_code, s)
+
+    # Convert **bold** -> \textbf{...}
+    s = re.sub(r"\*\*(.+?)\*\*", r"\\textbf{\1}", s)
+
+    # Convert straight double quotes "text" -> ``text'' (Polygon linter rule)
+    s = re.sub(r'"([^"\n]+)"', r"``\1''", s)
+    # Any remaining lone straight quote -> ''
+    s = s.replace('"', "''")
+
+    # Convert typographic dashes: " - ", "—", "–" -> " --- " (Polygon linter rule)
+    s = re.sub(r"[ \t]+(?:—|–|-)[ \t]+", " --- ", s)
+    s = s.replace("—", "---").replace("–", "--")
+
+    # Escape unescaped TeX specials outside math mode (including stray lone `$` so
+    # Polygon's TeX transformer never fails with "Unclosed math text")
+    s = re.sub(r"(?<!\\)([%&#_$])", r"\\\1", s)
+
+    # Replace common Unicode math/typography characters
+    for ch, rep in _UNICODE_TEX_MAP:
+        if ch in s:
+            s = s.replace(ch, rep)
+
+    for idx, code_tex in enumerate(code_placeholders):
+        s = s.replace(f"\x00CODE{idx}\x00", code_tex)
+    return s
+
+
+def _normalize_cf_math_delimiters(text: str) -> str:
+    """Convert Codeforces MathJax `$$$...$$$` / `$$$$$$...$$$$$$` to standard Polygon LaTeX."""
+    display_stash: list[str] = []
+
+    def _stash_display(m: re.Match[str]) -> str:
+        inner = m.group(1).strip()
+        tok = f"\x00CFDISP{len(display_stash)}\x00"
+        display_stash.append(f"$${inner}$$")
+        return tok
+
+    # 1) Codeforces display math: $$$$$$...$$$$$$ -> $$...$$
+    text = re.sub(
+        r"(?<!\$)\${6}((?:(?!\${3}).)+?)\${6}(?!\$)",
+        _stash_display,
+        text,
+        flags=re.DOTALL,
+    )
+    # 2) Codeforces inline math: $$$...$$$ -> $...$
+    #    Insert a space if two inline spans were immediately adjacent ($$$a$$$$$$b$$$)
+    #    so they never merge into a display-math `$$`.
+    text = re.sub(
+        r"\${3}((?:(?!\${3}).)+?)\${3}(?=\${3})",
+        r"$\1$ ",
+        text,
+        flags=re.DOTALL,
+    )
+    text = re.sub(
+        r"\${3}((?:(?!\${3}).)+?)\${3}",
+        r"$\1$",
+        text,
+        flags=re.DOTALL,
+    )
+    for idx, disp in enumerate(display_stash):
+        text = text.replace(f"\x00CFDISP{idx}\x00", disp)
+    return text
+
+
+def _sanitize_math_span(seg: str) -> str:
+    """Normalize a matched math span for Polygon's pdflatex/HTML renderer."""
+    if seg.startswith(r"\[") and seg.endswith(r"\]"):
+        seg = f"$${seg[2:-2]}$$"
+    elif seg.startswith(r"\(") and seg.endswith(r"\)"):
+        seg = f"${seg[2:-2]}$"
+    # MathJax-only \lt / \gt macros are undefined in standard pdflatex used by Polygon
+    seg = re.sub(r"\\lt\b", "<", seg)
+    seg = re.sub(r"\\gt\b", ">", seg)
+    return seg
+
+
+def _convert_markdown_bullets(text: str) -> str:
+    """Convert contiguous Markdown bullet lines into LaTeX `itemize` blocks."""
+    out_lines: list[str] = []
+    in_list = False
+    for line in text.splitlines():
+        m = re.match(r"^\s*[-*]\s+(.+)$", line)
+        if m:
+            if not in_list:
+                out_lines.append(r"\begin{itemize}")
+                in_list = True
+            out_lines.append(f"  \\item {m.group(1).strip()}")
+        else:
+            if in_list:
+                out_lines.append(r"\end{itemize}")
+                in_list = False
+            out_lines.append(line)
+    if in_list:
+        out_lines.append(r"\end{itemize}")
+    return "\n".join(out_lines)
+
+
 def _markdown_to_polygon_tex(md_text: str) -> str:
-    """Convert light Markdown formatting into Polygon-friendly TeX."""
+    """Convert Markdown statement text into Polygon-compliant TeX (preserving math spans)."""
     text = md_text.replace("\r\n", "\n").strip()
     if not text:
         return ""
-    # Bold **text** -> \textbf{text}
-    text = re.sub(r"\*\*(.+?)\*\*", r"\\textbf{\1}", text)
-    # Inline code `code` -> \t{code}
-    text = re.sub(r"`([^`\n]+)`", r"\\t{\1}", text)
-    return text
+    text = _normalize_cf_math_delimiters(text)
+    text = _convert_markdown_bullets(text)
+    parts = _MATH_SPAN_RE.split(text)
+    rendered: list[str] = []
+    for idx, seg in enumerate(parts):
+        if not seg:
+            continue
+        # Odd indices are matched math spans ($...$, $$...$$, \[...\], \(...\))
+        rendered.append(_sanitize_math_span(seg) if idx % 2 == 1 else _escape_tex_prose(seg))
+    return "".join(rendered).strip()
 
 
 def split_statement_markdown_for_polygon(stmt_md: str) -> dict[str, str]:
@@ -324,6 +473,13 @@ def split_statement_markdown_for_polygon(stmt_md: str) -> dict[str, str]:
     lines = clean.splitlines()
     # Drop leading H1 problem title (Polygon renders `name` separately)
     if lines and lines[0].lstrip().startswith("# "):
+        lines = lines[1:]
+    # Drop Studio metadata banner (**Time Limit:** ... | **Memory Limit:** ...)
+    while lines and not lines[0].strip():
+        lines = lines[1:]
+    if lines and re.match(
+        r"^\*\*Time Limit:\*\*.*\*\*Memory Limit:\*\*", lines[0].strip(), re.IGNORECASE
+    ):
         lines = lines[1:]
 
     section_map: dict[str, str] = {
@@ -442,8 +598,10 @@ def export_problem_to_polygon_folder(
     checker_type = str(pt.get("checker_type") or "exact_token").strip().lower()
     raw_eps = pt.get("float_epsilon")
     float_eps = float(raw_eps) if isinstance(raw_eps, (int, float)) else None
-    is_interactive = bool(pt.get("is_interactive")) or ptype == "interactive"
     is_communication = ptype == "communication"
+    is_interactive = (ptype == "interactive") or (
+        bool(pt.get("is_interactive")) and not is_communication
+    )
 
     time_limit_ms = _parse_time_limit_ms(str(pj.get("time_limit") or ""))
     memory_limit_mb = _parse_memory_limit_mb(str(pj.get("memory_limit") or ""))
@@ -455,13 +613,16 @@ def export_problem_to_polygon_folder(
         if isinstance(tags_raw, list)
         else str(tags_raw).strip()
     )
+    if not tags_str:
+        tags_str = "interactive" if is_interactive else "implementation"
 
     dest_dir.mkdir(parents=True, exist_ok=True)
     stmt_en_dir = dest_dir / "statement" / "english"
     files_dir = dest_dir / "files"
     sols_dir = dest_dir / "solutions"
     tests_dir = dest_dir / "tests"
-    for d in (stmt_en_dir, files_dir, sols_dir, tests_dir):
+    val_tests_dir = dest_dir / "validator_tests"
+    for d in (stmt_en_dir, files_dir, sols_dir, tests_dir, val_tests_dir):
         if d.exists():
             shutil.rmtree(d)
         d.mkdir(parents=True, exist_ok=True)
@@ -481,41 +642,73 @@ def export_problem_to_polygon_folder(
         if key in sections and sections[key].strip():
             (stmt_en_dir / fname).write_text(sections[key].strip() + "\n", encoding="utf-8")
 
-    # 2) Tests: samples first (marked as sampleCount), then deduplicated inputs/*.in
+    # 2) Tests:
+    #    - Standard/checker/output_only: samples first (marked sampleCount), then deduplicated inputs/*.in
+    #    - Interactive: when secret inputs/*.in exist, use them as the actual validator-checked tests
+    #      and attach samples/*.{in,ans} as statement interaction transcripts (testInputForStatements /
+    #      testOutputForStatements) so validator.cpp never fails on statement transcripts.
     test_payloads: list[tuple[str, bool]] = []
     seen_hashes: set[str] = set()
 
-    def _add_test(content: str, is_sample: bool) -> None:
+    def _norm_nl(content: str) -> str:
         norm = content.replace("\r\n", "\n")
         if not norm.endswith("\n"):
             norm += "\n"
+        return norm
+
+    def _add_test(content: str, is_sample: bool) -> None:
+        norm = _norm_nl(content)
         h = hashlib.sha256(norm.encode("utf-8")).hexdigest()
         if not is_sample and h in seen_hashes:
             return
         seen_hashes.add(h)
         test_payloads.append((norm, is_sample))
 
+    sample_pairs: list[tuple[str, str]] = []
     samples_src_dir = problem_dir / "samples"
     if samples_src_dir.is_dir():
         for sf in sorted(samples_src_dir.glob("*.in")):
-            _add_test(sf.read_text(encoding="utf-8", errors="replace"), is_sample=True)
+            s_in = sf.read_text(encoding="utf-8", errors="replace")
+            ans_f = sf.with_suffix(".ans")
+            if not ans_f.is_file():
+                ans_f = sf.with_suffix(".out")
+            s_out = ans_f.read_text(encoding="utf-8", errors="replace") if ans_f.is_file() else ""
+            sample_pairs.append((s_in, s_out))
     elif isinstance(pj.get("samples"), list):
         for s_item in pj["samples"]:
             if isinstance(s_item, dict):
                 s_in = str(s_item.get("input_text") or s_item.get("input") or "")
+                s_out = str(s_item.get("output_text") or s_item.get("output") or "")
                 if s_in.strip():
-                    _add_test(s_in, is_sample=True)
-
-    sample_count = sum(1 for _txt, is_s in test_payloads if is_s)
+                    sample_pairs.append((s_in, s_out))
 
     inputs_src_dir = problem_dir / "inputs"
-    if inputs_src_dir.is_dir():
-        for inf in sorted(inputs_src_dir.glob("*.in")):
+    input_files = sorted(inputs_src_dir.glob("*.in")) if inputs_src_dir.is_dir() else []
+
+    stmt_overrides: dict[int, tuple[str, str]] = {}
+    if is_interactive and input_files:
+        for inf in input_files:
+            _add_test(inf.read_text(encoding="utf-8", errors="replace"), is_sample=False)
+        sample_count = min(len(sample_pairs), len(test_payloads))
+        for s_idx in range(sample_count):
+            stmt_overrides[s_idx + 1] = sample_pairs[s_idx]
+    else:
+        for s_in, _s_out in sample_pairs:
+            _add_test(s_in, is_sample=True)
+        sample_count = sum(1 for _txt, is_s in test_payloads if is_s)
+        for inf in input_files:
             _add_test(inf.read_text(encoding="utf-8", errors="replace"), is_sample=False)
 
     pad_w = max(2, len(str(len(test_payloads))))
     for idx, (txt, _is_s) in enumerate(test_payloads, start=1):
-        (tests_dir / f"{idx:0{pad_w}d}.txt").write_text(txt, encoding="utf-8")
+        stem = f"{idx:0{pad_w}d}"
+        (tests_dir / f"{stem}.txt").write_text(txt, encoding="utf-8")
+        if idx in stmt_overrides:
+            s_in_ov, s_out_ov = stmt_overrides[idx]
+            if s_in_ov.strip():
+                (tests_dir / f"{stem}.stmt.in").write_text(_norm_nl(s_in_ov), encoding="utf-8")
+            if s_out_ov.strip():
+                (tests_dir / f"{stem}.stmt.out").write_text(_norm_nl(s_out_ov), encoding="utf-8")
 
     # 3) Solutions from solutions/{AC,WA,TLE,RE}/
     polygon_solutions: list[dict[str, str]] = []
@@ -559,13 +752,21 @@ def export_problem_to_polygon_folder(
 
     # Check if user/problem already has native C++ checker/interactor/validator files
     cpp_candidates = (
+        (problem_dir / "polygon" / "checker.cpp", "checker.cpp", "checker"),
         (problem_dir / "custom_checker" / "checker.cpp", "checker.cpp", "checker"),
         (problem_dir / "output_only" / "checker.cpp", "checker.cpp", "checker"),
+        (problem_dir / "checker.cpp", "checker.cpp", "checker"),
+        (problem_dir / "polygon" / "interactor.cpp", "interactor.cpp", "interactor"),
         (problem_dir / "interactive" / "interactor.cpp", "interactor.cpp", "interactor"),
+        (problem_dir / "interactor.cpp", "interactor.cpp", "interactor"),
+        (problem_dir / "polygon" / "validator.cpp", "validator.cpp", "validator"),
         (problem_dir / "validator.cpp", "validator.cpp", "validator"),
     )
     has_custom_checker_cpp = False
+    added_roles: set[str] = set()
     for src_p, out_name, role in cpp_candidates:
+        if role in added_roles:
+            continue
         if src_p.is_file():
             shutil.copy2(src_p, files_dir / out_name)
             sources.append(
@@ -576,6 +777,7 @@ def export_problem_to_polygon_folder(
                     "role": role,
                 }
             )
+            added_roles.add(role)
             if role == "checker":
                 has_custom_checker_cpp = True
 
@@ -598,6 +800,47 @@ def export_problem_to_polygon_folder(
             warnings.append(
                 "Polygon interactors require testlib.h C++; saved Python validator at files/clics_validator.py for reference."
             )
+
+    # 5) Validator tests (eliminates Polygon's "No validator tests" warning)
+    polygon_validator_tests: list[dict[str, str]] = []
+    if "validator" in added_roles:
+        custom_vt_dir = problem_dir / "polygon" / "validator_tests"
+        if custom_vt_dir.is_dir():
+            for vt_idx, vtf in enumerate(sorted(custom_vt_dir.iterdir()), start=1):
+                if not vtf.is_file():
+                    continue
+                suf = vtf.suffix.lower()
+                if suf == ".valid":
+                    verdict = "VALID"
+                elif suf == ".invalid":
+                    verdict = "INVALID"
+                else:
+                    continue
+                out_name = f"{vt_idx:02d}_{verdict.lower()}.txt"
+                content = _norm_nl(vtf.read_text(encoding="utf-8", errors="replace"))
+                (val_tests_dir / out_name).write_text(content, encoding="utf-8")
+                polygon_validator_tests.append(
+                    {"path": f"validator_tests/{out_name}", "verdict": verdict}
+                )
+        if not polygon_validator_tests and test_payloads:
+            # Pick the smallest valid test input as a guaranteed VALID test, and append an extra
+            # garbage line after it to guarantee an INVALID test (triggers inf.readEof() failure).
+            smallest_valid = min((txt for txt, _is_s in test_payloads), key=len)
+            (val_tests_dir / "01_valid.txt").write_text(smallest_valid, encoding="utf-8")
+            polygon_validator_tests.append(
+                {"path": "validator_tests/01_valid.txt", "verdict": "VALID"}
+            )
+            invalid_txt = (
+                smallest_valid.rstrip("\n")
+                + "\n__INVALID_EXTRA_LINE__ -999999999999999999\n"
+            )
+            (val_tests_dir / "02_invalid.txt").write_text(invalid_txt, encoding="utf-8")
+            polygon_validator_tests.append(
+                {"path": "validator_tests/02_invalid.txt", "verdict": "INVALID"}
+            )
+
+    if not polygon_validator_tests and val_tests_dir.exists():
+        shutil.rmtree(val_tests_dir)
 
     if (problem_dir / "images").is_dir() and any((problem_dir / "images").iterdir()):
         img_dest = dest_dir / "images"
@@ -630,6 +873,7 @@ def export_problem_to_polygon_folder(
         "sources": sources,
         "solutions": polygon_solutions,
         "tests": {"dir": "tests"},
+        "validatorTests": polygon_validator_tests,
         "package": {"full": bool(full_package), "verify": bool(verify_package)},
     }
     if not has_custom_checker_cpp:
@@ -652,6 +896,7 @@ def export_problem_to_polygon_folder(
         "test_count": len(test_payloads),
         "sample_count": sample_count,
         "solution_count": len(polygon_solutions),
+        "validator_test_count": len(polygon_validator_tests),
         "checker": (
             next((s["name"] for s in sources if s.get("role") == "checker"), builtin_checker)
         ),
@@ -688,9 +933,10 @@ def load_polygon_folder(folder: Path) -> dict[str, Any]:
     config.setdefault("solutions", [])
     config.setdefault("statement", {})
     config.setdefault("tests", {})
+    config.setdefault("validatorTests", [])
     config.setdefault("package", {})
 
-    for entry in [*config["sources"], *config["solutions"]]:
+    for entry in [*config["sources"], *config["solutions"], *config["validatorTests"]]:
         rel = Path(str(entry["path"]))
         full = rel if rel.is_absolute() else (folder / rel)
         if not full.is_file():
@@ -734,6 +980,8 @@ def build_polygon_steps(
         "interactor": "problem.setInteractor",
     }
     checker_set = False
+    interactor_set = False
+    validator_set = False
     for src in config.get("sources") or []:
         rel = Path(str(src["path"]))
         full = rel if rel.is_absolute() else (folder / rel)
@@ -756,6 +1004,10 @@ def build_polygon_steps(
             )
             if role == "checker":
                 checker_set = True
+            elif role == "interactor":
+                interactor_set = True
+            elif role == "validator":
+                validator_set = True
 
     builtin_chk = str(config.get("checker") or "").strip()
     if builtin_chk and not checker_set:
@@ -766,6 +1018,16 @@ def build_polygon_steps(
                 f"Set built-in checker: {builtin_chk}",
             )
         )
+    explicit_interactor = str(config.get("interactor") or "").strip()
+    if explicit_interactor and not interactor_set:
+        steps.append(
+            PolygonStep(
+                "problem.setInteractor",
+                {"interactor": explicit_interactor},
+                f"Set interactor: {explicit_interactor}",
+            )
+        )
+        interactor_set = True
 
     stmt_cfg = config.get("statement") or {}
     if isinstance(stmt_cfg, dict) and stmt_cfg:
@@ -812,6 +1074,16 @@ def build_polygon_steps(
                 ).strip()
             if idx <= sample_count:
                 t_params["testUseInStatements"] = True
+            stmt_in_f = tf.with_name(f"{tf.stem}.stmt.in")
+            stmt_out_f = tf.with_name(f"{tf.stem}.stmt.out")
+            if stmt_in_f.is_file():
+                t_params["testInputForStatements"] = stmt_in_f.read_text(
+                    encoding="utf-8", errors="replace"
+                )
+            if stmt_out_f.is_file():
+                t_params["testOutputForStatements"] = stmt_out_f.read_text(
+                    encoding="utf-8", errors="replace"
+                )
             steps.append(
                 PolygonStep(
                     "problem.saveTest",
@@ -819,6 +1091,27 @@ def build_polygon_steps(
                     f"Upload test {idx}/{len(test_files)}"
                     + (" [sample]" if idx <= sample_count else "")
                     + (" (overwrite)" if idx <= existing_tests else ""),
+                )
+            )
+
+    val_tests = list(config.get("validatorTests") or [])
+    if validator_set and val_tests:
+        for vt_idx, vt in enumerate(val_tests, start=1):
+            rel = Path(str(vt["path"]))
+            full = rel if rel.is_absolute() else (folder / rel)
+            verdict = str(vt.get("verdict") or "VALID").upper()
+            if verdict not in {"VALID", "INVALID"}:
+                verdict = "VALID"
+            steps.append(
+                PolygonStep(
+                    "problem.saveValidatorTest",
+                    {
+                        "testIndex": vt_idx,
+                        "testInput": full.read_text(encoding="utf-8", errors="replace"),
+                        "testVerdict": verdict,
+                        "checkExisting": False,
+                    },
+                    f"Upload validator test {vt_idx}/{len(val_tests)} [{verdict}]",
                 )
             )
 
@@ -854,7 +1147,8 @@ def build_polygon_steps(
         )
     )
 
-    if build_package:
+    missing_interactor = bool(config.get("interactive")) and not interactor_set
+    if build_package and not missing_interactor:
         pkg = config.get("package") or {}
         steps.append(
             PolygonStep(
@@ -929,19 +1223,22 @@ def push_polygon_folder(
     )
 
     existing_tests = 0
+    current_tests: list[Any] = []
+    testset_name = str(config.get("testset") or "tests")
     if client.problem_id is None:
         _emit(0.04, f"Creating Polygon problem '{config['name']}'...")
         client.create_problem(str(config["name"]))
     else:
         _emit(0.04, f"Inspecting existing Polygon problem #{client.problem_id}...")
-        current_tests = (
+        raw_tests = (
             client.call(
                 "problem.tests",
-                {"testset": str(config.get("testset") or "tests"), "noInputs": True},
+                {"testset": testset_name, "noInputs": True},
             )
             or []
         )
-        existing_tests = len(current_tests) if isinstance(current_tests, list) else 0
+        current_tests = list(raw_tests) if isinstance(raw_tests, list) else []
+        existing_tests = len(current_tests)
 
     steps = build_polygon_steps(
         config,
@@ -949,13 +1246,75 @@ def push_polygon_folder(
         existing_tests=existing_tests,
         build_package=build_package,
     )
+
+    # When re-uploading tests to an existing Polygon problem, Polygon rejects any
+    # saveTest whose content matches another slot ("Test coincides with test #K").
+    # Clear the old testset first via problem.deleteTest so new indices & counts
+    # replace cleanly without collisions or stale trailing tests.
+    has_new_tests = any(s.method == "problem.saveTest" for s in steps)
+    if client.problem_id is not None and existing_tests > 0 and has_new_tests:
+        existing_indices = sorted(
+            int(t["index"])
+            for t in (current_tests if isinstance(current_tests, list) else [])
+            if isinstance(t, dict) and t.get("index") is not None
+        ) or list(range(1, existing_tests + 1))
+        _emit(
+            0.06,
+            f"Clearing {len(existing_indices)} existing test(s) on Polygon #{client.problem_id}...",
+        )
+        try:
+            client.call(
+                "problem.deleteTest",
+                {
+                    "testset": testset_name,
+                    "testIndices": ",".join(str(i) for i in existing_indices),
+                },
+            )
+            existing_tests = 0
+            steps = build_polygon_steps(
+                config,
+                folder,
+                existing_tests=0,
+                build_package=build_package,
+            )
+        except PolygonError:
+            pass
+
     total = max(1, len(steps))
     package_info: dict[str, Any] | None = None
+    _coincide_re = re.compile(r"coincides with test #(\d+)", re.IGNORECASE)
 
     for idx, step in enumerate(steps, start=1):
         pct = 0.08 + (0.78 if wait_for_build else 0.90) * (idx / total)
         _emit(pct, f"[{idx}/{total}] {step.note}...")
-        res = client.call(step.method, step.params)
+        if step.method == "problem.saveTest":
+            # Fallback collision resolver in case deleteTest could not clear old slots:
+            # temporarily swap the colliding slot with a unique placeholder, then retry.
+            for _attempt in range(4):
+                try:
+                    res = client.call(step.method, step.params)
+                    break
+                except PolygonError as exc:
+                    m = _coincide_re.search(str(exc))
+                    cur_idx = int(step.params.get("testIndex") or 0)
+                    if not m:
+                        raise
+                    other_idx = int(m.group(1))
+                    if other_idx == cur_idx:
+                        raise
+                    client.call(
+                        "problem.saveTest",
+                        {
+                            "testset": str(step.params.get("testset") or testset_name),
+                            "testIndex": other_idx,
+                            "testInput": f"__cf2pc2_swap_{other_idx}_{make_rand()}__\n",
+                            "checkExisting": False,
+                        },
+                    )
+            else:
+                res = client.call(step.method, step.params)
+        else:
+            res = client.call(step.method, step.params)
         if step.method == "problem.buildPackage" and isinstance(res, dict):
             package_info = res
 
@@ -979,6 +1338,13 @@ def push_polygon_folder(
                 )
             time.sleep(max(0.5, poll_interval))
 
+    package_skipped_reason = ""
+    if build_package and not any(s.method == "problem.buildPackage" for s in steps):
+        package_skipped_reason = (
+            "Skipped problem.buildPackage: interactive problem has no C++ testlib.h "
+            "interactor.cpp yet (statement, tests, and solutions were committed cleanly)."
+        )
+
     _emit(1.0, f"Pushed to Polygon problem #{client.problem_id} ({client.calls} API calls).")
     return {
         "dry_run": False,
@@ -989,6 +1355,7 @@ def push_polygon_folder(
         "api_calls": client.calls,
         "step_count": len(steps),
         "package": package_info,
+        "package_skipped_reason": package_skipped_reason,
     }
 
 

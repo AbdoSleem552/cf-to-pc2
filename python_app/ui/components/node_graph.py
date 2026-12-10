@@ -131,6 +131,7 @@ _SHORT_TITLES: dict[str, str] = {
     "output_only_setup": "Out-Only Setup",
     "output_only_test_ac": "Out-Only AC",
     "output_only_test_wrong": "Out-Only Wrong",
+    "polygon_testlib": "Polygon Testlib",
     "finish": "Complete",
 }
 
@@ -934,7 +935,11 @@ class WorkflowNodeGraph:
             return all_keys
         if not self._active_only:
             return all_keys
-        wanted = set(_TRUNK_KEYS) | set(_LANE_KEYS.get(branch, _LANE_KEYS["standard"])) | {"finish"}
+        wanted = (
+            set(_TRUNK_KEYS)
+            | set(_LANE_KEYS.get(branch, _LANE_KEYS["standard"]))
+            | {"polygon_testlib", "finish"}
+        )
         for st in steps:
             if st.status in {"running", "done", "failed"}:
                 wanted.add(st.key)
@@ -990,7 +995,7 @@ class WorkflowNodeGraph:
 
         stage2_linear = [k for k in pre_check_seq if k in visible]
         stage2_checks = [k for k in check_seq if k in visible]
-        has_finish = "finish" in visible
+        tail_keys: list[str] = [k for k in ("polygon_testlib", "finish") if k in visible]
 
         known_ordered = (
             (["fetch_statement"] if has_fetch else [])
@@ -1000,7 +1005,7 @@ class WorkflowNodeGraph:
             + stage1_tail
             + stage2_linear
             + stage2_checks
-            + (["finish"] if has_finish else [])
+            + tail_keys
         )
         extras = [s.key for s in steps if s.key in visible and s.key not in known_ordered]
 
@@ -1078,7 +1083,7 @@ class WorkflowNodeGraph:
         s2_cols = (
             len(stage2_linear)
             + (1 if stage2_checks else 0)
-            + (1 if has_finish else 0)
+            + len(tail_keys)
         )
         s2_rows = max(len(stage2_checks), 1)
         s2_mid_y = s2_top_y + (s2_rows - 1) * row_pitch * 0.5
@@ -1097,9 +1102,10 @@ class WorkflowNodeGraph:
                 )
                 s2_keys.add(ck)
             s2_col += 1
-        if has_finish:
-            pos["finish"] = (self._ORIGIN_X + s2_col * self._PITCH_X, s2_mid_y)
-            s2_keys.add("finish")
+        for tk in tail_keys:
+            pos[tk] = (self._ORIGIN_X + s2_col * self._PITCH_X, s2_mid_y)
+            s2_keys.add(tk)
+            s2_col += 1
 
         self._stage1_keys = s1_keys
         self._stage2_keys = s2_keys
@@ -1260,11 +1266,11 @@ class WorkflowNodeGraph:
                 pos[sk] = (self._ORIGIN_X + t_col * self._PITCH_X, mid_y)
                 t_col += 1
 
-        if "finish" in visible:
-            pos["finish"] = (
-                max_branch_right + self._LANE_PAD_X * 2.0 + self._CONTAINER_MIN_GAP_X,
-                mid_y,
-            )
+        tail_x = max_branch_right + self._LANE_PAD_X * 2.0 + self._CONTAINER_MIN_GAP_X
+        for tail_i, tk in enumerate(
+            [k for k in ("polygon_testlib", "finish") if k in visible]
+        ):
+            pos[tk] = (tail_x + tail_i * self._PITCH_X, mid_y)
 
         extra_y = cur_y + 20.0
         extra_idx = 0
@@ -1366,6 +1372,11 @@ class WorkflowNodeGraph:
             for dst in post_prep_targets:
                 _add(src, dst, "next")
 
+        tail_keys: list[str] = [k for k in ("polygon_testlib", "finish") if k in visible]
+        tail_entry = tail_keys[0] if tail_keys else None
+        for a, b in itertools.pairwise(tail_keys):
+            _add(a, b, "next")
+
         # Determine single-branch vs multi-branch wiring after detect_type
         is_multi_branch = len(setup_candidates) >= 2
         if is_multi_branch:
@@ -1391,15 +1402,15 @@ class WorkflowNodeGraph:
                     last = chain[-1]
                     for ck in chks:
                         _add(last, ck, "next")
-                        if "finish" in visible:
-                            _add(ck, "finish", "next")
-                    if not chks and "finish" in visible:
-                        _add(last, "finish", "next")
+                        if tail_entry:
+                            _add(ck, tail_entry, "next")
+                    if not chks and tail_entry:
+                        _add(last, tail_entry, "next")
                 elif setup_k in visible:
                     seq = (
                         [setup_k]
                         + [k for k in chk_seq if k in visible]
-                        + (["finish"] if "finish" in visible else [])
+                        + ([tail_entry] if tail_entry else [])
                     )
                     for a, b in itertools.pairwise(seq):
                         _add(a, b, "next")
@@ -1430,19 +1441,19 @@ class WorkflowNodeGraph:
                 last_lin = s2_lin[-1]
                 for ck in s2_chks:
                     _add(last_lin, ck, "next")
-                if not s2_chks and "finish" in visible:
-                    _add(last_lin, "finish", "next")
+                if not s2_chks and tail_entry:
+                    _add(last_lin, tail_entry, "next")
             elif s2_chks:
                 for src in s1_sources:
                     for ck in s2_chks:
                         _add(src, ck, "next")
-            elif "finish" in visible:
+            elif tail_entry:
                 for src in s1_sources:
-                    _add(src, "finish", "next")
+                    _add(src, tail_entry, "next")
 
             for ck in s2_chks:
-                if "finish" in visible:
-                    _add(ck, "finish", "next")
+                if tail_entry:
+                    _add(ck, tail_entry, "next")
 
         # Keep all cycle repair arcs & any custom-step edges from flow.edges
         known_all = (
@@ -1455,6 +1466,7 @@ class WorkflowNodeGraph:
                 "detect_type",
                 "dump_solutions",
                 "generate_solution",
+                "polygon_testlib",
                 "finish",
             }
             | {

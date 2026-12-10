@@ -15,6 +15,7 @@ from ..ai import (
     generate_custom_checker_suite_with_ai,
     generate_interactive_suite_with_ai,
     generate_output_only_suite_with_ai,
+    generate_polygon_testlib_files_with_ai,
     generate_reference_solution_with_ai,
     generate_standard_tests_with_ai,
     make_checker_setup_pipeline_step,
@@ -25,6 +26,7 @@ from ..ai import (
     make_interactive_setup_pipeline_step,
     make_output_only_setup_pipeline_step,
     make_pdf_extract_pipeline_step,
+    make_polygon_testlib_pipeline_step,
     update_generator_with_ai,
 )
 from ..bridge import CodeforcesBridgeServer
@@ -92,6 +94,7 @@ class PipelineRunConfig:
     enable_interactive_pipeline: bool = True
     enable_communication_pipeline: bool = True
     enable_output_only_pipeline: bool = True
+    enable_polygon_testlib: bool = True
 
 
 @dataclass(slots=True)
@@ -161,6 +164,8 @@ def build_pipeline_steps(
                     make_output_only_test_ac_pipeline_step(max_ac=cfg.max_ac, pc2_dir=pc2_path),
                 ]
             )
+        if cfg.enable_polygon_testlib:
+            steps.append(make_polygon_testlib_pipeline_step(model=model_ref))
         steps.append(make_finish_pipeline_step())
         return steps
 
@@ -240,6 +245,8 @@ def build_pipeline_steps(
                 make_output_only_test_wrong_pipeline_step(pc2_dir=pc2_path),
             ]
         )
+    if cfg.enable_polygon_testlib:
+        steps.append(make_polygon_testlib_pipeline_step(model=model_ref))
     if any_scripted_branch:
         steps.append(make_finish_pipeline_step())
     return steps
@@ -509,6 +516,22 @@ def build_single_step_spec(
                 prob_dir, model=model_ref, on_chat_event=on_chat
             ),
             finish_handler=_finish_sol,
+        )
+
+    if step_key == "polygon_testlib":
+        def _finish_poly(result: dict[str, Any], flow: ProblemFlowState) -> str:
+            generated = list(result.get("generated") or [])
+            _append_saved_files(flow, generated)
+            names = ", ".join(Path(r).name for r in generated)
+            return f"Generated {names}" if names else "Polygon testlib C++ ready"
+
+        return SingleStepSpec(
+            step_key="polygon_testlib",
+            step_label="Polygon Testlib (AI)",
+            coro_factory=lambda prob_dir, on_chat: generate_polygon_testlib_files_with_ai(
+                prob_dir, force=True, model=model_ref, on_chat_event=on_chat
+            ),
+            finish_handler=_finish_poly,
         )
 
     scripted_setup_specs: dict[str, tuple[str, str, str, str, str, Any]] = {

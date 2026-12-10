@@ -6,16 +6,20 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
+from python_app.ai import generate_polygon_testlib_files_with_ai
 from python_app.cli import build_parser
 from python_app.cli import main as cli_main
 from python_app.library import (
     PolygonError,
     api_signature,
+    build_polygon_steps,
     canonical_string,
     export_problem_to_polygon_folder,
+    load_polygon_folder,
     push_polygon_folder,
     signed_pairs,
     split_statement_markdown_for_polygon,
@@ -49,16 +53,28 @@ def test_polygon_api_signature_matches_official_vector() -> None:
 def test_split_statement_markdown_for_polygon() -> None:
     md = (
         "# A. Sum Two\n\n"
-        "Given **two** integers `a` and `b`, compute $a + b$.\n\n"
-        "## Input\nTwo integers $a, b$.\n\n"
+        'Given **two** integers `a_1` and `b`, print "YES" - if $a_1 + b \\le 10^9$ (100% valid).\n\n'
+        "## Input\n- First line - integer $a_1 \\le 10$ with \"quotes\" & 50% rate.\n"
+        "- Second line: `b_2` value.\n\n"
         "## Output\nSingle integer.\n\n"
         "## Examples\n1 2 -> 3\n\n"
         "## Note\nUse 64-bit integers.\n"
     )
     parts = split_statement_markdown_for_polygon(md)
     assert r"\textbf{two}" in parts["legend"]
-    assert r"\t{a}" in parts["legend"]
-    assert "Two integers" in parts["input"]
+    assert r"\t{a\_1}" in parts["legend"]
+    assert "``YES''" in parts["legend"]
+    assert '"' not in parts["legend"]
+    assert " --- " in parts["legend"]
+    assert r"100\%" in parts["legend"]
+    assert r"$a_1 + b \le 10^9$" in parts["legend"]
+    # Input section has Polygon-compliant quotes, --- dash, escaped &, %, and itemize
+    assert r"\begin{itemize}" in parts["input"]
+    assert "``quotes''" in parts["input"]
+    assert '"' not in parts["input"]
+    assert " --- " in parts["input"]
+    assert r"\&" in parts["input"]
+    assert r"50\%" in parts["input"]
     assert "Single integer." in parts["output"]
     assert "64-bit" in parts["notes"]
     assert "1 2 -> 3" not in parts["output"]
@@ -137,7 +153,7 @@ def test_export_problem_to_polygon_folder_and_cli_dry_run(tmp_path: Path) -> Non
     assert cfg["inputFile"] == "stdin"
     assert cfg["outputFile"] == "stdout"
     assert cfg["tags"] == "math, implementation"
-    assert [s["tag"] for s in cfg["solutions"]] == ["MA", "OK", "WA", "TL"]
+    assert [s["tag"] for s in cfg["solutions"]] == ["MA", "OK", "RJ", "RJ"]
     assert (dest / "statement" / "english" / "legend.tex").is_file()
     assert (dest / "statement" / "english" / "input.tex").is_file()
     assert (dest / "statement" / "english" / "output.tex").is_file()
@@ -247,6 +263,391 @@ def test_push_polygon_folder_verifies_signatures_against_mock_http_server(
                 base_url=base_url,
                 pause=0.0,
             )
+
+        # Interactive problem without C++ interactor.cpp commits cleanly & skips buildPackage
+        int_src = tmp_path / "I"
+        _seed_studio_problem(int_src, ptype="interactive")
+        int_dest = tmp_path / "poly_int"
+        export_problem_to_polygon_folder(int_src, int_dest)
+        received.clear()
+        int_res = push_polygon_folder(
+            int_dest,
+            api_key=api_key,
+            api_secret=api_secret,
+            base_url=base_url,
+            pause=0.0,
+        )
+        int_methods = [m for m, _p in received]
+        assert "problem.commitChanges" in int_methods
+        assert "problem.buildPackage" not in int_methods
+        assert "interactor.cpp" in int_res["package_skipped_reason"]
+
+        # Interactive problem WITH polygon/validator.cpp + polygon/interactor.cpp uploads both & builds package!
+        (int_src / "polygon").mkdir()
+        (int_src / "polygon" / "validator.cpp").write_text(
+            '#include "testlib.h"\nint main(int argc,char*argv[]){registerValidation(argc,argv);inf.readEof();}\n',
+            encoding="utf-8",
+        )
+        (int_src / "polygon" / "interactor.cpp").write_text(
+            '#include "testlib.h"\nint main(int argc,char*argv[]){registerInteraction(argc,argv);quitf(_ok,"ok");}\n',
+            encoding="utf-8",
+        )
+        int_dest_full = tmp_path / "poly_int_full"
+        export_problem_to_polygon_folder(int_src, int_dest_full)
+        received.clear()
+        int_full_res = push_polygon_folder(
+            int_dest_full,
+            api_key=api_key,
+            api_secret=api_secret,
+            base_url=base_url,
+            pause=0.0,
+        )
+        full_methods = [m for m, _p in received]
+        assert "problem.setValidator" in full_methods
+        assert "problem.setInteractor" in full_methods
+        assert "problem.buildPackage" in full_methods
+        assert int_full_res["package_skipped_reason"] == ""
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+@pytest.mark.asyncio
+async def test_generate_polygon_testlib_files_with_ai_saves_validator_and_interactor(
+    tmp_path: Path,
+) -> None:
+    prob_dir = tmp_path / "IntProb"
+    _seed_studio_problem(prob_dir, ptype="interactive")
+    (prob_dir / "interactive").mkdir()
+    (prob_dir / "interactive" / "validator.py").write_text("import sys; sys.exit(42)\n", encoding="utf-8")
+
+    fake_reply = (
+        "### `validator.cpp`\n```cpp\n"
+        '#include "testlib.h"\n'
+        "int main(int argc, char* argv[]) { registerValidation(argc, argv); inf.readEof(); }\n"
+        "```\n\n"
+        "### `interactor.cpp`\n```cpp\n"
+        '#include "testlib.h"\n'
+        'int main(int argc, char* argv[]) { registerInteraction(argc, argv); quitf(_ok, "ok"); }\n'
+        "```\n"
+    )
+    with patch("python_app.ai.generation.run_prompt_with_agent", return_value=fake_reply) as mock_run:
+        res = await generate_polygon_testlib_files_with_ai(prob_dir, model="mock-model")
+
+    assert mock_run.await_count == 1
+    assert mock_run.call_args.args[0] == "polygon_testlib"
+    assert sorted(res["generated"]) == ["polygon/interactor.cpp", "polygon/validator.cpp"]
+    assert (prob_dir / "polygon" / "validator.cpp").is_file()
+    assert (prob_dir / "polygon" / "interactor.cpp").is_file()
+
+    # Second call with force=False skips cleanly since files already exist
+    with patch("python_app.ai.generation.run_prompt_with_agent") as mock_skip:
+        res2 = await generate_polygon_testlib_files_with_ai(prob_dir)
+    assert mock_skip.await_count == 0
+    assert res2["skipped"] is True
+
+    # ProblemDatabase preserves polygon/ C++ files when saving to library
+    from python_app.bridge import CodeforcesBridgeServer
+    from python_app.cf import SolutionDumpConfig, SolutionFetcher
+    from python_app.library import ProblemDatabase
+    from python_app.pipeline.cache import is_cached_step_valid, load_problem_step_cache
+    from python_app.pipeline.models import DumpOptions
+    from python_app.services import (
+        PipelineRunConfig,
+        build_pipeline_steps,
+        build_single_step_spec,
+    )
+
+    db = ProblemDatabase(tmp_path / "problems_db")
+    entry = db.add_from_problem_dir(prob_dir)
+    db_dir = entry.entry_dir(db.db_dir)
+    assert (db_dir / "polygon" / "validator.cpp").is_file()
+    assert (db_dir / "polygon" / "interactor.cpp").is_file()
+
+    # Step cache recognizes polygon_testlib as done & valid
+    inferred = load_problem_step_cache(db_dir, None)
+    assert inferred == {}  # no step_cache.json yet without prob
+    assert is_cached_step_valid("polygon_testlib", "done", db_dir, None, DumpOptions()) is True  # type: ignore[arg-type]
+
+    # build_pipeline_steps includes polygon_testlib right before finish
+    server = CodeforcesBridgeServer(host="127.0.0.1", port=0)
+    cfg = PipelineRunConfig(
+        model_ref="mock-model",
+        pc2_dir=None,
+        max_ac=2,
+        solution_config=SolutionDumpConfig(),
+        solution_fetcher=SolutionFetcher(server),
+        bridge_server=server,
+    )
+    cf_keys = [s.key for s in build_pipeline_steps(cfg, contest_kind="contest")]
+    pdf_keys = [s.key for s in build_pipeline_steps(cfg, contest_kind="local_pdf")]
+    assert cf_keys[-2:] == ["polygon_testlib", "finish"]
+    assert pdf_keys[-2:] == ["polygon_testlib", "finish"]
+
+    from python_app.cf import DetectedContest, DetectedProblem
+
+    dummy_contest = DetectedContest(
+        contest_id=1950,
+        kind="contest",
+        title="Demo",
+        url="https://codeforces.com/contest/1950",
+        base_path="/contest/1950",
+        problems=[DetectedProblem(index="A", name="Demo", url="https://codeforces.com/contest/1950/problem/A")],
+    )
+    spec = build_single_step_spec(
+        "polygon_testlib", contest=dummy_contest, index="A", cfg=cfg
+    )
+    assert spec is not None and spec.step_key == "polygon_testlib"
+
+
+def test_controller_syncs_fresh_dumps_polygon_cpp_into_saved_db_entry(tmp_path: Path) -> None:
+    from python_app.studio import StudioController
+
+    dumps_dir = tmp_path / "dumps"
+    dump_prob = dumps_dir / "628229" / "B"
+    _seed_studio_problem(dump_prob, ptype="interactive")
+    # Override problem.json with matching contest URL
+    pj = json.loads((dump_prob / "problem.json").read_text(encoding="utf-8"))
+    pj["index"] = "B"
+    pj["name"] = "Permutation Secrets"
+    pj["url"] = "https://codeforces.com/group/test/contest/628229/problem/B"
+    (dump_prob / "problem.json").write_text(json.dumps(pj), encoding="utf-8")
+
+    ctrl = StudioController(
+        default_output_dir=dumps_dir,
+        config_path=tmp_path / "config.json",
+        start_server=False,
+    )
+    try:
+        # 1) Problem saved to DB BEFORE Polygon Testlib step ran (no polygon/ yet!)
+        entry = ctrl.problem_db.add_from_problem_dir(dump_prob)
+        db_dir = entry.entry_dir(ctrl.problem_db.db_dir)
+        assert not (db_dir / "polygon").exists()
+        ctrl.db_selected_order = [entry.id]
+
+        # 2) Later, Workbench generates dumps/628229/B/polygon/{validator,interactor}.cpp
+        (dump_prob / "polygon").mkdir()
+        (dump_prob / "polygon" / "validator.cpp").write_text(
+            '#include "testlib.h"\nint main(int argc,char*argv[]){registerValidation(argc,argv);inf.readEof();}\n',
+            encoding="utf-8",
+        )
+        (dump_prob / "polygon" / "interactor.cpp").write_text(
+            '#include "testlib.h"\nint main(int argc,char*argv[]){registerInteraction(argc,argv);quitf(_ok,"ok");}\n',
+            encoding="utf-8",
+        )
+
+        # 3) Resolving Polygon export targets auto-syncs polygon/*.cpp into the DB copy!
+        targets = ctrl.resolve_polygon_target_dirs()
+        assert len(targets) == 1
+        assert (db_dir / "polygon" / "validator.cpp").is_file()
+        assert (db_dir / "polygon" / "interactor.cpp").is_file()
+
+        out_dir = tmp_path / "poly_out"
+        export_problem_to_polygon_folder(targets[0][1], out_dir)
+        cfg = json.loads((out_dir / "problem.json").read_text(encoding="utf-8"))
+        roles = {s["role"]: s["name"] for s in cfg["sources"]}
+        assert roles == {"validator": "validator.cpp", "interactor": "interactor.cpp"}
+    finally:
+        ctrl.stop()
+
+
+def test_validator_tests_auto_generated_and_uploaded(tmp_path: Path) -> None:
+    prob_dir = tmp_path / "prob"
+    _seed_studio_problem(prob_dir, ptype="standard")
+    (prob_dir / "polygon").mkdir()
+    (prob_dir / "polygon" / "validator.cpp").write_text(
+        '#include "testlib.h"\nint main(int argc,char*argv[]){registerValidation(argc,argv);inf.readEof();}\n',
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "poly_out"
+    res = export_problem_to_polygon_folder(prob_dir, out_dir)
+    assert res["validator_test_count"] == 2
+
+    cfg = load_polygon_folder(out_dir)
+    assert len(cfg["validatorTests"]) == 2
+    assert cfg["validatorTests"][0]["verdict"] == "VALID"
+    assert cfg["validatorTests"][1]["verdict"] == "INVALID"
+
+    steps = build_polygon_steps(cfg, out_dir, build_package=False)
+    vt_steps = [s for s in steps if s.method == "problem.saveValidatorTest"]
+    assert len(vt_steps) == 2
+    assert vt_steps[0].params["testIndex"] == 1
+    assert vt_steps[0].params["testVerdict"] == "VALID"
+    assert vt_steps[0].params["checkExisting"] is False
+    assert vt_steps[1].params["testIndex"] == 2
+    assert vt_steps[1].params["testVerdict"] == "INVALID"
+    assert "__INVALID_EXTRA_LINE__" in vt_steps[1].params["testInput"]
+    assert vt_steps[1].params["checkExisting"] is False
+
+
+def test_interactive_export_uses_secret_inputs_and_statement_transcripts(tmp_path: Path) -> None:
+    prob_dir = tmp_path / "prob_inter"
+    _seed_studio_problem(prob_dir, ptype="interactive")
+    # Overwrite sample 1 with an interactive transcript that is NOT a valid secret input
+    (prob_dir / "samples" / "1.in").write_text("1\n2\n0\n1\n", encoding="utf-8")
+    (prob_dir / "samples" / "1.ans").write_text("? 1\n! 1\n", encoding="utf-8")
+    # Overwrite inputs/ with real secret interactor inputs
+    for f in (prob_dir / "inputs").glob("*.in"):
+        f.unlink()
+    (prob_dir / "inputs" / "01_min.in").write_text("1\n1\n1\n", encoding="utf-8")
+    (prob_dir / "inputs" / "02_two.in").write_text("1\n2\n2 1\n", encoding="utf-8")
+
+    (prob_dir / "polygon").mkdir()
+    (prob_dir / "polygon" / "validator.cpp").write_text(
+        '#include "testlib.h"\nint main(int argc,char*argv[]){registerValidation(argc,argv);inf.readEof();}\n',
+        encoding="utf-8",
+    )
+    (prob_dir / "polygon" / "interactor.cpp").write_text(
+        '#include "testlib.h"\nint main(int argc,char*argv[]){registerInteraction(argc,argv);quitf(_ok,"ok");}\n',
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "poly_inter_out"
+    res = export_problem_to_polygon_folder(prob_dir, out_dir)
+    assert res["test_count"] == 2
+    assert res["sample_count"] == 1
+
+    cfg = load_polygon_folder(out_dir)
+    steps = build_polygon_steps(cfg, out_dir, build_package=True)
+    save_tests = [s for s in steps if s.method == "problem.saveTest"]
+    assert len(save_tests) == 2
+    # Test 1 has secret input from inputs/01_min.in, NOT the transcript
+    assert save_tests[0].params["testInput"] == "1\n1\n1\n"
+    assert save_tests[0].params["testUseInStatements"] is True
+    assert save_tests[0].params["testInputForStatements"] == "1\n2\n0\n1\n"
+    assert save_tests[0].params["testOutputForStatements"] == "? 1\n! 1\n"
+    # Test 2 has secret input from inputs/02_two.in and no statement transcript
+    assert save_tests[1].params["testInput"] == "1\n2\n2 1\n"
+    assert "testInputForStatements" not in save_tests[1].params
+
+    # Validator test 1 (VALID) must use the real secret input, NOT the transcript
+    vt_steps = [s for s in steps if s.method == "problem.saveValidatorTest"]
+    assert vt_steps[0].params["testInput"] == "1\n1\n1\n"
+
+
+def test_polygon_testlib_prompt_requires_set_test_case() -> None:
+    prompt_text = Path("prompts/polygon_testlib.md").read_text(encoding="utf-8")
+    assert "setTestCase(tc)" in prompt_text
+    assert "interactor doesn't call setTestCase()" in prompt_text
+
+
+def test_split_statement_normalizes_cf_triple_dollar_math_and_lt_gt() -> None:
+    md = (
+        "# B. Permutation Secrets\n\n"
+        "**Time Limit:** 4 seconds | **Memory Limit:** 256 megabytes | **I/O:** standard input / standard output\n\n"
+        "Find $$$p$$$ of length $$$n$$$ with $$$i \\lt j$$$ and $$$a \\gt b$$$.\n"
+        "Cost is $5 per query.\n\n"
+        "$$$$$$\\sum_{i=1}^n p_i = \\frac{n(n+1)}{2}$$$$$$\n\n"
+        "## Input\n"
+        "Read $$$t$$$ $$$(1 \\le t \\le 1000)$$$.\n"
+    )
+    sections = split_statement_markdown_for_polygon(md)
+    legend = sections["legend"]
+    inp = sections["input"]
+
+    assert "Time Limit:" not in legend
+    assert "$$$" not in legend
+    assert "$$$" not in inp
+    assert r"\lt" not in legend
+    assert r"\gt" not in legend
+    assert "$p$" in legend
+    assert "$i < j$" in legend
+    assert "$a > b$" in legend
+    assert r"\$5" in legend
+    assert r"$$\sum_{i=1}^n p_i = \frac{n(n+1)}{2}$$" in legend
+    assert "$t$ $(1 \\le t \\le 1000)$" in inp
+
+
+@pytest.mark.parametrize("allow_delete", [True, False])
+def test_push_existing_problem_clears_or_resolves_duplicate_test_collisions(
+    tmp_path: Path, allow_delete: bool
+) -> None:
+    src = tmp_path / "prob_dup"
+    _seed_studio_problem(src, ptype="standard")
+    dest = tmp_path / "poly_dup"
+    export_problem_to_polygon_folder(src, dest)
+
+    api_key = "testkey"
+    api_secret = "testsecret"
+
+    stored_tests: dict[int, str] = {
+        1: "old_transcript_1\n",
+        2: "old_transcript_2\n",
+        3: "2 3\n",  # coincides with new Test 1!
+        4: "10 20\n",  # coincides with new Test 2!
+    }
+    calls: list[tuple[str, dict[str, str]]] = []
+
+    class _CollisionHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            method = self.path.lstrip("/").removeprefix("api/")
+            length = int(self.headers.get("Content-Length") or 0)
+            raw_body = self.rfile.read(length).decode("utf-8")
+            params = dict(urllib.parse.parse_qsl(raw_body, keep_blank_values=True))
+            calls.append((method, params))
+            resp: dict[str, Any]
+            if method == "problem.tests":
+                resp = {
+                    "status": "OK",
+                    "result": [{"index": i} for i in sorted(stored_tests)],
+                }
+            elif method == "problem.deleteTest":
+                if allow_delete:
+                    raw_idx = params.get("testIndices") or params.get("testIndex") or ""
+                    for tok in str(raw_idx).split(","):
+                        tok = tok.strip()
+                        if tok.isdigit():
+                            stored_tests.pop(int(tok), None)
+                    resp = {"status": "OK", "result": None}
+                else:
+                    resp = {"status": "FAILED", "comment": "Some tests can not be deleted."}
+            elif method == "problem.saveTest":
+                idx = int(params["testIndex"])
+                content = params["testInput"]
+                dup = next(
+                    (k for k, v in stored_tests.items() if k != idx and v == content),
+                    None,
+                )
+                if dup is not None:
+                    resp = {
+                        "status": "FAILED",
+                        "comment": f"testInput: Test coincides with test #{dup}.",
+                    }
+                else:
+                    stored_tests[idx] = content
+                    resp = {"status": "OK", "result": None}
+            else:
+                resp = {"status": "OK", "result": None}
+            body = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    httpd = HTTPServer(("127.0.0.1", 0), _CollisionHandler)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        res = push_polygon_folder(
+            dest,
+            api_key=api_key,
+            api_secret=api_secret,
+            problem_id=424242,
+            base_url=f"http://127.0.0.1:{port}/api/",
+            build_package=False,
+            pause=0.0,
+        )
+        assert res["problem_id"] == "424242"
+        assert stored_tests[1] == "2 3\n"
+        assert stored_tests[2] == "10 20\n"
+        if allow_delete:
+            assert set(stored_tests.keys()) == {1, 2}
     finally:
         httpd.shutdown()
         httpd.server_close()

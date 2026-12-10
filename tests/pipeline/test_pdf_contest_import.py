@@ -482,6 +482,13 @@ async def test_local_pdf_standard_workpath_extracts_images_generates_solution_li
                 "(out / '02.in').write_text('99\\n', encoding='utf-8')\n"
                 "```\n"
             )
+        if prompt_name == "polygon_testlib":
+            return (
+                "### `validator.cpp`\n```cpp\n"
+                '#include "testlib.h"\n'
+                "int main(int argc, char* argv[]) { registerValidation(argc, argv); inf.readInt(); inf.readEoln(); inf.readEof(); }\n"
+                "```\n"
+            )
         raise AssertionError(f"Unexpected prompt_name: {prompt_name}")
 
     def _fake_pc2_run(
@@ -700,6 +707,19 @@ async def test_local_pdf_non_standard_problem_types_end_to_end(
                 '```json\n{"time_limit": "2 seconds", "memory_limit": "512 megabytes"}\n```\n'
                 "```cpp\n#include <iostream>\nint main() { std::cout << 42 << '\\n'; return 0; }\n```\n"
             )
+        if prompt_name == "polygon_testlib":
+            blocks = [
+                '### `validator.cpp`\n```cpp\n#include "testlib.h"\nint main(int argc,char*argv[]){registerValidation(argc,argv);inf.readEof();}\n```'
+            ]
+            if is_int:
+                blocks.append(
+                    '### `interactor.cpp`\n```cpp\n#include "testlib.h"\nint main(int argc,char*argv[]){registerInteraction(argc,argv);quitf(_ok,"ok");}\n```'
+                )
+            if ptype in {"custom_checker", "output_only"}:
+                blocks.append(
+                    '### `checker.cpp`\n```cpp\n#include "testlib.h"\nint main(int argc,char*argv[]){registerTestlibCmd(argc,argv);quitf(_ok,"ok");}\n```'
+                )
+            return "\n\n".join(blocks) + "\n"
         # Dual-script branch setup prompts (custom_checker / interactive / communication / output_only)
         return (
             f"### `{primary_f}`\n```python\n"

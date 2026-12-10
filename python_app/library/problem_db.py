@@ -44,6 +44,8 @@ _COPY_DIRS = (
     "inputs",
     "samples",
     "solutions",
+    "images",
+    "polygon",
 )
 
 _SCRIPT_SUBDIRS = (

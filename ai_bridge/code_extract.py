@@ -203,6 +203,39 @@ def extract_cpp_code(raw_text: str) -> str:
     raise ValueError("AI response did not contain a valid C++ code block.")
 
 
+def extract_named_cpp_files(
+    raw_text: str,
+    allowed_names: tuple[str, ...] = ("validator.cpp", "interactor.cpp", "checker.cpp"),
+) -> dict[str, str]:
+    """Extract named C++ files preceded by headings like `### validator.cpp` from AI output."""
+    if not raw_text or not raw_text.strip():
+        raise ValueError("AI returned an empty response instead of C++ files.")
+
+    found: dict[str, str] = {}
+    allowed_lower = {name.lower(): name for name in allowed_names}
+
+    pattern = re.compile(
+        r"(?:#+\s*|FILE\s*:\s*|\*\*)?`?("
+        + "|".join(re.escape(n) for n in allowed_names)
+        + r")`?(?:\*\*)?[^\n]*\r?\n\s*```(?:c\+\+|cpp|cxx|cc|c)?[^\n]*\r?\n(.*?)(?:\r?\n```|$)",
+        re.DOTALL | re.IGNORECASE,
+    )
+    for match in pattern.finditer(raw_text):
+        fname = allowed_lower.get(match.group(1).lower())
+        body = match.group(2).strip()
+        if fname and body:
+            found[fname] = body + "\n"
+
+    if not found and len(allowed_names) == 1:
+        found[allowed_names[0]] = extract_cpp_code(raw_text)
+
+    if not found:
+        raise ValueError(
+            f"AI response did not contain any expected C++ blocks ({', '.join(allowed_names)})."
+        )
+    return found
+
+
 def _split_combined_dual_scripts(
     text: str, primary_name: str, judge_name: str
 ) -> list[tuple[str, str, str]]:

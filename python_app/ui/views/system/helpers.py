@@ -40,6 +40,7 @@ NODE_COLUMNS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ("enable_interactive_pipeline", "Interactive Pipeline"),
             ("enable_communication_pipeline", "Communication Pipeline"),
             ("enable_output_only_pipeline", "Output-Only Pipeline"),
+            ("enable_polygon_testlib", "Polygon Testlib C++ (AI)"),
         ),
     ),
 )

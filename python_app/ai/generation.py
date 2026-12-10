@@ -23,6 +23,7 @@ from ai_bridge import (
     build_output_only_message,
     build_pdf_contest_import_message,
     build_pdf_extract_message,
+    build_polygon_testlib_message,
     build_problem_analysis_message,
     build_problem_chat_message,
     build_solution_generator_message,
@@ -34,6 +35,7 @@ from ai_bridge import (
     extract_json_object,
     extract_local_pdf_images,
     extract_local_pdf_text,
+    extract_named_cpp_files,
     extract_python_code,
     extract_two_python_scripts,
     get_backend,
@@ -73,6 +75,7 @@ __all__ = [
     "build_output_only_message",
     "build_pdf_contest_import_message",
     "build_pdf_extract_message",
+    "build_polygon_testlib_message",
     "build_problem_analysis_message",
     "build_problem_chat_message",
     "build_solution_generator_message",
@@ -83,6 +86,7 @@ __all__ = [
     "extract_json_object",
     "extract_local_pdf_images",
     "extract_local_pdf_text",
+    "extract_named_cpp_files",
     "extract_pdf_statement_with_ai",
     "extract_python_code",
     "extract_two_python_scripts",
@@ -90,6 +94,7 @@ __all__ = [
     "generate_custom_checker_suite_with_ai",
     "generate_interactive_suite_with_ai",
     "generate_output_only_suite_with_ai",
+    "generate_polygon_testlib_files_with_ai",
     "generate_reference_solution_with_ai",
     "generate_standard_tests_with_ai",
     "get_backend",
@@ -1344,3 +1349,103 @@ async def update_generator_with_ai(
         updated_labels.append("user_hints")
     res["updated_for"] = [lbl for lbl in updated_labels if lbl]
     return res
+
+
+async def generate_polygon_testlib_files_with_ai(
+    problem_dir: Path,
+    *,
+    force: bool = False,
+    api_key: str | None = None,
+    model: str | None = None,
+    config_path: Path | None = None,
+    prompts_dir: Path | None = None,
+    on_token: Callable[[str], None] | None = None,
+    on_chat_event: ChatEventCallback | None = None,
+    max_attempts: int = 2,
+) -> dict[str, Any]:
+    """Generate Polygon `testlib.h` C++ `validator.cpp` (and `interactor.cpp`/`checker.cpp` if needed)."""
+    ptype, _checker, is_int = _read_problem_type_info(problem_dir)
+    is_comm = ptype == "communication"
+    is_interactive = ptype == "interactive" or (is_int and not is_comm)
+    needs_checker = ptype in {"custom_checker", "output_only"}
+
+    wanted: list[str] = ["validator.cpp"]
+    if is_interactive:
+        wanted.append("interactor.cpp")
+    if needs_checker:
+        wanted.append("checker.cpp")
+
+    poly_dir = problem_dir / "polygon"
+    existing_checks: dict[str, tuple[Path, ...]] = {
+        "validator.cpp": (poly_dir / "validator.cpp", problem_dir / "validator.cpp"),
+        "interactor.cpp": (
+            poly_dir / "interactor.cpp",
+            problem_dir / "interactive" / "interactor.cpp",
+            problem_dir / "interactor.cpp",
+        ),
+        "checker.cpp": (
+            poly_dir / "checker.cpp",
+            problem_dir / "custom_checker" / "checker.cpp",
+            problem_dir / "output_only" / "checker.cpp",
+            problem_dir / "checker.cpp",
+        ),
+    }
+
+    missing = [
+        fname
+        for fname in wanted
+        if force or not any(p.is_file() for p in existing_checks[fname])
+    ]
+    if not missing:
+        return {"generated": [], "skipped": True, "polygon_dir": str(poly_dir)}
+
+    extra_kwargs: dict[str, Any] = {}
+    if on_chat_event is not None:
+        extra_kwargs["on_chat_event"] = on_chat_event
+
+    req_tuple = tuple(missing)
+    base_msg = build_polygon_testlib_message(problem_dir, req_tuple)
+    current_msg = base_msg
+    extracted: dict[str, str] = {}
+
+    for attempt in range(1, max(1, max_attempts) + 1):
+        raw_output = await run_prompt_with_agent(
+            "polygon_testlib",
+            current_msg,
+            workspace_dir=problem_dir,
+            api_key=api_key,
+            model=model,
+            config_path=config_path,
+            allow_write=False,
+            prompts_dir=prompts_dir,
+            on_token=on_token,
+            **extra_kwargs,
+        )
+        try:
+            got = extract_named_cpp_files(raw_output, allowed_names=req_tuple)
+            extracted.update(got)
+            still_missing = [f for f in missing if f not in extracted]
+            if not still_missing:
+                break
+            if attempt >= max(1, max_attempts):
+                break
+            current_msg = (
+                f"{base_msg}\n\n## Missing Files\n"
+                f"Previous response missed: {', '.join(still_missing)}. "
+                "Output ONLY `### `<filename>`` + ```cpp``` blocks for those missing files."
+            )
+        except ValueError:
+            if attempt >= max(1, max_attempts):
+                raise
+
+    poly_dir.mkdir(parents=True, exist_ok=True)
+    saved: list[str] = []
+    for fname, code in extracted.items():
+        (poly_dir / fname).write_text(code, encoding="utf-8")
+        saved.append(f"polygon/{fname}")
+
+    return {
+        "generated": saved,
+        "skipped": False,
+        "polygon_dir": str(poly_dir),
+    }

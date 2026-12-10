@@ -290,6 +290,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Wait until Polygon finishes building the package",
     )
+    ep.add_argument(
+        "--gen-testlib",
+        action="store_true",
+        help="Generate missing C++ testlib.h validator/interactor/checker with AI before exporting",
+    )
+    ep.add_argument("--model", default=None, help="AI model override for --gen-testlib")
 
     return parser
 

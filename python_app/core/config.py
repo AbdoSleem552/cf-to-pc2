@@ -42,6 +42,7 @@ PIPELINE_NODE_CONFIG_FIELDS: tuple[str, ...] = (
     "enable_interactive_pipeline",
     "enable_communication_pipeline",
     "enable_output_only_pipeline",
+    "enable_polygon_testlib",
 )
 
 DUMP_OPTION_CONFIG_FIELDS: tuple[str, ...] = (
@@ -292,6 +293,7 @@ class AppConfig:
     enable_interactive_pipeline: bool = True
     enable_communication_pipeline: bool = True
     enable_output_only_pipeline: bool = True
+    enable_polygon_testlib: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -392,6 +394,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         enable_output_only_pipeline=_parse_bool(
             raw.get("enable_output_only_pipeline"), True
         ),
+        enable_polygon_testlib=_parse_bool(raw.get("enable_polygon_testlib"), True),
         polygon_api_key=str(raw.get("polygon_api_key") or "").strip(),
         polygon_api_secret=str(raw.get("polygon_api_secret") or "").strip(),
     )

@@ -456,6 +456,7 @@ def test_gui_includes_pc2_and_verify_pipeline_steps_when_enabled(tmp_path: Path)
         c.enable_interactive_pipeline = False
         c.enable_communication_pipeline = False
         c.enable_output_only_pipeline = False
+        c.enable_polygon_testlib = False
         keys = [s.key for s in build_pipeline_steps(app.ctrl.pipeline_run_config())]
         assert keys == [
             "run_ac_pc2",

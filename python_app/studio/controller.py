@@ -7,6 +7,7 @@ import datetime as dt
 import functools
 import json
 import logging
+import shutil
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -295,6 +296,7 @@ class StudioController:
             enable_interactive_pipeline=self.config.enable_interactive_pipeline,
             enable_communication_pipeline=self.config.enable_communication_pipeline,
             enable_output_only_pipeline=self.config.enable_output_only_pipeline,
+            enable_polygon_testlib=self.config.enable_polygon_testlib,
         )
 
     def persist_config(self) -> Path:
@@ -1159,6 +1161,7 @@ class StudioController:
 
         def _ok(done_flow: ProblemFlowState) -> None:
             self._sync_problem_from_disk(index, prob_dir)
+            self._sync_existing_db_entry_from_dir(prob_dir)
             self._apply_flow_snapshot(index, done_flow.copy())
             self.set_busy(False, f"[{index}] {done_flow.current_step_label}", 1.0)
 
@@ -1233,6 +1236,17 @@ class StudioController:
             save_problem_step_cache(contest.contest_id, prob_dir, flow)
             if spec.step_key in {"pdf_extract", "generate_solution"}:
                 self._sync_problem_from_disk(index, prob_dir)
+            if spec.step_key in {
+                "polygon_testlib",
+                "generate_tests",
+                "verify_outputs",
+                "checker_setup",
+                "interactive_setup",
+                "comm_setup",
+                "output_only_setup",
+                "generate_solution",
+            }:
+                self._sync_existing_db_entry_from_dir(prob_dir)
             self._apply_flow_snapshot(index, flow.copy())
             self.set_busy(False, f"[{index}] {spec.step_label} done", 1.0)
 
@@ -1779,6 +1793,81 @@ class StudioController:
             level="info",
         )
 
+    def _sync_existing_db_entry_from_dir(self, prob_dir: Path) -> None:
+        """If `prob_dir` already matches a saved Problem DB entry, refresh its DB copy."""
+        if not prob_dir.is_dir():
+            return
+        try:
+            pj_path = prob_dir / "problem.json"
+            pj = (
+                json.loads(pj_path.read_text(encoding="utf-8"))
+                if pj_path.is_file()
+                else {}
+            )
+            url = str(pj.get("url") or "").strip() if isinstance(pj, dict) else ""
+            idx = str(pj.get("index") or prob_dir.name).strip() if isinstance(pj, dict) else prob_dir.name
+            cid_str = prob_dir.parent.name if prob_dir.parent else ""
+            for entry in self.problem_db.list_entries():
+                url_match = bool(url and entry.source_url and url == entry.source_url)
+                cid_match = bool(
+                    entry.contest_id is not None
+                    and str(entry.contest_id) == cid_str
+                    and entry.problem_index.upper() == idx.upper()
+                )
+                if url_match or cid_match:
+                    self.problem_db.add_from_problem_dir(
+                        prob_dir,
+                        source_url=entry.source_url or url,
+                        title_override=entry.title,
+                        problem_id=entry.id,
+                    )
+                    self.emit("db", self.problem_db.list_entries())
+                    break
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+
+    def _sync_polygon_assets_from_dumps(self, entry: ProblemDBEntry, db_dir: Path) -> None:
+        """Pull newer `polygon/*.cpp` (validator/interactor/checker) from live `dumps/` into `db_dir`."""
+        candidates: list[Path] = []
+        if entry.contest_id is not None and entry.problem_index:
+            candidates.append(
+                self.output_dir / str(entry.contest_id) / entry.problem_index
+            )
+        if self.current_contest is not None:
+            for prob in self.current_contest.problems:
+                same_url = bool(entry.source_url and prob.url == entry.source_url)
+                same_cid = bool(
+                    entry.contest_id is not None
+                    and self.current_contest.contest_id == entry.contest_id
+                    and prob.index.upper() == entry.problem_index.upper()
+                )
+                if same_url or same_cid:
+                    fl = self.problem_flows.get(prob.index)
+                    if fl is not None and fl.output_dir is not None:
+                        candidates.append(fl.output_dir)
+
+        for src_dir in candidates:
+            src_poly = src_dir / "polygon"
+            if not src_poly.is_dir():
+                continue
+            dst_poly = db_dir / "polygon"
+            dst_poly.mkdir(parents=True, exist_ok=True)
+            for cpp_file in sorted(src_poly.glob("*.cpp")):
+                dst_file = dst_poly / cpp_file.name
+                if (
+                    not dst_file.is_file()
+                    or cpp_file.stat().st_mtime > dst_file.stat().st_mtime
+                ):
+                    shutil.copy2(cpp_file, dst_file)
+            src_imgs = src_dir / "images"
+            if src_imgs.is_dir() and any(src_imgs.iterdir()):
+                dst_imgs = db_dir / "images"
+                dst_imgs.mkdir(parents=True, exist_ok=True)
+                for img_f in src_imgs.iterdir():
+                    if img_f.is_file() and not (dst_imgs / img_f.name).is_file():
+                        shutil.copy2(img_f, dst_imgs / img_f.name)
+            break
+
     def resolve_polygon_target_dirs(self) -> list[tuple[str, Path]]:
         """Return `[(label, problem_dir)]` from DB selection or active Workbench problem."""
         targets: list[tuple[str, Path]] = []
@@ -1787,6 +1876,7 @@ class StudioController:
             if entry is not None:
                 pdir = entry.entry_dir(self.problem_db.db_dir)
                 if pdir.is_dir():
+                    self._sync_polygon_assets_from_dumps(entry, pdir)
                     targets.append((entry.title or entry.id, pdir))
         if targets:
             return targets
@@ -2011,7 +2101,14 @@ class StudioController:
                 ids = ", ".join(
                     f"#{r['push'].get('problem_id')}" for r in results if r["push"].get("problem_id")
                 )
+                skip_notes = [
+                    str(r["push"].get("package_skipped_reason") or "").strip()
+                    for r in results
+                    if str(r["push"].get("package_skipped_reason") or "").strip()
+                ]
                 summary = f"Pushed {len(results)} problem(s) to Polygon ({ids})."
+                if skip_notes:
+                    summary += f"\nNote: {skip_notes[0]}"
             self._emit_export_progress(
                 1.0, summary, busy=False, op="polygon_push", level="success"
             )

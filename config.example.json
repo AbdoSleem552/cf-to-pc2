@@ -37,6 +37,7 @@
   "enable_interactive_pipeline": true,
   "enable_communication_pipeline": true,
   "enable_output_only_pipeline": true,
+  "enable_polygon_testlib": true,
   "active_model_profile": "gemini-web",
   "models": [
     {

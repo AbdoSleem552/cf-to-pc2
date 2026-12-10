@@ -660,3 +660,49 @@ def build_problem_chat_message(
     parts.append(f"## User Question\n{question.strip()}")
     return "\n\n".join(parts)
 
+
+def build_polygon_testlib_message(
+    problem_dir: Path,
+    required_files: tuple[str, ...],
+) -> str:
+    """Build user prompt for `prompts/polygon_testlib.md` to generate Polygon `testlib.h` C++ files."""
+    parts: list[str] = [
+        f"Workspace problem directory: {problem_dir}",
+        "## Required C++ `testlib.h` Files\n"
+        + "\n".join(f"- `{fname}`" for fname in required_files),
+    ]
+    _append_problem_sections(
+        parts,
+        problem_dir,
+        include_extras=True,
+        include_type=True,
+        include_samples=True,
+    )
+
+    inputs_dir = problem_dir / "inputs"
+    if inputs_dir.is_dir():
+        in_files = sorted(inputs_dir.glob("*.in"))
+        if in_files:
+            preview = in_files[0].read_text(encoding="utf-8", errors="replace")[:2500]
+            parts.append(
+                f"## Sample Generated Test ({in_files[0].name})\n```text\n{preview.rstrip()}\n```"
+            )
+
+    for rel in (
+        "interactive/validator.py",
+        "custom_checker/checker.py",
+        "output_only/checker.py",
+        "communication/harness.py",
+    ):
+        script_p = problem_dir / rel
+        if script_p.is_file():
+            src = script_p.read_text(encoding="utf-8", errors="replace")[:9000]
+            parts.append(f"## Existing Reference Script ({rel})\n```python\n{src.rstrip()}\n```")
+
+    parts.append(
+        "Output ONLY `### `<filename>`` + ```cpp``` blocks for: "
+        + ", ".join(f"`{f}`" for f in required_files)
+        + "."
+    )
+    return "\n\n".join(parts)
+

@@ -428,6 +428,57 @@ def make_output_only_setup_pipeline_step(
     )
 
 
+def make_polygon_testlib_pipeline_step(
+    *,
+    api_key: str | None = None,
+    model: str | None = None,
+    prompts_dir: Path | None = None,
+) -> PipelineStep:
+    """Create a tail PipelineStep generating Polygon C++ `testlib.h` validator/interactor/checker."""
+
+    async def _step_polygon_testlib(ctx: ProblemContext) -> str:
+        if not (ctx.problem_dir / "statement.md").is_file() and not (
+            ctx.problem_dir / "problem.json"
+        ).is_file():
+            raise SkipStep("No dumped statement files for Polygon testlib generation")
+
+        def _forward_chat(role: str, text: str, append: bool) -> None:
+            ctx.emit_chat(
+                role, text, step_label="Polygon Testlib (AI)", append_to_last=append
+            )
+
+        res = await generation.generate_polygon_testlib_files_with_ai(
+            ctx.problem_dir,
+            api_key=api_key,
+            model=model,
+            prompts_dir=prompts_dir,
+            on_chat_event=_forward_chat,
+        )
+        generated = list(res.get("generated") or [])
+        for rel in generated:
+            if rel not in ctx.flow.saved_files:
+                ctx.flow.saved_files.append(rel)
+
+        if res.get("skipped"):
+            poly_dir = ctx.problem_dir / "polygon"
+            existing = (
+                sorted(p.name for p in poly_dir.glob("*.cpp"))
+                if poly_dir.is_dir()
+                else []
+            )
+            detail = (
+                f"Ready: {', '.join(existing)}" if existing else "Testlib C++ already present"
+            )
+        else:
+            names = ", ".join(Path(r).name for r in generated)
+            detail = f"Generated {names}" if names else "Generated Polygon testlib C++"
+
+        ctx.emit_chat("step", detail, step_label="Polygon Testlib (AI)", force_emit=True)
+        return detail
+
+    return PipelineStep("polygon_testlib", "Polygon Testlib (AI)", _step_polygon_testlib)
+
+
 __all__ = [
     "make_checker_setup_pipeline_step",
     "make_comm_setup_pipeline_step",
@@ -437,4 +488,5 @@ __all__ = [
     "make_interactive_setup_pipeline_step",
     "make_output_only_setup_pipeline_step",
     "make_pdf_extract_pipeline_step",
+    "make_polygon_testlib_pipeline_step",
 ]
