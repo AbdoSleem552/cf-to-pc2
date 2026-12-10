@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import itertools
 import math
 from collections.abc import Callable
 from typing import Any, Literal
@@ -54,6 +55,39 @@ _LANE_KEYS: dict[str, tuple[str, ...]] = {
         "output_only_setup",
         "output_only_test_ac",
         "output_only_test_wrong",
+    ),
+}
+
+_BRANCH_STAGE_SPECS: dict[str, tuple[str, tuple[str, ...], tuple[str, ...], str]] = {
+    "standard": (
+        "generate_tests",
+        ("run_ac_pc2", "verify_outputs"),
+        ("check_wa", "check_tle", "check_re"),
+        "STAGE 2 · PC^2 VERIFY & CHECKS",
+    ),
+    "custom_checker": (
+        "checker_setup",
+        (),
+        ("checker_test_ac", "checker_test_wrong"),
+        "STAGE 2 · CUSTOM CHECKER VERIFY",
+    ),
+    "interactive": (
+        "interactive_setup",
+        (),
+        ("interactive_test_ac", "interactive_test_wrong"),
+        "STAGE 2 · INTERACTIVE JUDGE VERIFY",
+    ),
+    "communication": (
+        "comm_setup",
+        (),
+        ("comm_test_ac", "comm_test_wrong"),
+        "STAGE 2 · COMMUNICATION VERIFY",
+    ),
+    "output_only": (
+        "output_only_setup",
+        (),
+        ("output_only_test_ac", "output_only_test_wrong"),
+        "STAGE 2 · OUTPUT-ONLY VERIFY",
     ),
 }
 
@@ -117,12 +151,19 @@ class WorkflowNodeGraph:
     """Interactive vector canvas graph: empty grab pans grid, node grab moves entity, zero marquee."""
 
     _CARD_W: float = 146.0
-    _CARD_H: float = 60.0
-    _PITCH_X: float = 186.0
-    _PITCH_Y: float = 96.0
-    _OVERVIEW_PITCH_Y: float = 104.0
+    _CARD_H: float = 58.0
+    _PITCH_X: float = 182.0
+    _PITCH_Y: float = 92.0
+    _COMPACT_PITCH_Y: float = 72.0
+    _LANE_PAD_X: float = 14.0
+    _LANE_PAD_TOP: float = 26.0
+    _LANE_PAD_BOT: float = 14.0
+    _CONTAINER_MIN_GAP: float = 24.0
+    _CONTAINER_MIN_GAP_X: float = 28.0
+    _STAGE_GUTTER_GAP: float = _LANE_PAD_BOT + _CONTAINER_MIN_GAP + _LANE_PAD_TOP
+    _OVERVIEW_PITCH_Y: float = _CARD_H + _LANE_PAD_BOT + _CONTAINER_MIN_GAP + _LANE_PAD_TOP
     _ORIGIN_X: float = 28.0
-    _ORIGIN_Y: float = 24.0
+    _ORIGIN_Y: float = 22.0
     _DEFAULT_PAN: tuple[float, float] = (14.0, 14.0)
     _MIN_ZOOM: float = 0.50
     _OVERVIEW_MIN_ZOOM: float = 0.22
@@ -169,6 +210,9 @@ class WorkflowNodeGraph:
         self._rendered_keys: tuple[str, ...] = ()
         self._edge_sig: tuple[tuple[str, str, str], ...] = ()
         self._visible_keys: set[str] = set()
+        self._stage_gutter_y: float | None = None
+        self._stage1_keys: set[str] = set()
+        self._stage2_keys: set[str] = set()
 
         self._graph_zoom: float = 1.0
         self._ui_scale: float = float(getattr(themes, "ui_scale", 1.0) or 1.0)
@@ -429,6 +473,7 @@ class WorkflowNodeGraph:
         )
         if self._flow is not None:
             self.render_flow(self._flow, selected_key=self._selected_key, force_layout=True)
+            self.reset_layout()
 
     def _handle_toggle_fullscreen(self) -> None:
         if self._on_toggle_fullscreen is not None:
@@ -497,7 +542,7 @@ class WorkflowNodeGraph:
         self._pan_x, self._pan_y = self._DEFAULT_PAN
         if self._flow is not None:
             self._logical_pos = self._compute_layout(self._flow.steps)
-            if self._is_overview_flow(self._flow.steps):
+            if self._is_overview_flow(self._flow.steps) or self._active_only:
                 self.fit_to_view()
                 return
         self._graph_zoom = 1.0
@@ -525,11 +570,11 @@ class WorkflowNodeGraph:
         if not xs or not ys:
             return
 
-        pad = 28.0
-        min_x = min(xs) - 18.0
-        max_x = max(xs) + self._CARD_W + 18.0
-        min_y = min(ys) - 34.0
-        max_y = max(ys) + self._CARD_H + 34.0
+        pad = 12.0
+        min_x = min(xs) - (self._LANE_PAD_X + 4.0)
+        max_x = max(xs) + self._CARD_W + (self._LANE_PAD_X + 4.0)
+        min_y = min(ys) - (self._LANE_PAD_TOP + 6.0)
+        max_y = max(ys) + self._CARD_H + (self._LANE_PAD_BOT + 6.0)
         world_w = max(120.0, max_x - min_x)
         world_h = max(80.0, max_y - min_y)
 
@@ -888,10 +933,13 @@ class WorkflowNodeGraph:
         return all_keys & wanted
 
     def _compute_overview_layout(self, steps: list[StepRecord]) -> dict[str, tuple[float, float]]:
+        self._stage_gutter_y = None
+        self._stage1_keys = set()
+        self._stage2_keys = set()
         pos: dict[str, tuple[float, float]] = {}
-        col_gap = self._PITCH_X + 24.0
-        row_gap = self._OVERVIEW_PITCH_Y + 12.0
-        top_y = self._ORIGIN_Y + 26.0
+        col_gap = self._CARD_W + self._LANE_PAD_X * 2.0 + self._CONTAINER_MIN_GAP_X
+        row_gap = self._OVERVIEW_PITCH_Y
+        top_y = self._ORIGIN_Y + 20.0
         bot_y = top_y + row_gap
         mid_y = (top_y + bot_y) * 0.5
 
@@ -913,26 +961,172 @@ class WorkflowNodeGraph:
                 extra_idx += 1
         return pos
 
-    def _compute_layout(self, steps: list[StepRecord]) -> dict[str, tuple[float, float]]:
-        if self._is_overview_flow(steps):
-            return self._compute_overview_layout(steps)
-
+    def _compute_single_branch_layout(
+        self,
+        steps: list[StepRecord],
+        visible: set[str],
+        branch: str,
+    ) -> dict[str, tuple[float, float]]:
         pos: dict[str, tuple[float, float]] = {}
-        visible = self._visible_keys or {s.key for s in steps}
+        setup_key, pre_check_seq, check_seq, _ = _BRANCH_STAGE_SPECS.get(
+            branch, _BRANCH_STAGE_SPECS["standard"]
+        )
 
-        trunk_seq = [
-            k
-            for k in (
-                "fetch_statement",
-                "save_files",
-                "save_samples",
-                "download_images",
-                "pdf_extract",
-                "detect_type",
-                "dump_solutions",
-            )
-            if k in visible
+        has_fetch = "fetch_statement" in visible
+        prep_keys: list[str] = [
+            k for k in ("save_files", "save_samples", "download_images") if k in visible
         ]
+        has_pdf = "pdf_extract" in visible
+        has_detect = "detect_type" in visible
+        stage1_tail = [k for k in ("dump_solutions", setup_key) if k in visible]
+
+        stage2_linear = [k for k in pre_check_seq if k in visible]
+        stage2_checks = [k for k in check_seq if k in visible]
+        has_finish = "finish" in visible
+
+        known_ordered = (
+            (["fetch_statement"] if has_fetch else [])
+            + prep_keys
+            + (["pdf_extract"] if has_pdf else [])
+            + (["detect_type"] if has_detect else [])
+            + stage1_tail
+            + stage2_linear
+            + stage2_checks
+            + (["finish"] if has_finish else [])
+        )
+        extras = [s.key for s in steps if s.key in visible and s.key not in known_ordered]
+
+        # Very short custom graphs (<= 5 visible steps) stay a single crisp sequence.
+        if len(known_ordered) <= 5 and not extras:
+            row_y = self._ORIGIN_Y + 26.0
+            for col_i, key in enumerate(known_ordered):
+                pos[key] = (self._ORIGIN_X + col_i * self._PITCH_X, row_y)
+            self._stage_gutter_y = None
+            self._stage1_keys = set(known_ordered)
+            self._stage2_keys = set()
+            return pos
+
+        row_pitch = self._COMPACT_PITCH_Y
+        inline_pdf = bool(has_pdf and "save_files" in prep_keys)
+        prep_rows = (
+            max(len(prep_keys), 1)
+            if inline_pdf
+            else len(prep_keys) + (1 if has_pdf else 0)
+        )
+        s1_rows = max(prep_rows, len(stage1_tail), 1)
+        s1_top_y = self._ORIGIN_Y + 12.0
+        s1_mid_y = s1_top_y + (s1_rows - 1) * row_pitch * 0.5
+
+        col = 0
+        s1_keys: set[str] = set()
+        if has_fetch:
+            pos["fetch_statement"] = (self._ORIGIN_X + col * self._PITCH_X, s1_mid_y)
+            s1_keys.add("fetch_statement")
+            col += 1
+
+        if inline_pdf:
+            for r_i, pk in enumerate(prep_keys):
+                pos[pk] = (self._ORIGIN_X + col * self._PITCH_X, s1_top_y + r_i * row_pitch)
+                s1_keys.add(pk)
+            pos["pdf_extract"] = (self._ORIGIN_X + (col + 1) * self._PITCH_X, s1_top_y)
+            s1_keys.add("pdf_extract")
+            col += 2
+        elif prep_keys or has_pdf:
+            prep_all: list[str] = list(prep_keys) + (["pdf_extract"] if has_pdf else [])
+            prep_start_y = s1_top_y + (s1_rows - len(prep_all)) * row_pitch * 0.5
+            for r_i, pk in enumerate(prep_all):
+                pos[pk] = (
+                    self._ORIGIN_X + col * self._PITCH_X,
+                    prep_start_y + r_i * row_pitch,
+                )
+                s1_keys.add(pk)
+            col += 1
+
+        if has_detect:
+            pos["detect_type"] = (self._ORIGIN_X + col * self._PITCH_X, s1_mid_y)
+            s1_keys.add("detect_type")
+            col += 1
+
+        if stage1_tail:
+            if len(stage1_tail) == 1:
+                pos[stage1_tail[0]] = (self._ORIGIN_X + col * self._PITCH_X, s1_mid_y)
+                s1_keys.add(stage1_tail[0])
+            else:
+                pos[stage1_tail[0]] = (self._ORIGIN_X + col * self._PITCH_X, s1_top_y)
+                pos[stage1_tail[1]] = (
+                    self._ORIGIN_X + col * self._PITCH_X,
+                    s1_top_y + (s1_rows - 1) * row_pitch,
+                )
+                s1_keys.update(stage1_tail)
+            col += 1
+
+        s1_cols = max(1, col)
+        s1_bottom = s1_top_y + (s1_rows - 1) * row_pitch + self._CARD_H
+        s2_top_y = s1_bottom + self._STAGE_GUTTER_GAP
+        self._stage_gutter_y = (
+            s1_bottom + self._LANE_PAD_BOT + self._CONTAINER_MIN_GAP * 0.5
+        )
+
+        s2_cols = (
+            len(stage2_linear)
+            + (1 if stage2_checks else 0)
+            + (1 if has_finish else 0)
+        )
+        s2_rows = max(len(stage2_checks), 1)
+        s2_mid_y = s2_top_y + (s2_rows - 1) * row_pitch * 0.5
+        s2_col = max(0, s1_cols - s2_cols)
+
+        s2_keys: set[str] = set()
+        for lk in stage2_linear:
+            pos[lk] = (self._ORIGIN_X + s2_col * self._PITCH_X, s2_mid_y)
+            s2_keys.add(lk)
+            s2_col += 1
+        if stage2_checks:
+            for c_i, ck in enumerate(stage2_checks):
+                pos[ck] = (
+                    self._ORIGIN_X + s2_col * self._PITCH_X,
+                    s2_top_y + c_i * row_pitch,
+                )
+                s2_keys.add(ck)
+            s2_col += 1
+        if has_finish:
+            pos["finish"] = (self._ORIGIN_X + s2_col * self._PITCH_X, s2_mid_y)
+            s2_keys.add("finish")
+
+        self._stage1_keys = s1_keys
+        self._stage2_keys = s2_keys
+
+        extra_y = (
+            (s2_top_y + (s2_rows - 1) * row_pitch if s2_keys else s1_bottom - self._CARD_H)
+            + self._PITCH_Y
+        )
+        extra_idx = 0
+        for step in steps:
+            if step.key not in pos:
+                pos[step.key] = (
+                    self._ORIGIN_X + (extra_idx % 5) * self._PITCH_X,
+                    extra_y + (extra_idx // 5) * row_pitch,
+                )
+                extra_idx += 1
+        return pos
+
+    def _compute_all_branches_layout(
+        self,
+        steps: list[StepRecord],
+        visible: set[str],
+    ) -> dict[str, tuple[float, float]]:
+        self._stage_gutter_y = None
+        self._stage1_keys = set()
+        self._stage2_keys = set()
+        pos: dict[str, tuple[float, float]] = {}
+        row_pitch = self._COMPACT_PITCH_Y
+
+        has_fetch = "fetch_statement" in visible
+        prep_keys: list[str] = [
+            k for k in ("save_files", "save_samples", "download_images") if k in visible
+        ]
+        has_pdf = "pdf_extract" in visible
+        inline_pdf = bool(has_pdf and "save_files" in prep_keys)
 
         branch_defs: list[tuple[str, ...]] = [
             tuple(k for k in _LANE_KEYS["standard"] if k != "dump_solutions"),
@@ -947,39 +1141,121 @@ class WorkflowNodeGraph:
             if any(k in visible for k in lane)
         ]
 
-        start_branch_col = len(trunk_seq)
-        max_lane_len = max((len(lane) for lane in active_lanes), default=0)
+        col = 0
+        if has_fetch:
+            col += 1
+        if inline_pdf:
+            col += 2
+        elif prep_keys or has_pdf:
+            col += 1
+        if "detect_type" in visible:
+            col += 1
+        if "dump_solutions" in visible:
+            col += 1
+        start_branch_x = (
+            self._ORIGIN_X
+            + max(0, col - 1) * self._PITCH_X
+            + self._CARD_W
+            + self._LANE_PAD_X * 2.0
+            + self._CONTAINER_MIN_GAP_X
+            if col > 0
+            else self._ORIGIN_X
+        )
+        lane_gap = self._CONTAINER_MIN_GAP
 
-        if len(active_lanes) <= 1:
-            row_y = self._ORIGIN_Y + 18.0
-            for idx, trunk_key in enumerate(trunk_seq):
-                pos[trunk_key] = (self._ORIGIN_X + idx * self._PITCH_X, row_y)
-            if active_lanes:
-                for l_idx, lane_key in enumerate(active_lanes[0]):
-                    pos[lane_key] = (
-                        self._ORIGIN_X + (start_branch_col + l_idx) * self._PITCH_X,
-                        row_y,
+        top_y = self._ORIGIN_Y + 14.0
+        cur_y = top_y
+        max_branch_right = start_branch_x
+        lane_centers: list[float] = []
+
+        for lane in active_lanes:
+            std_checks = [k for k in ("check_wa", "check_tle", "check_re") if k in lane]
+            if std_checks and any(
+                k in lane for k in ("generate_tests", "run_ac_pc2", "verify_outputs")
+            ):
+                front = [k for k in lane if k not in std_checks]
+                lane_mid_y = cur_y + (len(std_checks) - 1) * row_pitch * 0.5
+                for f_i, fk in enumerate(front):
+                    pos[fk] = (
+                        start_branch_x + f_i * self._PITCH_X,
+                        lane_mid_y,
                     )
-            fin_col = start_branch_col + max_lane_len
-            if "finish" in visible:
-                pos["finish"] = (self._ORIGIN_X + fin_col * self._PITCH_X, row_y)
-        else:
-            top_y = self._ORIGIN_Y + 22.0
-            for l_row, lane in enumerate(active_lanes):
-                ly = top_y + l_row * self._PITCH_Y
+                chk_x = start_branch_x + len(front) * self._PITCH_X
+                for c_i, ck in enumerate(std_checks):
+                    pos[ck] = (
+                        chk_x,
+                        cur_y + c_i * row_pitch,
+                    )
+                max_branch_right = max(max_branch_right, chk_x + self._CARD_W)
+                lane_centers.append(lane_mid_y)
+                cur_y += (
+                    (len(std_checks) - 1) * row_pitch
+                    + self._CARD_H
+                    + self._LANE_PAD_BOT
+                    + self._LANE_PAD_TOP
+                    + lane_gap
+                )
+            else:
                 for l_col, lane_key in enumerate(lane):
                     pos[lane_key] = (
-                        self._ORIGIN_X + (start_branch_col + l_col) * self._PITCH_X,
-                        ly,
+                        start_branch_x + l_col * self._PITCH_X,
+                        cur_y,
                     )
-            mid_y = top_y + (len(active_lanes) - 1) * self._PITCH_Y * 0.5
-            for idx, trunk_key in enumerate(trunk_seq):
-                pos[trunk_key] = (self._ORIGIN_X + idx * self._PITCH_X, mid_y)
-            if "finish" in visible:
-                fin_col = start_branch_col + max_lane_len
-                pos["finish"] = (self._ORIGIN_X + fin_col * self._PITCH_X, mid_y)
+                if lane:
+                    max_branch_right = max(
+                        max_branch_right,
+                        start_branch_x + (len(lane) - 1) * self._PITCH_X + self._CARD_W,
+                    )
+                lane_centers.append(cur_y)
+                cur_y += (
+                    self._CARD_H
+                    + self._LANE_PAD_BOT
+                    + self._LANE_PAD_TOP
+                    + lane_gap
+                )
 
-        extra_y = self._ORIGIN_Y + max(1, len(active_lanes)) * self._PITCH_Y + 24.0
+        mid_y = (
+            (lane_centers[0] + lane_centers[-1]) * 0.5
+            if lane_centers
+            else top_y
+        )
+
+        # Place compact trunk centered beside the branch bands
+        t_col = 0
+        if has_fetch:
+            pos["fetch_statement"] = (self._ORIGIN_X + t_col * self._PITCH_X, mid_y)
+            t_col += 1
+        if inline_pdf:
+            prep_top = mid_y - (len(prep_keys) - 1) * row_pitch * 0.5
+            for p_i, pk in enumerate(prep_keys):
+                pos[pk] = (
+                    self._ORIGIN_X + t_col * self._PITCH_X,
+                    prep_top + p_i * row_pitch,
+                )
+            pos["pdf_extract"] = (self._ORIGIN_X + (t_col + 1) * self._PITCH_X, prep_top)
+            t_col += 2
+        elif prep_keys or has_pdf:
+            prep_all: list[str] = list(prep_keys) + (["pdf_extract"] if has_pdf else [])
+            prep_top = mid_y - (len(prep_all) - 1) * row_pitch * 0.5
+            for p_i, pk in enumerate(prep_all):
+                pos[pk] = (
+                    self._ORIGIN_X + t_col * self._PITCH_X,
+                    prep_top + p_i * row_pitch,
+                )
+            t_col += 1
+        if "detect_type" in visible:
+            pos["detect_type"] = (self._ORIGIN_X + t_col * self._PITCH_X, mid_y)
+            t_col += 1
+        if "dump_solutions" in visible:
+            pos["dump_solutions"] = (self._ORIGIN_X + t_col * self._PITCH_X, mid_y)
+
+        if "finish" in visible:
+            pos["finish"] = (
+                max_branch_right + self._LANE_PAD_X * 2.0 + self._CONTAINER_MIN_GAP_X,
+                mid_y,
+            )
+
+        extra_y = cur_y + 20.0
         extra_idx = 0
         for step in steps:
             if step.key not in pos:
@@ -989,6 +1265,196 @@ class WorkflowNodeGraph:
                 )
                 extra_idx += 1
         return pos
+
+    def _compute_layout(self, steps: list[StepRecord]) -> dict[str, tuple[float, float]]:
+        if self._is_overview_flow(steps):
+            return self._compute_overview_layout(steps)
+
+        visible = self._visible_keys or {s.key for s in steps}
+        branch_defs: list[tuple[str, ...]] = [
+            tuple(k for k in _LANE_KEYS["standard"] if k != "dump_solutions"),
+            tuple(k for k in _LANE_KEYS["custom_checker"] if k != "dump_solutions"),
+            tuple(k for k in _LANE_KEYS["interactive"] if k != "dump_solutions"),
+            tuple(k for k in _LANE_KEYS["communication"] if k != "dump_solutions"),
+            tuple(k for k in _LANE_KEYS["output_only"] if k != "dump_solutions"),
+        ]
+        active_lanes = [
+            [k for k in lane if k in visible]
+            for lane in branch_defs
+            if any(k in visible for k in lane)
+        ]
+        if len(active_lanes) <= 1:
+            return self._compute_single_branch_layout(
+                steps, visible, self._active_branch or "standard"
+            )
+        return self._compute_all_branches_layout(steps, visible)
+
+    def _compute_problem_display_edges(
+        self,
+        flow: ProblemFlowState,
+        visible: set[str],
+    ) -> list[tuple[str, str, str]]:
+        """Derive clean logical dependency edges for problem steps matching the 2D layout."""
+        raw_edges = [self._extract_edge_fields(e) for e in flow.edges]
+        out: list[tuple[str, str, str]] = []
+        seen: set[tuple[str, str, str]] = set()
+
+        def _add(src: str, dst: str, kind: str = "next") -> None:
+            if src == dst or src not in visible or dst not in visible:
+                return
+            edge = (src, dst, kind)
+            if edge not in seen:
+                seen.add(edge)
+                out.append(edge)
+
+        has_fetch = "fetch_statement" in visible
+        prep_keys: list[str] = [
+            k for k in ("save_files", "save_samples", "download_images") if k in visible
+        ]
+        has_pdf = "pdf_extract" in visible
+        inline_pdf = bool(has_pdf and "save_files" in prep_keys)
+        has_detect = "detect_type" in visible
+        has_dump_sols = "dump_solutions" in visible
+
+        if has_fetch:
+            for pk in prep_keys:
+                _add("fetch_statement", pk, "next")
+            if has_pdf and not inline_pdf:
+                _add("fetch_statement", "pdf_extract", "next")
+
+        if inline_pdf:
+            _add("save_files", "pdf_extract", "next")
+
+        # Determine entry target after statement prep / PDF OCR
+        setup_candidates = [
+            k
+            for k in (
+                "generate_tests",
+                "checker_setup",
+                "interactive_setup",
+                "comm_setup",
+                "output_only_setup",
+            )
+            if k in visible
+        ]
+        post_prep_targets = (
+            ["detect_type"]
+            if has_detect
+            else [k for k in ("dump_solutions", *setup_candidates) if k in visible]
+        )
+
+        if inline_pdf:
+            prep_feeders = [k for k in prep_keys if k != "save_files"] + ["pdf_extract"]
+        else:
+            prep_feeders = prep_keys + (["pdf_extract"] if has_pdf else [])
+        if not prep_feeders and has_fetch:
+            prep_feeders = ["fetch_statement"]
+
+        for src in prep_feeders:
+            for dst in post_prep_targets:
+                _add(src, dst, "next")
+
+        # Determine single-branch vs multi-branch wiring after detect_type
+        is_multi_branch = len(setup_candidates) >= 2
+        if is_multi_branch:
+            if has_detect and has_dump_sols:
+                _add("detect_type", "dump_solutions", "next")
+            trunk_exit = (
+                ["dump_solutions"]
+                if has_dump_sols
+                else ["detect_type"]
+                if has_detect
+                else prep_feeders
+            )
+            for s_key in setup_candidates:
+                for t_src in trunk_exit:
+                    _add(t_src, s_key, "branch")
+            for b_name, (setup_k, pre_seq, chk_seq, _) in _BRANCH_STAGE_SPECS.items():
+                if b_name == "standard" and setup_k in visible:
+                    chain = [setup_k] + [k for k in pre_seq if k in visible]
+                    for a, b in itertools.pairwise(chain):
+                        _add(a, b, "next")
+                    chks = [k for k in chk_seq if k in visible]
+                    last = chain[-1]
+                    for ck in chks:
+                        _add(last, ck, "next")
+                        if "finish" in visible:
+                            _add(ck, "finish", "next")
+                    if not chks and "finish" in visible:
+                        _add(last, "finish", "next")
+                elif setup_k in visible:
+                    seq = (
+                        [setup_k]
+                        + [k for k in chk_seq if k in visible]
+                        + (["finish"] if "finish" in visible else [])
+                    )
+                    for a, b in itertools.pairwise(seq):
+                        _add(a, b, "next")
+        else:
+            branch = (
+                self._active_branch
+                if self._active_branch in _BRANCH_STAGE_SPECS
+                else "standard"
+            )
+            setup_k, pre_seq, chk_seq, _ = _BRANCH_STAGE_SPECS[branch]
+            s1_out = [k for k in ("dump_solutions", setup_k) if k in visible]
+            if has_detect:
+                for dst in s1_out:
+                    _add(
+                        "detect_type",
+                        dst,
+                        "branch" if dst == setup_k else "next",
+                    )
+            s2_lin = [k for k in pre_seq if k in visible]
+            s2_chks = [k for k in chk_seq if k in visible]
+            s1_sources = s1_out or (["detect_type"] if has_detect else prep_feeders)
+
+            if s2_lin:
+                for a, b in itertools.pairwise(s2_lin):
+                    _add(a, b, "next")
+                for src in s1_sources:
+                    _add(src, s2_lin[0], "next")
+                last_lin = s2_lin[-1]
+                for ck in s2_chks:
+                    _add(last_lin, ck, "next")
+                if not s2_chks and "finish" in visible:
+                    _add(last_lin, "finish", "next")
+            elif s2_chks:
+                for src in s1_sources:
+                    for ck in s2_chks:
+                        _add(src, ck, "next")
+            elif "finish" in visible:
+                for src in s1_sources:
+                    _add(src, "finish", "next")
+
+            for ck in s2_chks:
+                if "finish" in visible:
+                    _add(ck, "finish", "next")
+
+        # Keep all cycle repair arcs & any custom-step edges from flow.edges
+        known_all = (
+            {
+                "fetch_statement",
+                "save_files",
+                "save_samples",
+                "download_images",
+                "pdf_extract",
+                "detect_type",
+                "dump_solutions",
+                "finish",
+            }
+            | {
+                k
+                for spec in _BRANCH_STAGE_SPECS.values()
+                for k in (spec[0], *spec[1], *spec[2])
+            }
+        )
+        for src, dst, kind in raw_edges:
+            if src not in visible or dst not in visible:
+                continue
+            if kind == "cycle" or src not in known_all or dst not in known_all:
+                _add(src, dst, kind)
+        return out
 
     @staticmethod
     def _extract_edge_fields(edge: Any) -> tuple[str, str, str]:
@@ -1060,10 +1526,15 @@ class WorkflowNodeGraph:
             pts = [self.get_node_pos(k) for k in keys if k in self._visible_keys]
             if not pts:
                 return
-            x0 = min(p[0] for p in pts) - 14.0 * z
-            x1 = max(p[0] for p in pts) + cw + 14.0 * z
-            y0 = min(p[1] for p in pts) - 22.0 * z
-            y1 = max(p[1] for p in pts) + ch + 14.0 * z
+            x0 = min(p[0] for p in pts) - self._LANE_PAD_X * z
+            x1 = max(p[0] for p in pts) + cw + self._LANE_PAD_X * z
+            lbl_px, lbl_font = self._pick_crisp_font(max(9.0, 11.5 * z))
+            top_pad = max(
+                self._LANE_PAD_TOP * z,
+                lbl_px * self._global_font_scale + 6.0,
+            )
+            y0 = min(p[1] for p in pts) - top_pad
+            y1 = max(p[1] for p in pts) + ch + self._LANE_PAD_BOT * z
             dpg.draw_rectangle(
                 [x0, y0],
                 [x1, y1],
@@ -1081,9 +1552,8 @@ class WorkflowNodeGraph:
                 rounding=4.0 * z,
                 parent=self.swimlanes_layer,
             )
-            lbl_px, lbl_font = self._pick_crisp_font(max(10.0, 12.0 * z))
             tid = dpg.draw_text(
-                [round(x0 + 10.0 * z), round(y0 + 4.0 * z)],
+                [round(x0 + 10.0 * z), round(y0 + 3.0 * z)],
                 label,
                 color=accent,
                 size=lbl_px,
@@ -1141,6 +1611,26 @@ class WorkflowNodeGraph:
                     fill=(22, 26, 32, 115),
                 )
         elif not self._active_only:
+            trunk_keys: list[str] = [
+                k
+                for k in (
+                    "fetch_statement",
+                    "save_files",
+                    "save_samples",
+                    "download_images",
+                    "pdf_extract",
+                    "detect_type",
+                    "dump_solutions",
+                )
+                if k in self._visible_keys
+            ]
+            if trunk_keys:
+                _draw_lane_band(
+                    "INGEST & ANALYSIS",
+                    trunk_keys,
+                    accent=PALETTE["teal"],
+                    fill=(20, 30, 28, 105),
+                )
             lane_specs = (
                 ("STANDARD VERIFY", _LANE_KEYS["standard"], PALETTE["blue"]),
                 ("CUSTOM CHECKER", _LANE_KEYS["custom_checker"], PALETTE["accent"]),
@@ -1152,6 +1642,88 @@ class WorkflowNodeGraph:
                 lkeys = [k for k in raw_keys if k != "dump_solutions" and k in self._visible_keys]
                 if lkeys:
                     _draw_lane_band(lbl, lkeys, accent=accent, fill=(24, 24, 21, 110))
+        else:
+            s1 = [k for k in self._stage1_keys if k in self._visible_keys]
+            s2 = [k for k in self._stage2_keys if k in self._visible_keys]
+            if s1 and s2:
+                _draw_lane_band(
+                    "STAGE 1 · STATEMENT & SETUP",
+                    s1,
+                    accent=PALETTE["teal"],
+                    fill=(20, 30, 28, 100),
+                )
+                branch_accent = {
+                    "standard": PALETTE["blue"],
+                    "custom_checker": PALETTE["accent"],
+                    "interactive": PALETTE["teal"],
+                    "communication": PALETTE["warn"],
+                    "output_only": PALETTE["muted"],
+                }.get(self._active_branch, PALETTE["blue"])
+                _, _, _, s2_label = _BRANCH_STAGE_SPECS.get(
+                    self._active_branch, _BRANCH_STAGE_SPECS["standard"]
+                )
+                _draw_lane_band(
+                    s2_label,
+                    s2,
+                    accent=branch_accent,
+                    fill=(22, 25, 30, 110),
+                )
+
+    @staticmethod
+    def _rounded_polyline_points(
+        waypoints: list[list[float]], *, radius: float, steps_per_corner: int = 5
+    ) -> list[list[float]]:
+        if len(waypoints) <= 2 or radius <= 0.5:
+            return waypoints
+        pts: list[list[float]] = [waypoints[0]]
+        for idx in range(1, len(waypoints) - 1):
+            a = waypoints[idx - 1]
+            b = waypoints[idx]
+            c = waypoints[idx + 1]
+            v1x, v1y = a[0] - b[0], a[1] - b[1]
+            v2x, v2y = c[0] - b[0], c[1] - b[1]
+            l1 = math.hypot(v1x, v1y)
+            l2 = math.hypot(v2x, v2y)
+            if l1 < 1.0 or l2 < 1.0:
+                pts.append(b)
+                continue
+            d = min(radius, l1 * 0.45, l2 * 0.45)
+            p_in = [b[0] + (v1x / l1) * d, b[1] + (v1y / l1) * d]
+            p_out = [b[0] + (v2x / l2) * d, b[1] + (v2y / l2) * d]
+            for step in range(steps_per_corner + 1):
+                u = step / steps_per_corner
+                inv = 1.0 - u
+                pts.append(
+                    [
+                        inv * inv * p_in[0] + 2.0 * inv * u * b[0] + u * u * p_out[0],
+                        inv * inv * p_in[1] + 2.0 * inv * u * b[1] + u * u * p_out[1],
+                    ]
+                )
+        pts.append(waypoints[-1])
+        return pts
+
+    def _draw_arrowhead(
+        self,
+        p_end: list[float],
+        tx: float,
+        ty: float,
+        col: tuple[int, int, int, int],
+        arrow_len: float,
+        z: float,
+    ) -> None:
+        tlen = math.hypot(tx, ty) or 1.0
+        ux, uy = tx / tlen, ty / tlen
+        px, py = -uy, ux
+        tip = [p_end[0] - ux * 2.0 * z, p_end[1] - uy * 2.0 * z]
+        b1 = [
+            tip[0] - ux * arrow_len + px * (arrow_len * 0.55),
+            tip[1] - uy * arrow_len + py * (arrow_len * 0.55),
+        ]
+        b2 = [
+            tip[0] - ux * arrow_len - px * (arrow_len * 0.55),
+            tip[1] - uy * arrow_len - py * (arrow_len * 0.55),
+        ]
+        dpg.draw_triangle(tip, b1, b2, color=col, fill=col, parent=self.links_layer)
 
     def _redraw_links(self) -> None:
         if not dpg.does_item_exist(self.links_layer):
@@ -1163,6 +1735,25 @@ class WorkflowNodeGraph:
         ch = self._CARD_H * z
         thick = max(1.1, 2.0 * z)
         arrow_len = max(4.2, 6.2 * z)
+
+        gutter_edges = [
+            (src, dst)
+            for src, dst, kind in self._visible_edges
+            if kind != "cycle"
+            and src in self._visible_keys
+            and dst in self._visible_keys
+            and self.get_node_pos(dst)[1] - self.get_node_pos(src)[1] > ch * 0.7
+            and self.get_node_pos(dst)[0] < self.get_node_pos(src)[0] + cw
+        ]
+        gutter_edges.sort(key=lambda pair: self.get_node_pos(pair[0])[1])
+        gutter_idx_map = {pair: i for i, pair in enumerate(gutter_edges)}
+
+        cycle_edges = [
+            (src, dst)
+            for src, dst, kind in self._visible_edges
+            if kind == "cycle" and src in self._visible_keys and dst in self._visible_keys
+        ]
+        cycle_idx_map = {pair: i for i, pair in enumerate(cycle_edges)}
 
         for src, dst, kind in self._visible_edges:
             if src not in self._visible_keys or dst not in self._visible_keys:
@@ -1180,23 +1771,102 @@ class WorkflowNodeGraph:
             )
             dx = p_end[0] - p_start[0]
             dy = p_end[1] - p_start[1]
+
+            # 1) Inter-tier forward bridge: exit right -> glide cleanly along middle gutter -> enter left
+            if (src, dst) in gutter_idx_map and self._stage_gutter_y is not None:
+                lane_i = gutter_idx_map[(src, dst)]
+                n_lanes = max(1, len(gutter_edges))
+                gy_base = self._pan_y + self._stage_gutter_y * z
+                gy = gy_base + (lane_i - (n_lanes - 1) * 0.5) * 5.0 * z
+                out_x = p_start[0] + (14.0 + (n_lanes - 1 - lane_i) * 7.0) * z
+                in_x = p_end[0] - (16.0 + lane_i * 5.5) * z
+                waypoints = [
+                    p_start,
+                    [out_x, p_start[1]],
+                    [out_x, gy],
+                    [in_x, gy],
+                    [in_x, p_end[1]],
+                    p_end,
+                ]
+                pts = self._rounded_polyline_points(waypoints, radius=7.5 * z)
+                bid = dpg.draw_polyline(pts, color=col, thickness=thick, parent=self.links_layer)
+                self._link_ids.append(bid)
+                self._draw_arrowhead(
+                    p_end,
+                    p_end[0] - pts[-2][0],
+                    p_end[1] - pts[-2][1],
+                    col,
+                    arrow_len,
+                    z,
+                )
+                continue
+
+            # 2) Upward repair cycle between Tier 2 check and Tier 1 setup/generator
+            if self._stage_gutter_y is not None and kind == "cycle" and dy < -ch * 0.7:
+                c_i = cycle_idx_map.get((src, dst), 0)
+                if dx >= -8.0 * z:
+                    chan_x = p_start[0] + (7.5 + c_i * 4.5) * z
+                    waypoints = [
+                        p_start,
+                        [chan_x, p_start[1]],
+                        [chan_x, p_end[1]],
+                        p_end,
+                    ]
+                else:
+                    gy_base = self._pan_y + self._stage_gutter_y * z
+                    gy = gy_base + (c_i - 1) * 2.0 * z
+                    chan_x = p_start[0] + (8.0 + c_i * 4.0) * z
+                    in_x = p_end[0] - (10.0 + c_i * 4.0) * z
+                    waypoints = [
+                        p_start,
+                        [chan_x, p_start[1]],
+                        [chan_x, gy],
+                        [in_x, gy],
+                        [in_x, p_end[1]],
+                        p_end,
+                    ]
+                pts = self._rounded_polyline_points(waypoints, radius=4.5 * z)
+                bid = dpg.draw_polyline(pts, color=col, thickness=thick, parent=self.links_layer)
+                self._link_ids.append(bid)
+                self._draw_arrowhead(
+                    p_end,
+                    p_end[0] - pts[-2][0],
+                    p_end[1] - pts[-2][1],
+                    col,
+                    arrow_len,
+                    z,
+                )
+                continue
+
+            # 3) Same-tier backwards cycle or horizontal Bezier link
             if kind == "cycle" or dx < -18.0 * z:
-                arc_h = max(28.0, 38.0 * z)
-                c1 = [p_start[0] + max(24.0 * z, abs(dx) * 0.14), max(p_start[1], p_end[1]) + arc_h]
-                c2 = [p_end[0] - max(24.0 * z, abs(dx) * 0.14), max(p_start[1], p_end[1]) + arc_h]
+                if dy > ch * 0.5:
+                    # Source sits ABOVE target (e.g. check_wa -> generate_tests): arch over middle cards
+                    ctrl_y = min(p_start[1], p_end[1]) - max(18.0, 22.0 * z)
+                else:
+                    arc_h = max(16.0, 18.0 * z) if dy < -ch * 0.5 else max(22.0, 26.0 * z)
+                    ctrl_y = max(p_start[1], p_end[1]) + arc_h
+                c1 = [
+                    p_start[0] + max(18.0 * z, abs(dx) * 0.14),
+                    ctrl_y,
+                ]
+                c2 = [
+                    p_end[0] - max(18.0 * z, abs(dx) * 0.14),
+                    ctrl_y,
+                ]
             elif src == "dump_standings" and dst == "gym_ready" and dx > self._PITCH_X * 1.5 * z:
-                arch_y = p_start[1] - max(38.0, 56.0 * z)
+                arch_y = p_start[1] - max(28.0, 40.0 * z)
                 c1 = [p_start[0] + dx * 0.28, arch_y]
                 c2 = [p_end[0] - dx * 0.28, arch_y]
             elif abs(dy) > 12.0 * z and dx > self._PITCH_X * z:
-                if src in {"gym_source", "dump_solutions"}:
+                if src in {"gym_source", "dump_solutions", "fetch_statement", "detect_type", "verify_outputs"}:
                     c1 = [p_start[0] + min(dx * 0.4, 52.0 * z), p_start[1] + dy * 0.85]
                     c2 = [p_end[0] - 40.0 * z, p_end[1]]
                 else:
                     c1 = [p_start[0] + 40.0 * z, p_start[1]]
                     c2 = [p_end[0] - min(dx * 0.4, 52.0 * z), p_end[1] - dy * 0.85]
             else:
-                handle = max(24.0 * z, abs(dx) * 0.45)
+                handle = max(12.0 * z, abs(dx) * 0.42)
                 c1 = [p_start[0] + handle, p_start[1]]
                 c2 = [p_end[0] - handle, p_end[1]]
 
@@ -1204,23 +1874,14 @@ class WorkflowNodeGraph:
                 p_start, c1, c2, p_end, color=col, thickness=thick, parent=self.links_layer
             )
             self._link_ids.append(bid)
-
-            # Arrowhead pointing cleanly along final tangent into target input pin
-            tx = p_end[0] - c2[0]
-            ty = p_end[1] - c2[1]
-            tlen = math.hypot(tx, ty) or 1.0
-            ux, uy = tx / tlen, ty / tlen
-            px, py = -uy, ux
-            tip = [p_end[0] - ux * 2.0 * z, p_end[1] - uy * 2.0 * z]
-            b1 = [
-                tip[0] - ux * arrow_len + px * (arrow_len * 0.55),
-                tip[1] - uy * arrow_len + py * (arrow_len * 0.55),
-            ]
-            b2 = [
-                tip[0] - ux * arrow_len - px * (arrow_len * 0.55),
-                tip[1] - uy * arrow_len - py * (arrow_len * 0.55),
-            ]
-            dpg.draw_triangle(tip, b1, b2, color=col, fill=col, parent=self.links_layer)
+            self._draw_arrowhead(
+                p_end,
+                p_end[0] - c2[0],
+                p_end[1] - c2[1],
+                col,
+                arrow_len,
+                z,
+            )
 
     def _pick_crisp_font(self, target_px: float) -> tuple[float, int | str | None]:
         """Select the nearest 1:1 rasterized font to eliminate bilinear downscale blur."""
@@ -1426,20 +2087,29 @@ class WorkflowNodeGraph:
                 if dpg.does_item_exist(layer_id):
                     dpg.configure_item(layer_id, show=key in self._visible_keys)
 
-        if flow.edges:
-            parsed_edges = [self._extract_edge_fields(e) for e in flow.edges]
-        else:
-            parsed_edges = [
-                (a.key, b.key, "next") for a, b in zip(flow.steps, flow.steps[1:])
+        if is_overview:
+            if flow.edges:
+                parsed_edges = [self._extract_edge_fields(e) for e in flow.edges]
+            else:
+                parsed_edges = [
+                    (a.key, b.key, "next") for a, b in zip(flow.steps, flow.steps[1:])
+                ]
+            visible_edges = [
+                (src, dst, kind)
+                for src, dst, kind in parsed_edges
+                if src in self._visible_keys
+                and dst in self._visible_keys
+                and src in self._node_ids
+                and dst in self._node_ids
             ]
-        visible_edges = [
-            (src, dst, kind)
-            for src, dst, kind in parsed_edges
-            if src in self._visible_keys
-            and dst in self._visible_keys
-            and src in self._node_ids
-            and dst in self._node_ids
-        ]
+        else:
+            visible_edges = [
+                (src, dst, kind)
+                for src, dst, kind in self._compute_problem_display_edges(
+                    flow, self._visible_keys
+                )
+                if src in self._node_ids and dst in self._node_ids
+            ]
         edge_sig = tuple(visible_edges)
         if edge_sig != self._edge_sig or force_layout:
             self._visible_edges = visible_edges
@@ -1451,13 +2121,14 @@ class WorkflowNodeGraph:
             default_value=summary_str,
             color=PALETTE["warn"] if flow.cycle_count else PALETTE["muted"],
         )
-        if keys_changed:
-            if is_overview:
+        if keys_changed or vis_changed:
+            if is_overview or self._active_only:
                 self.fit_to_view()
                 return
-            self._graph_zoom = 1.0
-            if dpg.does_item_exist(self.zoom_pct_btn):
-                dpg.configure_item(self.zoom_pct_btn, label="100%")
+            if keys_changed:
+                self._graph_zoom = 1.0
+                if dpg.does_item_exist(self.zoom_pct_btn):
+                    dpg.configure_item(self.zoom_pct_btn, label="100%")
         self._dirty_canvas = True
         self._sync_editor_size()
         self._redraw_canvas()

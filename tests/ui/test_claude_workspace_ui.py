@@ -744,6 +744,199 @@ def test_pipeline_graph_fullscreen_focus_links_and_viewport_bounds(
         gc.collect()
 
 
+def test_problem_graph_2d_logical_layout_stages_and_branches(
+    tmp_path: Path, sample_contest: DetectedContest
+) -> None:
+    import json
+
+    from python_app.core import save_config
+    from python_app.pipeline import ProblemFlowState, StepRecord, build_pipeline_edges
+    from python_app.pipeline.models import PipelineStep
+    from python_app.ui import DearPyGuiStudioApp
+
+    def _assert_no_card_overlaps(graph) -> None:
+        z = graph._effective_zoom
+        cw = graph._CARD_W * z
+        ch = graph._CARD_H * z
+        rects = [
+            (k, *graph.get_node_pos(k))
+            for k in graph._rendered_keys
+            if k in graph._visible_keys
+        ]
+        for i, (ka, xa, ya) in enumerate(rects):
+            for kb, xb, yb in rects[i + 1 :]:
+                overlap_x = (xa < xb + cw - 2.0) and (xa + cw - 2.0 > xb)
+                overlap_y = (ya < yb + ch - 2.0) and (ya + ch - 2.0 > yb)
+                assert not (overlap_x and overlap_y), (
+                    f"Cards {ka!r} ({xa:.1f},{ya:.1f}) and {kb!r} ({xb:.1f},{yb:.1f}) overlap!"
+                )
+
+    cfg_path = tmp_path / "config.json"
+    app: DearPyGuiStudioApp | None = DearPyGuiStudioApp(
+        host="127.0.0.1",
+        port=0,
+        default_output_dir=tmp_path,
+        config_path=cfg_path,
+        headless=True,
+    )
+    try:
+        app.ctrl.apply_detected_contest(sample_contest)
+
+        # 1) Standard problem ("A") uses 2-stage 2D layout (never one flat row)
+        app.ctrl.open_problem_in_workbench("A")
+        app.pump()
+        g = app.workbench_view.graph
+        _assert_no_card_overlaps(g)
+
+        p_fetch = g.get_node_pos("fetch_statement")
+        p_files = g.get_node_pos("save_files")
+        p_samp = g.get_node_pos("save_samples")
+        p_img = g.get_node_pos("download_images")
+        p_pdf = g.get_node_pos("pdf_extract")
+        p_det = g.get_node_pos("detect_type")
+        p_sols = g.get_node_pos("dump_solutions")
+        p_gen = g.get_node_pos("generate_tests")
+        p_ac = g.get_node_pos("run_ac_pc2")
+        p_ver = g.get_node_pos("verify_outputs")
+        p_wa = g.get_node_pos("check_wa")
+        p_tle = g.get_node_pos("check_tle")
+        p_re = g.get_node_pos("check_re")
+        p_fin = g.get_node_pos("finish")
+
+        assert p_fetch[0] < p_files[0] < p_pdf[0] < p_det[0] < p_gen[0]
+        assert p_files[0] == pytest.approx(p_samp[0])
+        assert p_samp[0] == pytest.approx(p_img[0])
+        assert p_files[1] < p_samp[1] < p_img[1]
+        assert p_pdf[1] == pytest.approx(p_files[1])
+        assert p_sols[0] == pytest.approx(p_gen[0])
+        assert p_sols[1] < p_gen[1]
+
+        # Stage 2 verification sits below Stage 1 with parallel WA/TLE/RE checks
+        assert p_ac[1] > p_gen[1]
+        assert p_ac[0] < p_ver[0] < p_wa[0] < p_fin[0]
+        assert p_wa[0] == pytest.approx(p_tle[0])
+        assert p_tle[0] == pytest.approx(p_re[0])
+        assert p_wa[1] < p_tle[1] < p_re[1]
+
+        # Logical edges fan from fetch_statement -> prep & verify -> checks (no linear prep/check chain)
+        assert ("fetch_statement", "save_files", "next") in g._visible_edges
+        assert ("fetch_statement", "save_samples", "next") in g._visible_edges
+        assert ("fetch_statement", "download_images", "next") in g._visible_edges
+        assert ("save_files", "save_samples", "next") not in g._visible_edges
+        assert ("check_wa", "check_tle", "next") not in g._visible_edges
+        assert ("check_wa", "generate_tests", "cycle") in g._visible_edges
+
+        # 2) Interactive problem ("B") lays out scripted Stage 2 test_ac / test_wrong cleanly below Stage 1
+        prob_b_dir = tmp_path / str(sample_contest.contest_id) / "B"
+        prob_b_dir.mkdir(parents=True, exist_ok=True)
+        (prob_b_dir / "problem_type.json").write_text(
+            json.dumps({"problem_type": "interactive"}), encoding="utf-8"
+        )
+        app.ctrl.open_problem_in_workbench("B")
+        app.pump()
+        _assert_no_card_overlaps(g)
+        p_iset = g.get_node_pos("interactive_setup")
+        p_iac = g.get_node_pos("interactive_test_ac")
+        p_iwr = g.get_node_pos("interactive_test_wrong")
+        p_ifin = g.get_node_pos("finish")
+        assert p_iac[1] > p_iset[1]
+        assert p_iac[0] == pytest.approx(p_iwr[0])
+        assert p_iac[1] < p_iwr[1]
+        assert p_ifin[0] > p_iac[0]
+        assert ("interactive_test_ac", "interactive_setup", "cycle") in g._visible_edges
+
+        # 3) Disabling pdf_extract compacts Stage 1 cleanly with zero gap column
+        app.ctrl.config.enable_pdf_extract = False
+        save_config(app.ctrl.config, cfg_path)
+        app.ctrl.apply_detected_contest(sample_contest)
+        app.ctrl.open_problem_in_workbench("A")
+        app.pump()
+        _assert_no_card_overlaps(g)
+        assert "pdf_extract" not in g.node_map()
+        assert g.get_node_pos("detect_type")[0] - g.get_node_pos("save_files")[0] == pytest.approx(
+            g._PITCH_X * g._effective_zoom
+        )
+
+        # Stage 1 <-> Stage 2 swimlane containers maintain a clear minimum >= 24px logical gap
+        def _lane_world_box(keys: list[str] | set[str]) -> tuple[float, float, float, float]:
+            pts = [g._logical_pos[k] for k in keys if k in g._visible_keys]
+            assert pts
+            return (
+                min(p[0] for p in pts) - g._LANE_PAD_X,
+                min(p[1] for p in pts) - g._LANE_PAD_TOP,
+                max(p[0] for p in pts) + g._CARD_W + g._LANE_PAD_X,
+                max(p[1] for p in pts) + g._CARD_H + g._LANE_PAD_BOT,
+            )
+
+        s1_box = _lane_world_box(g._stage1_keys)
+        s2_box = _lane_world_box(g._stage2_keys)
+        assert s2_box[1] - s1_box[3] >= 24.0
+        assert s2_box[1] - s1_box[3] == pytest.approx(g._CONTAINER_MIN_GAP)
+
+        # In All 5 Branches (even zoomed out via Fit), containers maintain clear non-overlapping spacing
+        g._toggle_active_only()
+        g.fit_to_view()
+        app.pump()
+        _assert_no_card_overlaps(g)
+        trunk_box = _lane_world_box(
+            [
+                "fetch_statement",
+                "save_files",
+                "save_samples",
+                "download_images",
+                "pdf_extract",
+                "detect_type",
+                "dump_solutions",
+            ]
+        )
+        std_box = _lane_world_box(
+            ["generate_tests", "run_ac_pc2", "verify_outputs", "check_wa", "check_tle", "check_re"]
+        )
+        chk_box = _lane_world_box(["checker_setup", "checker_test_ac", "checker_test_wrong"])
+        int_box = _lane_world_box(["interactive_setup", "interactive_test_ac", "interactive_test_wrong"])
+        assert chk_box[0] - trunk_box[2] == pytest.approx(g._CONTAINER_MIN_GAP_X)
+        assert chk_box[1] - std_box[3] == pytest.approx(g._CONTAINER_MIN_GAP)
+        assert int_box[1] - chk_box[3] == pytest.approx(g._CONTAINER_MIN_GAP)
+        assert (chk_box[1] - std_box[3]) * g._effective_zoom >= 10.0
+        assert (chk_box[0] - trunk_box[2]) * g._effective_zoom >= 12.0
+        g._toggle_active_only()
+        app.pump()
+
+        # Overview containers (Standings, Problems, Export) maintain clear non-overlapping spacing
+        app.ctrl.open_gym_overview()
+        app.pump()
+        _assert_no_card_overlaps(g)
+        st_box = _lane_world_box(["dump_standings", "virtual_json"])
+        pr_box = _lane_world_box(["completed_problems"])
+        ex_box = _lane_world_box(["build_contest"])
+        assert pr_box[1] - st_box[3] == pytest.approx(g._CONTAINER_MIN_GAP)
+        assert ex_box[0] - st_box[2] == pytest.approx(g._CONTAINER_MIN_GAP_X)
+
+        # 4) Minimal <= 5 node subset stays a single crisp row
+        mini_steps = [
+            PipelineStep("fetch_statement", "Fetch", lambda _c: _c),  # type: ignore[arg-type,return-value]
+            PipelineStep("save_files", "Save Files", lambda _c: _c),  # type: ignore[arg-type,return-value]
+            PipelineStep("detect_type", "Detect Type", lambda _c: _c),  # type: ignore[arg-type,return-value]
+            PipelineStep("finish", "Finish", lambda _c: _c),  # type: ignore[arg-type,return-value]
+        ]
+        mini_flow = ProblemFlowState(
+            index="C",
+            steps=[StepRecord(key=s.key, label=s.label) for s in mini_steps],
+            edges=[e.to_dict() for e in build_pipeline_edges(mini_steps)],
+        )
+        g.render_flow(mini_flow)
+        app.pump()
+        _assert_no_card_overlaps(g)
+        assert g._stage_gutter_y is None
+        assert g.get_node_pos("fetch_statement")[1] == pytest.approx(
+            g.get_node_pos("finish")[1]
+        )
+    finally:
+        if app is not None:
+            app.close()
+        gc.collect()
+
+
 def test_import_clean_flow_settings_workspace_and_active_model_format(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
