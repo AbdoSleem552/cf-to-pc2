@@ -651,3 +651,168 @@ def test_push_existing_problem_clears_or_resolves_duplicate_test_collisions(
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+@pytest.mark.parametrize("found_in_list", [True, False])
+def test_push_refuses_to_overwrite_existing_problem_without_problem_id(
+    tmp_path: Path, found_in_list: bool
+) -> None:
+    assert issubclass(PolygonError, RuntimeError)
+
+    src = tmp_path / "prob_exists"
+    _seed_studio_problem(src, ptype="standard")
+    dest = tmp_path / "poly_exists"
+    export_problem_to_polygon_folder(src, dest)
+
+    seen_methods: list[str] = []
+
+    class _ExistsHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            method = self.path.lstrip("/").removeprefix("api/")
+            length = int(self.headers.get("Content-Length") or 0)
+            _ = self.rfile.read(length)
+            seen_methods.append(method)
+            resp: dict[str, Any]
+            if method == "problem.create":
+                resp = {"status": "FAILED", "comment": "name: You already have such problem"}
+            elif method == "problems.list":
+                if found_in_list:
+                    resp = {
+                        "status": "OK",
+                        "result": [{"id": 77701, "name": "a-plus-b", "deleted": False}],
+                    }
+                else:
+                    resp = {"status": "OK", "result": []}
+            else:
+                resp = {"status": "OK", "result": None}
+            body = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    httpd = HTTPServer(("127.0.0.1", 0), _ExistsHandler)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with pytest.raises(PolygonError) as exc_info:
+            push_polygon_folder(
+                dest,
+                api_key="testkey",
+                api_secret="testsecret",
+                base_url=f"http://127.0.0.1:{port}/api/",
+                build_package=False,
+                pause=0.0,
+            )
+        msg = str(exc_info.value)
+        assert "already exists" in msg
+        if found_in_list:
+            assert "77701" in msg
+        # Must NEVER modify or upload anything to the existing problem
+        assert seen_methods == ["problem.create", "problems.list"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_export_view_polygon_custom_problem_name_input(
+    studio_app: Any, tmp_path: Path
+) -> None:
+    import dearpygui.dearpygui as dpg
+
+    prob_dir = tmp_path / "prob_custom"
+    _seed_studio_problem(prob_dir, ptype="standard")
+    entry = studio_app.ctrl.problem_db.add_from_problem_dir(prob_dir)
+    studio_app.ctrl.db_selected_order = [entry.id]
+
+    ev = studio_app.export_view
+    ev.select_subtab("polygon")
+    assert dpg.does_item_exist(ev.polygon_problem_name_input)
+
+    out_dir = tmp_path / "custom_poly_out"
+    dpg.set_value(ev.polygon_problem_name_input, "Permutation Secrets V2")
+    dpg.set_value(ev.polygon_out_dir_input, str(out_dir))
+
+    done_payload: list[Any] = []
+    studio_app.ctrl.push_selected_to_polygon(
+        dest_root=str(dpg.get_value(ev.polygon_out_dir_input) or ""),
+        problem_name=str(dpg.get_value(ev.polygon_problem_name_input) or ""),
+        dry_run=True,
+        on_done=done_payload.append,
+    )
+    import time
+
+    deadline = time.time() + 5.0
+    while not done_payload and time.time() < deadline:
+        studio_app.ctrl.poll_tick()
+        time.sleep(0.02)
+
+    assert done_payload
+    cfg = json.loads((out_dir / "problem.json").read_text(encoding="utf-8"))
+    assert cfg["name"] == "permutation-secrets-v2"
+    assert cfg["displayName"] == "Permutation Secrets V2"
+    assert dpg.does_item_exist(ev.polygon_grant_cf_chk)
+    assert dpg.get_value(ev.polygon_grant_cf_chk) is True
+    assert dpg.get_value(ev.polygon_grant_cf_level) == "READ"
+
+
+@pytest.mark.parametrize("level", ["READ", "WRITE"])
+def test_push_grants_codeforces_manager_access(tmp_path: Path, level: str) -> None:
+    src = tmp_path / "prob_cf_mgr"
+    _seed_studio_problem(src, ptype="standard")
+    dest = tmp_path / "poly_cf_mgr"
+    export_problem_to_polygon_folder(src, dest)
+
+    access_calls: list[dict[str, str]] = []
+
+    class _AccessHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            method = self.path.lstrip("/").removeprefix("api/")
+            length = int(self.headers.get("Content-Length") or 0)
+            raw_body = self.rfile.read(length).decode("utf-8")
+            params = dict(urllib.parse.parse_qsl(raw_body, keep_blank_values=True))
+            resp: dict[str, Any]
+            if method == "problem.create":
+                resp = {"status": "OK", "result": {"id": 91919, "name": params.get("name")}}
+            elif method == "problem.setAccess":
+                access_calls.append(params)
+                resp = {"status": "OK", "result": None}
+            else:
+                resp = {"status": "OK", "result": None}
+            body = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    httpd = HTTPServer(("127.0.0.1", 0), _AccessHandler)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        res = push_polygon_folder(
+            dest,
+            api_key="testkey",
+            api_secret="testsecret",
+            base_url=f"http://127.0.0.1:{port}/api/",
+            build_package=False,
+            grant_codeforces=level,
+            pause=0.0,
+        )
+        assert res["problem_id"] == "91919"
+        assert len(access_calls) == 1
+        assert access_calls[0]["login"] == "codeforces"
+        assert access_calls[0]["accessType"] == level
+        assert access_calls[0]["problemId"] == "91919"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

@@ -61,8 +61,27 @@ _BUCKET_TO_POLYGON_TAG: dict[str, str] = {
 }
 
 
-class PolygonError(Exception):
+class PolygonError(RuntimeError):
     """Raised on local Polygon package validation errors or Polygon API `FAILED` responses."""
+
+
+def _format_polygon_error(method: str, comment: str) -> str:
+    """Build a concise, actionable error message while preserving Polygon's raw detail."""
+    raw = comment.strip() or "unknown failure"
+    low = raw.lower()
+    base = f"{method}: {raw}"
+    if "wrong apisig" in low or "invalid apikey" in low or "apikey" in low:
+        return f"{base} — Check your Polygon API Key and Secret in 3B -> Polygon."
+    if "permission denied" in low or "access denied" in low or "not allowed" in low:
+        return f"{base} — Ensure your Polygon API key has Write access and you own this problem."
+    if "already have such problem" in low or "already exists" in low:
+        return (
+            f"{base} — Enter the existing Problem ID in 3B -> Polygon to update it, "
+            "or rename the problem."
+        )
+    if method != "problem.create" and "not found" in low and "problem" in low:
+        return f"{base} — Clear Problem ID to create a new problem, or verify the ID."
+    return base
 
 
 # ── Polygon API Request Signing ────────────────────────────────────────────────
@@ -250,7 +269,7 @@ class PolygonClient:
             if retryable and attempt <= self.retries:
                 time.sleep(5 * attempt)
                 continue
-            raise PolygonError(f"{method}: {comment or 'unknown failure'}")
+            raise PolygonError(_format_polygon_error(method, comment))
 
     def create_problem(self, name: str) -> str:
         result = self.call("problem.create", {"name": name})
@@ -258,6 +277,23 @@ class PolygonClient:
             raise PolygonError("problem.create did not return a problem id.")
         self.problem_id = str(result["id"])
         return self.problem_id
+
+    def find_problem_by_name(self, name: str) -> str | None:
+        """Look up an existing non-deleted Polygon problem by exact name via `problems.list`."""
+        target = name.strip().lower()
+        if not target:
+            return None
+        res = self.call("problems.list", {"name": name.strip(), "showDeleted": False})
+        if not isinstance(res, list):
+            return None
+        for item in res:
+            if not isinstance(item, dict):
+                continue
+            if item.get("deleted"):
+                continue
+            if str(item.get("name") or "").strip().lower() == target and item.get("id") is not None:
+                return str(item["id"])
+        return None
 
     def packages(self) -> list[dict[str, Any]]:
         res = self.call("problem.packages")
@@ -562,6 +598,7 @@ def export_problem_to_polygon_folder(
     commit_message: str = "",
     verify_package: bool = True,
     full_package: bool = False,
+    access_grants: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Convert a CF-to-PC2 problem directory into a Polygon-push-ready folder."""
     if not problem_dir.is_dir():
@@ -874,6 +911,7 @@ def export_problem_to_polygon_folder(
         "solutions": polygon_solutions,
         "tests": {"dir": "tests"},
         "validatorTests": polygon_validator_tests,
+        "accesses": list(access_grants or []),
         "package": {"full": bool(full_package), "verify": bool(verify_package)},
     }
     if not has_custom_checker_cpp:
@@ -934,6 +972,7 @@ def load_polygon_folder(folder: Path) -> dict[str, Any]:
     config.setdefault("statement", {})
     config.setdefault("tests", {})
     config.setdefault("validatorTests", [])
+    config.setdefault("accesses", [])
     config.setdefault("package", {})
 
     for entry in [*config["sources"], *config["solutions"], *config["validatorTests"]]:
@@ -1147,6 +1186,22 @@ def build_polygon_steps(
         )
     )
 
+    for grant in config.get("accesses") or []:
+        if not isinstance(grant, dict):
+            continue
+        login = str(grant.get("login") or grant.get("user") or "").strip()
+        access_type = str(
+            grant.get("accessType") or grant.get("permission") or "READ"
+        ).strip().upper()
+        if login and access_type in {"READ", "WRITE", "NONE"}:
+            steps.append(
+                PolygonStep(
+                    "problem.setAccess",
+                    {"login": login, "accessType": access_type},
+                    f"Grant {access_type} access to '{login}'",
+                )
+            )
+
     missing_interactor = bool(config.get("interactive")) and not interactor_set
     if build_package and not missing_interactor:
         pkg = config.get("package") or {}
@@ -1176,6 +1231,7 @@ def push_polygon_folder(
     wait_for_build: bool = False,
     full_package: bool | None = None,
     verify_package: bool | None = None,
+    grant_codeforces: str = "",
     pause: float = 0.4,
     poll_interval: float = 8.0,
     on_progress: Callable[[float, str], None] | None = None,
@@ -1191,6 +1247,15 @@ def push_polygon_folder(
         config["package"]["full"] = bool(full_package)
     if verify_package is not None:
         config["package"]["verify"] = bool(verify_package)
+    cf_level = grant_codeforces.strip().upper()
+    if cf_level in {"READ", "WRITE"}:
+        existing_accesses = [
+            a
+            for a in (config.get("accesses") or [])
+            if isinstance(a, dict) and str(a.get("login") or "").strip().lower() != "codeforces"
+        ]
+        existing_accesses.append({"login": "codeforces", "accessType": cf_level})
+        config["accesses"] = existing_accesses
 
     if dry_run:
         steps = build_polygon_steps(
@@ -1226,10 +1291,32 @@ def push_polygon_folder(
     current_tests: list[Any] = []
     testset_name = str(config.get("testset") or "tests")
     if client.problem_id is None:
-        _emit(0.04, f"Creating Polygon problem '{config['name']}'...")
-        client.create_problem(str(config["name"]))
+        base_name = str(config["name"]).strip()
+        _emit(0.04, f"Creating Polygon problem '{base_name}'...")
+        try:
+            client.create_problem(base_name)
+        except PolygonError as exc:
+            err_low = str(exc).lower()
+            if "already have such problem" not in err_low and "already exists" not in err_low:
+                raise
+            # Never overwrite an existing Polygon problem without an explicit Problem ID.
+            # Do a read-only lookup so the UI error message includes the exact ID if found.
+            found_id: str | None = None
+            try:
+                found_id = client.find_problem_by_name(base_name)
+            except PolygonError:
+                found_id = None
+            if found_id:
+                raise PolygonError(
+                    f"Polygon problem '{base_name}' already exists (Problem ID: {found_id}). "
+                    f"Enter {found_id} in Problem ID to update it, or rename the problem."
+                ) from exc
+            raise PolygonError(
+                f"Polygon problem '{base_name}' already exists on Polygon (or is in your trash). "
+                "Enter its Problem ID to update it, or rename the problem."
+            ) from exc
     else:
-        _emit(0.04, f"Inspecting existing Polygon problem #{client.problem_id}...")
+        _emit(0.05, f"Inspecting existing Polygon problem #{client.problem_id}...")
         raw_tests = (
             client.call(
                 "problem.tests",
@@ -1313,6 +1400,21 @@ def push_polygon_folder(
                     )
             else:
                 res = client.call(step.method, step.params)
+        elif step.method == "problem.setAccess":
+            try:
+                res = client.call(step.method, step.params)
+            except PolygonError as exc:
+                low_exc = str(exc).lower()
+                if "user" in low_exc or "permission" in low_exc:
+                    res = client.call(
+                        step.method,
+                        {
+                            "user": step.params.get("login", ""),
+                            "permission": step.params.get("accessType", "READ"),
+                        },
+                    )
+                else:
+                    raise
         else:
             res = client.call(step.method, step.params)
         if step.method == "problem.buildPackage" and isinstance(res, dict):

@@ -111,6 +111,9 @@ class AsyncBridgeRuntime:
                 LookupError,
             ) as exc:
                 self.enqueue_ui(functools.partial(on_error, exc))
+            except Exception as exc:
+                logger.exception("Unhandled background task error")
+                self.enqueue_ui(functools.partial(on_error, exc))
 
         fut.add_done_callback(_done)
 

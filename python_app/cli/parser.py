@@ -270,9 +270,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Print planned Polygon API calls without sending network requests",
     )
     ep.add_argument(
+        "--name",
+        default="",
+        help="Optional Polygon problem name override",
+    )
+    ep.add_argument(
         "--problem-id",
         default=None,
         help="Existing Polygon problem ID to update (blank = create new problem)",
+    )
+    ep.add_argument(
+        "--grant-codeforces",
+        choices=["none", "READ", "WRITE"],
+        default="none",
+        help="Grant 'codeforces' user READ or WRITE access in Polygon (for CF Mashups/Gyms)",
     )
     ep.add_argument("--api-key", default=None, help="Polygon API key (or POLYGON_API_KEY)")
     ep.add_argument(

@@ -438,12 +438,14 @@ def main(argv: list[str] | None = None) -> int:
             exp_res = export_problem_to_polygon_folder(
                 src_dir,
                 dest_dir,
+                problem_name=str(getattr(args, "name", "") or ""),
                 verify_package=not args.no_verify,
                 full_package=bool(args.full_package),
             )
             output: dict[str, Any] = {"export": exp_res}
             if args.push or args.dry_run:
                 cfg = load_config()
+                grant_cf = str(getattr(args, "grant_codeforces", "none") or "none")
                 push_res = push_polygon_folder(
                     dest_dir,
                     api_key=args.api_key or cfg.polygon_api_key,
@@ -454,6 +456,7 @@ def main(argv: list[str] | None = None) -> int:
                     wait_for_build=bool(args.wait),
                     full_package=bool(args.full_package),
                     verify_package=not args.no_verify,
+                    grant_codeforces="" if grant_cf == "none" else grant_cf,
                     on_progress=lambda _p, m: print(m, file=sys.stderr),
                 )
                 output["push"] = push_res

@@ -1899,6 +1899,7 @@ class StudioController:
         self,
         *,
         dest_root: str = "",
+        problem_name: str = "",
         verify_package: bool = True,
         full_package: bool = False,
         on_done: Callable[[list[dict[str, Any]]], None] | None = None,
@@ -1935,25 +1936,32 @@ class StudioController:
 
         def _work() -> list[dict[str, Any]]:
             results: list[dict[str, Any]] = []
+            custom_name = problem_name.strip()
+            n_tot = max(1, len(targets))
             for idx, (label, pdir) in enumerate(targets, start=1):
-                pct = 0.08 + 0.86 * (idx / max(1, len(targets)))
+                eff_name = (
+                    (custom_name if n_tot == 1 else f"{custom_name}-{idx}")
+                    if custom_name
+                    else label
+                )
+                pct = 0.08 + 0.86 * (idx / n_tot)
                 self.runtime.enqueue_ui(
                     functools.partial(
                         self._emit_export_progress,
                         pct,
-                        f"Exporting {label} ({idx}/{len(targets)})...",
+                        f"Exporting {eff_name} ({idx}/{len(targets)})...",
                         busy=True,
                         op="polygon_export",
                         level="active",
                     )
                 )
-                slug = sanitize_cdp_short_name(label, f"problem_{idx}")
+                slug = sanitize_cdp_short_name(eff_name, f"problem_{idx}")
                 out_dir = base_out if len(targets) == 1 and dest_root.strip() else (base_out / slug)
                 results.append(
                     export_problem_to_polygon_folder(
                         pdir,
                         out_dir,
-                        problem_name=label,
+                        problem_name=eff_name,
                         verify_package=verify_package,
                         full_package=full_package,
                     )
@@ -2001,10 +2009,12 @@ class StudioController:
         dest_root: str = "",
         api_key: str = "",
         api_secret: str = "",
+        problem_name: str = "",
         problem_id: str = "",
         verify_package: bool = True,
         full_package: bool = False,
         wait_for_build: bool = False,
+        grant_codeforces: str = "",
         dry_run: bool = False,
         base_url: str = POLYGON_API_BASE,
         on_done: Callable[[list[dict[str, Any]]], None] | None = None,
@@ -2044,19 +2054,25 @@ class StudioController:
 
         def _work() -> list[dict[str, Any]]:
             results: list[dict[str, Any]] = []
+            custom_name = problem_name.strip()
             n_tot = max(1, len(targets))
             for idx, (label, pdir) in enumerate(targets, start=1):
-                slug = sanitize_cdp_short_name(label, f"problem_{idx}")
+                eff_name = (
+                    (custom_name if n_tot == 1 else f"{custom_name}-{idx}")
+                    if custom_name
+                    else label
+                )
+                slug = sanitize_cdp_short_name(eff_name, f"problem_{idx}")
                 out_dir = base_out if n_tot == 1 and dest_root.strip() else (base_out / slug)
                 exp_info = export_problem_to_polygon_folder(
                     pdir,
                     out_dir,
-                    problem_name=label,
+                    problem_name=eff_name,
                     verify_package=verify_package,
                     full_package=full_package,
                 )
 
-                def _on_sub(sub_pct: float, msg: str, i: int = idx, lbl: str = label) -> None:
+                def _on_sub(sub_pct: float, msg: str, i: int = idx, lbl: str = eff_name) -> None:
                     overall = ((i - 1) + sub_pct) / n_tot
                     self.runtime.enqueue_ui(
                         functools.partial(
@@ -2080,6 +2096,7 @@ class StudioController:
                     wait_for_build=wait_for_build,
                     full_package=full_package,
                     verify_package=verify_package,
+                    grant_codeforces=grant_codeforces,
                     on_progress=_on_sub,
                 )
                 results.append({"export": exp_info, "push": push_info})
