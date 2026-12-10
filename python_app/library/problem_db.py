@@ -518,6 +518,8 @@ class ProblemDatabase:
         judge_count: int = 5,
         running: bool = False,
         include_submissions: bool = True,
+        include_standings: bool = True,
+        virtual_teams: dict[str, Any] | list[Any] | str | Path | None = None,
         create_zip: bool = True,
         on_progress: Callable[[float, str], None] | None = None,
     ) -> dict[str, Any]:
@@ -572,6 +574,8 @@ class ProblemDatabase:
             judge_count=judge_count,
             running=running,
             include_submissions=include_submissions,
+            include_standings=include_standings,
+            virtual_teams=virtual_teams,
             create_zip=create_zip,
             on_progress=lambda p, m: _emit(0.12 + 0.88 * p, m),
         )

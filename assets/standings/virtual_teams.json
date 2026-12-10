@@ -1,0 +1,22 @@
+{
+  "virtual_teams": [
+    {
+      "team": "tourist (ITMO)",
+      "group": "Unofficial",
+      "solves": {
+        "A": { "accepted": true, "time": 4, "wrong": 0 },
+        "B": { "accepted": true, "time": 11, "wrong": 0 },
+        "C": { "accepted": true, "time": 28, "wrong": 1 }
+      }
+    },
+    {
+      "team": "Petr (Unofficial)",
+      "group": "Unofficial",
+      "solves": {
+        "A": { "accepted": true, "time": 6, "wrong": 0 },
+        "B": { "accepted": true, "time": 19, "wrong": 1 },
+        "C": { "accepted": false, "time": 0, "wrong": 2 }
+      }
+    }
+  ]
+}

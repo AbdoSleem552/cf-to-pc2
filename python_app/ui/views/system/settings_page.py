@@ -8,10 +8,16 @@ from typing import Any
 
 import dearpygui.dearpygui as dpg
 
+from pc2_bridge.models import (
+    CUSTOM_PC2_RELEASE_PAGE_URL,
+    CUSTOM_PC2_RELEASE_TAG,
+    DEFAULT_PC2_DIR_NAME,
+)
+
 from ....core.paths import REPO_ROOT
-from ....studio import StudioController, open_path_in_os
+from ....studio import StudioController, open_path_in_os, open_url_in_browser
 from ...theme import PALETTE, ThemeHandles
-from ...widgets import ConfirmDialog, card, heading_text, toolbar_row
+from ...widgets import ConfirmDialog, card, heading_text, set_item_enabled, toolbar_row
 from .helpers import NODE_COLUMNS
 
 
@@ -115,7 +121,7 @@ class SettingsPage:
                     with dpg.table_row():
                         # LEFT CARD: Codeforces Solutions & Anti-Block Pacing
                         with card(
-                            themes, kind="card", height=256, scrollable=True
+                            themes, kind="card", height=304, scrollable=True
                         ) as self.c_cf:
                             heading_text(
                                 "Codeforces Solutions & Anti-Block Pacing",
@@ -194,7 +200,7 @@ class SettingsPage:
 
                         # RIGHT CARD: PC^2 Judge Engine & Auto-Repair
                         with card(
-                            themes, kind="card", height=256, scrollable=True
+                            themes, kind="card", height=304, scrollable=True
                         ) as self.c_pc2:
                             heading_text(
                                 "PC^2 Judge Engine & Auto-Repair",
@@ -202,7 +208,7 @@ class SettingsPage:
                                 color=PALETTE["accent"],
                             )
                             dpg.add_text(
-                                "Installation path for PC^2 CLI and verification bounds during AI generator repair.",
+                                "Custom PC^2 path (AbdoSleem552/pc2v9 live standings XML build) and repair bounds.",
                                 color=PALETTE["muted"],
                                 wrap=520,
                             )
@@ -210,6 +216,7 @@ class SettingsPage:
                             with toolbar_row():
                                 self.cfg_pc2_dir = dpg.add_input_text(
                                     default_value=self.ctrl.config.pc2_dir,
+                                    hint=DEFAULT_PC2_DIR_NAME,
                                     width=-1,
                                 )
                                 open_pc2_btn = dpg.add_button(
@@ -217,6 +224,27 @@ class SettingsPage:
                                     callback=self._open_pc2_dir,
                                 )
                                 dpg.bind_item_theme(open_pc2_btn, themes.secondary_btn)
+
+                            with dpg.group(horizontal=True):
+                                self.install_pc2_btn = dpg.add_button(
+                                    label=f"Install Custom PC^2 ({CUSTOM_PC2_RELEASE_TAG})",
+                                    callback=self._on_install_custom_pc2,
+                                )
+                                dpg.bind_item_theme(
+                                    self.install_pc2_btn, themes.primary_btn
+                                )
+                                self.pc2_release_btn = dpg.add_button(
+                                    label="Release Page",
+                                    callback=self._on_open_pc2_release,
+                                )
+                                dpg.bind_item_theme(
+                                    self.pc2_release_btn, themes.secondary_btn
+                                )
+                            self.pc2_install_status = dpg.add_text(
+                                f"Custom release: AbdoSleem552/pc2v9 ({CUSTOM_PC2_RELEASE_TAG})",
+                                color=PALETTE["muted"],
+                                wrap=500,
+                            )
 
                             with dpg.table(
                                 header_row=False,
@@ -306,12 +334,66 @@ class SettingsPage:
                                         )
                                         self._node_chks[attr] = chk
 
+        self.ctrl.subscribe("pc2_install_progress", self._on_pc2_install_progress)
+        self.ctrl.subscribe("busy", self._on_busy_changed)
+
     def apply_zoom(self, scale: float) -> None:
         dpg.configure_item(self.set_hdr, height=max(48, round(58 * scale)))
         dpg.configure_item(self.c_ws, height=max(88, round(102 * scale)))
         for card_id in (self.c_cf, self.c_pc2):
-            dpg.configure_item(card_id, height=max(220, round(256 * scale)))
+            dpg.configure_item(card_id, height=max(260, round(304 * scale)))
         dpg.configure_item(self.c_nodes, height=-1)
+
+    def _on_busy_changed(self, payload: Any) -> None:
+        busy = bool(payload[0]) if isinstance(payload, tuple) and payload else bool(self.ctrl.busy)
+        set_item_enabled(self.install_pc2_btn, not busy)
+
+    def _on_pc2_install_progress(self, payload: Any) -> None:
+        if not isinstance(payload, dict):
+            return
+        busy = bool(payload.get("busy"))
+        level = str(payload.get("level") or "")
+        text = str(payload.get("text") or "")
+        dpg.configure_item(
+            self.install_pc2_btn,
+            label="Installing PC^2..."
+            if busy
+            else f"Install Custom PC^2 ({CUSTOM_PC2_RELEASE_TAG})",
+            enabled=not bool(self.ctrl.busy),
+        )
+        col = (
+            PALETTE["blue"]
+            if level == "active"
+            else PALETTE["success"]
+            if level == "success"
+            else PALETTE["error"]
+            if level == "error"
+            else PALETTE["muted"]
+        )
+        if text:
+            dpg.configure_item(self.pc2_install_status, default_value=text, color=col)
+        self.sync_config()
+
+    def _on_install_custom_pc2(self) -> None:
+        raw = str(dpg.get_value(self.cfg_pc2_dir) or "").strip()
+        dest: Path | None = None
+        if raw:
+            p = Path(raw)
+            resolved = p if p.is_absolute() else (REPO_ROOT / p)
+            # Never overwrite an existing older PC^2 folder (e.g. pc2-9.10.0);
+            # install v9.11build-6262 alongside or at the requested new path.
+            if resolved.exists() and resolved.name != DEFAULT_PC2_DIR_NAME:
+                dest = (
+                    resolved.parent / DEFAULT_PC2_DIR_NAME
+                    if p.is_absolute()
+                    else (REPO_ROOT / DEFAULT_PC2_DIR_NAME)
+                )
+            else:
+                dest = resolved
+        self.ctrl.install_custom_pc2_async(dest)
+
+    def _on_open_pc2_release(self) -> None:
+        open_url_in_browser(CUSTOM_PC2_RELEASE_PAGE_URL)
 
     def sync_config(self) -> None:
         cur_out = self.ctrl.serialize_output_dir()

@@ -38,7 +38,7 @@ from .paths import (
     REPO_ROOT,
     resolve_python_executable,
 )
-from .system import open_path_in_os
+from .system import open_path_in_os, open_url_in_browser
 
 __all__ = [
     "BACKEND_LABELS",
@@ -63,6 +63,7 @@ __all__ = [
     "infer_backend_for_model",
     "load_config",
     "open_path_in_os",
+    "open_url_in_browser",
     "remove_api_key",
     "remove_model_profile",
     "resolve_active_model_profile",

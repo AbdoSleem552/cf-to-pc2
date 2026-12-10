@@ -4,7 +4,7 @@ import json
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import pytest
 
@@ -798,3 +798,123 @@ def test_cdp_jar_bridge_modes_and_execute_cleanup(tmp_path: Path) -> None:
     clear_execute_dir(work_dir)
     assert not xrsam.exists()
     assert collect_judge_message(work_dir) == ""
+
+
+def test_install_custom_pc2_and_settings_button(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gc
+    import io
+    import time
+    import zipfile
+
+    import dearpygui.dearpygui as dpg
+
+    import pc2_bridge.models as models_mod
+    from pc2_bridge import (
+        CUSTOM_PC2_DOWNLOAD_URL,
+        CUSTOM_PC2_RELEASE_PAGE_URL,
+        CUSTOM_PC2_RELEASE_TAG,
+        DEFAULT_PC2_DIR_NAME,
+        install_custom_pc2,
+        resolve_pc2_dir,
+    )
+    from pc2_bridge.runner import main as pc2_cli_main
+    from python_app.ui import DearPyGuiStudioApp
+
+    assert CUSTOM_PC2_RELEASE_TAG == "v9.11build-6262"
+    assert (
+        CUSTOM_PC2_RELEASE_PAGE_URL
+        == "https://github.com/AbdoSleem552/pc2v9/releases/tag/v9.11build-6262"
+    )
+    assert "AbdoSleem552/pc2v9/releases/download/v9.11build-6262/" in CUSTOM_PC2_DOWNLOAD_URL
+
+    # Build an in-memory fake PC^2 v9.11build-6262 zip archive with a top-level folder
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("pc2-9.11build-6262~develop/bin/pc2server.bat", "@echo off\n")
+        zf.writestr("pc2-9.11build-6262~develop/bin/pc2server", "#!/bin/sh\n")
+        zf.writestr("pc2-9.11build-6262~develop/pc2v9.ini", "[pc2]\n")
+    archive_bytes = buf.getvalue()
+
+    class _FakeResp:
+        def __init__(self, data: bytes) -> None:
+            self._bio = io.BytesIO(data)
+            self.headers = {"Content-Length": str(len(data))}
+
+        def read(self, n: int = -1) -> bytes:
+            return self._bio.read(n)
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    seen_urls: list[str] = []
+
+    def _fake_urlopen(req: Any, timeout: int = 120) -> _FakeResp:
+        _ = timeout
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        seen_urls.append(url)
+        return _FakeResp(archive_bytes)
+
+    monkeypatch.setattr(models_mod.urllib.request, "urlopen", _fake_urlopen)
+    monkeypatch.delenv("PC2_DIR", raising=False)
+
+    # 1) Direct install_custom_pc2 + auto-fallback in resolve_pc2_dir
+    dest = tmp_path / DEFAULT_PC2_DIR_NAME
+    progress_steps: list[float] = []
+    installed = install_custom_pc2(
+        dest, on_progress=lambda pct, _msg: progress_steps.append(pct)
+    )
+    assert installed == dest.resolve()
+    assert seen_urls == [CUSTOM_PC2_DOWNLOAD_URL]
+    assert progress_steps and progress_steps[-1] == 1.0
+    assert (installed / "bin" / "pc2server.bat").is_file()
+    assert (installed / "pc2v9.ini").is_file()
+
+    empty_cfg = tmp_path / "config.json"
+    empty_cfg.write_text(json.dumps({"pc2_dir": ""}), encoding="utf-8")
+    assert resolve_pc2_dir(None, config_path=empty_cfg) == dest.resolve()
+
+    # 2) CLI --install-pc2 writes updated pc2_dir into config.json
+    cli_dest = tmp_path / "cli_pc2"
+    rc = pc2_cli_main(
+        ["--install-pc2", "--pc2-dir", str(cli_dest), "--config", str(empty_cfg)]
+    )
+    assert rc == 0
+    assert json.loads(empty_cfg.read_text(encoding="utf-8"))["pc2_dir"] == str(
+        cli_dest.resolve()
+    )
+
+    # 3) SettingsPage button preserves existing older pc2-9.10.0 folder and installs v9.11build-6262 alongside it
+    old_pc2 = _make_fake_pc2_dir(tmp_path / "pc2-9.10.0")
+    ui_cfg = tmp_path / "ui_config.json"
+    ui_cfg.write_text(json.dumps({"pc2_dir": str(old_pc2)}), encoding="utf-8")
+
+    app: DearPyGuiStudioApp | None = DearPyGuiStudioApp(
+        host="127.0.0.1",
+        port=0,
+        default_output_dir=tmp_path / "dumps",
+        config_path=ui_cfg,
+        headless=True,
+    )
+    try:
+        sp = app.system_view.settings_page
+        sp._on_install_custom_pc2()
+        deadline = time.monotonic() + 5.0
+        while app.ctrl.busy and time.monotonic() < deadline:
+            app.pump()
+            time.sleep(0.01)
+        app.pump()
+
+        expected_new = (tmp_path / DEFAULT_PC2_DIR_NAME).resolve()
+        assert old_pc2.is_dir()
+        assert Path(app.ctrl.config.pc2_dir).resolve() == expected_new
+        assert Path(str(dpg.get_value(sp.cfg_pc2_dir))).resolve() == expected_new
+    finally:
+        if app is not None:
+            app.close()
+            app = None
+        gc.collect()

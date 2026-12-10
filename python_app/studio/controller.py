@@ -13,6 +13,11 @@ from typing import Any, Literal
 
 from ai_bridge.backends import list_google_models, test_model_profile
 from ai_bridge.models import ApiKeyEntry, ModelProfile
+from pc2_bridge.models import (
+    CUSTOM_PC2_RELEASE_TAG,
+    DEFAULT_PC2_DIR_NAME,
+    install_custom_pc2,
+)
 from pc2_bridge.runner import verify_pc2_contest_load
 
 from ..ai import chat_with_ai_about_problem
@@ -945,6 +950,8 @@ class StudioController:
         team_count: int = 20,
         judge_count: int = 5,
         include_submissions: bool = True,
+        include_standings: bool = True,
+        virtual_teams: dict[str, Any] | list[Any] | str | Path | None = None,
         create_zip: bool = True,
         on_progress: Callable[[float, str], None] | None = None,
     ) -> dict[str, Any]:
@@ -957,6 +964,8 @@ class StudioController:
             team_count=max(1, team_count),
             judge_count=max(1, judge_count),
             include_submissions=include_submissions,
+            include_standings=include_standings,
+            virtual_teams=virtual_teams,
             create_zip=create_zip,
             on_progress=on_progress,
         )
@@ -975,6 +984,8 @@ class StudioController:
         team_count: int = 20,
         judge_count: int = 5,
         include_submissions: bool = True,
+        include_standings: bool = True,
+        virtual_teams: dict[str, Any] | list[Any] | str | Path | None = None,
         create_zip: bool = True,
         on_done: Callable[[dict[str, Any]], None] | None = None,
         on_fail: Callable[[Exception], None] | None = None,
@@ -1020,6 +1031,8 @@ class StudioController:
             team_count=max(1, team_count),
             judge_count=max(1, judge_count),
             include_submissions=include_submissions,
+            include_standings=include_standings,
+            virtual_teams=virtual_teams,
             create_zip=create_zip,
             on_progress=_on_prog,
         )
@@ -1028,9 +1041,14 @@ class StudioController:
             self.last_export_root = export_dir
             self.last_cdp_config_dir = Path(res["config_dir"])
             zip_note = f"\nZIP: {res['zip_path']}" if res.get("zip_path") else ""
+            standings_note = (
+                f"\nStandings: php -S localhost:8000 -t \"{res['standings_dir']}\""
+                if res.get("standings_dir")
+                else ""
+            )
             summary = (
                 f"Generated {res['problem_count']} problem(s) in {res['config_dir']}{zip_note}\n"
-                f"Import via: pc2server --load \"{res['config_dir']}\""
+                f"Import via: pc2server --load \"{res['config_dir']}\"{standings_note}"
             )
             self._emit_export_progress(
                 1.0,
@@ -1129,6 +1147,74 @@ class StudioController:
         self.runtime.submit(coro, _ok, _err)
 
     # ── Stage 4: System (Models & Settings) ────────────────────────────────────
+
+    def serialize_pc2_dir(self, target: Path) -> str:
+        try:
+            rel = target.resolve().relative_to(REPO_ROOT.resolve())
+            return rel.as_posix() or DEFAULT_PC2_DIR_NAME
+        except ValueError:
+            return str(target.resolve())
+
+    def install_custom_pc2_async(
+        self,
+        dest_dir: Path | None = None,
+        *,
+        on_done: Callable[[Path], None] | None = None,
+        on_fail: Callable[[Exception], None] | None = None,
+    ) -> None:
+        """Download and install custom PC^2 v9.11build-6262 on the background runtime."""
+        if self.busy:
+            return
+        target = dest_dir or (REPO_ROOT / DEFAULT_PC2_DIR_NAME)
+        start_msg = f"Downloading custom PC^2 ({CUSTOM_PC2_RELEASE_TAG})..."
+        self.set_busy(True, start_msg, 0.02)
+        self.emit(
+            "pc2_install_progress",
+            {"progress": 0.02, "text": start_msg, "busy": True, "level": "active"},
+        )
+
+        def _on_prog(pct: float, msg: str) -> None:
+            def _apply() -> None:
+                self.set_busy(True, msg, pct)
+                self.emit(
+                    "pc2_install_progress",
+                    {"progress": pct, "text": msg, "busy": True, "level": "active"},
+                )
+
+            self.runtime.enqueue_ui(_apply)
+
+        coro = asyncio.to_thread(
+            install_custom_pc2,
+            target,
+            on_progress=_on_prog,
+        )
+
+        def _ok(installed_path: Path) -> None:
+            self.config.pc2_dir = self.serialize_pc2_dir(installed_path)
+            self.persist_config()
+            self.set_busy(False, "Ready", 0.0)
+            done_msg = f"Installed {CUSTOM_PC2_RELEASE_TAG} -> {self.config.pc2_dir}"
+            self.emit("config", self.config)
+            self.emit(
+                "pc2_install_progress",
+                {"progress": 1.0, "text": done_msg, "busy": False, "level": "success"},
+            )
+            self.notify("Custom PC^2 Installed", done_msg, level="info")
+            if on_done is not None:
+                on_done(installed_path)
+
+        def _err(exc: Exception) -> None:
+            self.set_busy(False, "Ready", 0.0)
+            err_msg = f"Install failed: {exc}"
+            self.emit(
+                "pc2_install_progress",
+                {"progress": 0.0, "text": err_msg, "busy": False, "level": "error"},
+            )
+            self.notify("Custom PC^2 Install Failed", str(exc), level="error")
+            if on_fail is not None:
+                on_fail(exc)
+
+        self.runtime.submit(coro, _ok, _err)
 
     def save_model_profile(
         self, profile: ModelProfile, *, activate: bool = True

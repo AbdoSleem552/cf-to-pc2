@@ -15,7 +15,7 @@ CF → PC² Studio pairs a Chromium Manifest V3 extension (`extension/`) with a 
   - Interactive **Getting Started Checklist** with live extension/model readiness and one-click example sources.
   - **Workbench** combining an interactive Node Graph, Step Inspector, Statement/Scripts viewer, and streaming Problem AI Chat.
   - Safe confirmation modals for destructive actions, busy-aware controls, 50-item notification history, and keyboard shortcuts (`Ctrl+1/2/3`, `Ctrl+M`, `Ctrl+,`, `Ctrl+=/−/0`, `F1`, `F11`).
-- **PC² Bridge & CDP Builder (`pc2_bridge/`):** Compiles and runs AC/WA/TLE/RE submissions in PC², validates float tolerances (`EPS`) and special judges, and builds multi-problem PC² CDPs.
+- **PC² Bridge, Live Standings & CDP Builder (`pc2_bridge/`):** Compiles and runs AC/WA/TLE/RE submissions in PC², supports one-click installation of the custom [PC² v9.11build-6262](https://github.com/AbdoSleem552/pc2v9/releases/tag/v9.11build-6262) build (with live XML timer/freeze tags), and exports multi-problem PC² CDPs bundled with `html/index.php`, `html/virtual_teams.json`, and `data/xsl/onesite.xsl`.
 - **Cross-Platform Releases:** Automated Windows (`cf-to-pc2.exe`, `.zip`), Linux (`cf-to-pc2-linux`, `.tar.gz`), and `extension.zip` release artifacts via GitHub Actions.
 
 ---
@@ -97,6 +97,7 @@ cf-to-pc2/
 │   │   ├── components/           # header_bar.py, node_graph.py, chat_panel.py, notifications.py
 │   │   └── views/                # import_view.py, workbench_view.py, export_view.py, system/
 │   └── main.py                   # GUI & CLI entrypoint (`python -m python_app`)
+├── assets/standings/             # Bundled PHP standings (index.php), onesite.xsl & virtual_teams.json
 ├── prompts/                      # Markdown system prompts for problem types & repair
 ├── docs/ARCHITECTURE.md          # Layer rules & step-by-step extension recipes
 ├── CONTRIBUTING.md               # Local setup, quality gates & coding conventions

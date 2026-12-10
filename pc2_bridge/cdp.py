@@ -10,19 +10,273 @@ from pathlib import Path
 from typing import Any
 
 from .jar_bridge import build_validator_bridge_jar, resolve_python_exe
+from .models import BUNDLE_ROOT
+
+_STANDINGS_ASSETS_DIR = BUNDLE_ROOT / "assets" / "standings"
+_INDEX_PHP_ASSET = _STANDINGS_ASSETS_DIR / "index.php"
+_ONESITE_XSL_ASSET = _STANDINGS_ASSETS_DIR / "onesite.xsl"
+_VIRTUAL_TEAMS_ASSET = _STANDINGS_ASSETS_DIR / "virtual_teams.json"
 
 _BALLOON_PALETTE: tuple[tuple[str, str], ...] = (
-    ("blue", "#0000FF"),
-    ("red", "#FF0000"),
+    ("orange", "#FFA500"),
+    ("black", "#000000"),
+    ("white", "#FFFFFF"),
     ("green", "#00FF00"),
     ("yellow", "#FFFF00"),
-    ("orange", "#FF8000"),
+    ("lightyellow", "#FFFE7A"),
+    ("lightgreen", "#76FF7B"),
+    ("bronze", "#A87900"),
     ("purple", "#800080"),
-    ("cyan", "#00FFFF"),
-    ("pink", "#FF69B4"),
-    ("brown", "#8B4513"),
-    ("white", "#FFFFFF"),
+    ("blue", "#0000FF"),
+    ("gray", "#808080"),
+    ("red", "#FF0000"),
+    ("gold", "#FFD700"),
+    ("pink", "#FFC0CB"),
+    ("lightblue", "#ADD8E6"),
 )
+
+
+def _php_single_quote(value: str) -> str:
+    return "'" + str(value).replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def _parse_hms_minutes(raw: str, default_minutes: int) -> int:
+    text = raw.strip()
+    if not text:
+        return default_minutes
+    if text.isdigit():
+        return int(text)
+    parts = text.split(":")
+    if all(p.strip().isdigit() for p in parts):
+        nums = [int(p.strip()) for p in parts]
+        if len(nums) == 3:
+            return nums[0] * 60 + nums[1]
+        if len(nums) == 2:
+            return nums[0]
+    return default_minutes
+
+
+def default_virtual_teams_payload() -> dict[str, Any]:
+    """Return the standard `virtual_teams` JSON template bundled with CF-to-PC2."""
+    if _VIRTUAL_TEAMS_ASSET.is_file():
+        data = json.loads(_VIRTUAL_TEAMS_ASSET.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    return {
+        "virtual_teams": [
+            {
+                "team": "tourist (ITMO)",
+                "group": "Unofficial",
+                "solves": {
+                    "A": {"accepted": True, "time": 4, "wrong": 0},
+                    "B": {"accepted": True, "time": 11, "wrong": 0},
+                    "C": {"accepted": True, "time": 28, "wrong": 1},
+                },
+            },
+            {
+                "team": "Petr (Unofficial)",
+                "group": "Unofficial",
+                "solves": {
+                    "A": {"accepted": True, "time": 6, "wrong": 0},
+                    "B": {"accepted": True, "time": 19, "wrong": 1},
+                    "C": {"accepted": False, "time": 0, "wrong": 2},
+                },
+            },
+        ]
+    }
+
+
+def validate_virtual_teams_payload(
+    source: dict[str, Any] | list[Any] | str | Path,
+) -> dict[str, Any]:
+    """Load and validate a virtual teams schedule (dict, list, JSON string, or file path)."""
+    parsed: Any
+    if isinstance(source, Path):
+        if not source.is_file():
+            raise FileNotFoundError(f"Virtual teams JSON file not found: {source}")
+        parsed = json.loads(source.read_text(encoding="utf-8"))
+    elif isinstance(source, str):
+        stripped = source.strip()
+        if not stripped:
+            return default_virtual_teams_payload()
+        if stripped.startswith(("{", "[")):
+            parsed = json.loads(stripped)
+        else:
+            candidate = Path(stripped).expanduser()
+            if not candidate.is_file():
+                raise FileNotFoundError(
+                    f"Virtual teams JSON file not found: {candidate}"
+                )
+            parsed = json.loads(candidate.read_text(encoding="utf-8"))
+    else:
+        parsed = source
+
+    if isinstance(parsed, list):
+        parsed = {"virtual_teams": parsed}
+    if not isinstance(parsed, dict):
+        raise TypeError(
+            "Virtual teams payload must be a JSON object with 'virtual_teams' (or 'teams')."
+        )
+
+    teams_raw = parsed.get("virtual_teams")
+    key_used = "virtual_teams"
+    if teams_raw is None and "teams" in parsed:
+        teams_raw = parsed.get("teams")
+        key_used = "teams"
+    if not isinstance(teams_raw, list):
+        raise TypeError(
+            "Virtual teams JSON must contain a 'virtual_teams' (or 'teams') list."
+        )
+
+    for idx, item in enumerate(teams_raw, start=1):
+        if not isinstance(item, dict):
+            raise TypeError(f"Virtual team entry #{idx} must be a JSON object.")
+        team_name = str(item.get("team") or item.get("name") or "").strip()
+        if not team_name:
+            raise ValueError(f"Virtual team entry #{idx} is missing 'team' name.")
+        solves = item.get("solves")
+        subs = item.get("subs")
+        if solves is not None and not isinstance(solves, dict):
+            raise TypeError(
+                f"Virtual team '{team_name}' field 'solves' must be an object."
+            )
+        if subs is not None and not isinstance(subs, list):
+            raise TypeError(
+                f"Virtual team '{team_name}' field 'subs' must be a list."
+            )
+        if isinstance(solves, dict):
+            for prob_key, info in solves.items():
+                if not isinstance(info, dict):
+                    raise TypeError(
+                        f"Virtual team '{team_name}' solve '{prob_key}' must be an object."
+                    )
+
+    if key_used == "virtual_teams":
+        return parsed
+    return dict(parsed)
+
+
+def _customize_standings_index_php(
+    php_source: str,
+    *,
+    contest_name: str,
+    duration: str,
+    freeze_length: str,
+    penalty_time: int,
+    problems: list[ContestProblemSpec],
+) -> str:
+    dur_mins = max(1, _parse_hms_minutes(duration, 300))
+    freeze_len_mins = max(0, _parse_hms_minutes(freeze_length, 60))
+    freeze_at_str = (
+        str(max(0, dur_mins - freeze_len_mins)) if freeze_len_mins > 0 else "null"
+    )
+
+    updated = re.sub(
+        r"(^\$CONTEST_DURATION_MINUTES\s*=\s*)\d+(\s*;)",
+        rf"\g<1>{dur_mins}\2",
+        php_source,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    updated = re.sub(
+        r"(^\$FREEZE_MINUTES\s*=\s*)(?:\d+|null)(\s*;)",
+        rf"\g<1>{freeze_at_str}\2",
+        updated,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    updated = re.sub(
+        r"(^\$PENALTY_PER_WRONG\s*=\s*)\d+(\s*;)",
+        rf"\g<1>{max(0, int(penalty_time))}\2",
+        updated,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    clean_title = contest_name.strip() or "CF-to-PC2 Contest"
+    updated = updated.replace(
+        "'The 2026 ICPC Collegiate Programming Contest'",
+        _php_single_quote(clean_title),
+    )
+
+    if problems:
+        prob_entries = ", ".join(
+            f"['letter' => {_php_single_quote(p.letter)}, "
+            f"'title' => {_php_single_quote(p.name)}]"
+            for p in problems
+        )
+        updated = re.sub(
+            r"if\s*\(!\$problems\)\s*\{\s*foreach\s*\(\['A',\s*'B',\s*'C'\]\s*as\s*\$l\)\s*\$problems\[\]\s*=\s*\['letter'\s*=>\s*\$l,\s*'title'\s*=>\s*\$l\];\s*\}",
+            f"if (!$problems) {{\n    $problems = [{prob_entries}];\n}}",
+            updated,
+            count=1,
+        )
+    return updated
+
+
+def write_standings_kit(
+    export_root_dir: Path,
+    problems: list[ContestProblemSpec],
+    *,
+    contest_name: str = "CF-to-PC2 Contest",
+    duration: str = "5:00:00",
+    freeze_length: str = "1:00:00",
+    penalty_time: int = 20,
+    virtual_teams: dict[str, Any] | list[Any] | str | Path | None = None,
+) -> dict[str, Path]:
+    """Write `data/xsl/onesite.xsl`, `html/index.php`, and `html/virtual_teams.json` into `export_root_dir`."""
+    if not _INDEX_PHP_ASSET.is_file():
+        raise FileNotFoundError(
+            f"Bundled standings template missing at {_INDEX_PHP_ASSET}"
+        )
+    if not _ONESITE_XSL_ASSET.is_file():
+        raise FileNotFoundError(
+            f"Bundled PC^2 XSL template missing at {_ONESITE_XSL_ASSET}"
+        )
+
+    xsl_dir = export_root_dir / "data" / "xsl"
+    html_dir = export_root_dir / "html"
+    xsl_dir.mkdir(parents=True, exist_ok=True)
+    html_dir.mkdir(parents=True, exist_ok=True)
+
+    xsl_dest = xsl_dir / "onesite.xsl"
+    shutil.copy2(_ONESITE_XSL_ASSET, xsl_dest)
+
+    raw_php = _INDEX_PHP_ASSET.read_text(encoding="utf-8")
+    tuned_php = _customize_standings_index_php(
+        raw_php,
+        contest_name=contest_name,
+        duration=duration,
+        freeze_length=freeze_length,
+        penalty_time=penalty_time,
+        problems=problems,
+    )
+    index_dest = html_dir / "index.php"
+    index_dest.write_text(tuned_php, encoding="utf-8")
+
+    vt_dest = html_dir / "virtual_teams.json"
+    has_override = virtual_teams is not None and (
+        not isinstance(virtual_teams, str) or bool(virtual_teams.strip())
+    )
+    if has_override:
+        assert virtual_teams is not None
+        vt_payload = validate_virtual_teams_payload(virtual_teams)
+        vt_dest.write_text(
+            json.dumps(vt_payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+    elif not vt_dest.is_file():
+        vt_payload = default_virtual_teams_payload()
+        vt_dest.write_text(
+            json.dumps(vt_payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+    return {
+        "html_dir": html_dir,
+        "index_php": index_dest,
+        "virtual_teams_json": vt_dest,
+        "xsl_file": xsl_dest,
+    }
 
 
 def _yaml_quote(value: str) -> str:
@@ -501,6 +755,8 @@ def build_multi_problem_cdp(
     judge_count: int = 5,
     running: bool = False,
     include_submissions: bool = True,
+    include_standings: bool = True,
+    virtual_teams: dict[str, Any] | list[Any] | str | Path | None = None,
     create_zip: bool = True,
     on_progress: Callable[[float, str], None] | None = None,
 ) -> dict[str, Any]:
@@ -606,15 +862,35 @@ def build_multi_problem_cdp(
             }
         )
 
+    standings_paths: dict[str, Path] = {}
+    if include_standings:
+        _emit_progress(0.70, "Writing PHP standings & virtual_teams.json...")
+        standings_paths = write_standings_kit(
+            export_root_dir,
+            normalized,
+            contest_name=contest_name.strip() or "CF-to-PC2 Contest",
+            duration=duration.strip() or "5:00:00",
+            freeze_length=freeze_length.strip() or "1:00:00",
+            penalty_time=max(0, int(penalty_time)),
+            virtual_teams=virtual_teams,
+        )
+
     _emit_progress(0.72, "Writing contest_manifest.json...")
     manifest_path = export_root_dir / "contest_manifest.json"
-    manifest = {
+    manifest: dict[str, Any] = {
         "contest_name": contest_name.strip() or "CF-to-PC2 Contest",
         "short_name": sanitize_cdp_short_name(short_name, "cfpc2"),
         "config_dir": str(cdp_config_dir),
         "defer_exec_to_bridge": has_deferred,
         "problems": summary_problems,
     }
+    if standings_paths:
+        manifest["standings"] = {
+            "html_dir": str(standings_paths["html_dir"]),
+            "index_php": str(standings_paths["index_php"]),
+            "virtual_teams_json": str(standings_paths["virtual_teams_json"]),
+            "xsl_file": str(standings_paths["xsl_file"]),
+        }
     manifest_path.write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
     )
@@ -624,6 +900,11 @@ def build_multi_problem_cdp(
         safe_zip_stem = sanitize_cdp_short_name(short_name or contest_name, "pc2_contest")
         zip_path = export_root_dir / f"{safe_zip_stem}_cdp.zip"
         items = [p for p in sorted(cdp_config_dir.rglob("*")) if p.is_file()]
+        if standings_paths:
+            for extra_key in ("xsl_file", "index_php", "virtual_teams_json"):
+                extra_file = standings_paths[extra_key]
+                if extra_file.is_file():
+                    items.append(extra_file)
         total_items = max(1, len(items))
         _emit_progress(0.75, f"Compressing {zip_path.name} ({len(items)} files)...")
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -645,6 +926,14 @@ def build_multi_problem_cdp(
         "problem_count": len(normalized),
         "defer_exec_to_bridge": has_deferred,
         "problems": summary_problems,
+        "standings_dir": str(standings_paths["html_dir"]) if standings_paths else "",
+        "standings_index_php": str(standings_paths["index_php"])
+        if standings_paths
+        else "",
+        "virtual_teams_path": str(standings_paths["virtual_teams_json"])
+        if standings_paths
+        else "",
+        "xsl_path": str(standings_paths["xsl_file"]) if standings_paths else "",
     }
 
 

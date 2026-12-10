@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import json
 import os
 import re
 import shutil
@@ -28,11 +29,16 @@ from .cdp import (
     save_run_outputs,
 )
 from .models import (
+    CUSTOM_PC2_DOWNLOAD_URL,
+    CUSTOM_PC2_RELEASE_PAGE_URL,
+    CUSTOM_PC2_RELEASE_TAG,
     DEFAULT_CONFIG_PATH,
+    DEFAULT_PC2_DIR_NAME,
     PROJECT_ROOT,
     PC2RunResult,
     SubmissionSpec,
     extension_to_pc2_language,
+    install_custom_pc2,
     resolve_pc2_dir,
     run_cmd,
 )
@@ -46,7 +52,11 @@ from .validator import (
 _clear_execute_dir = clear_execute_dir
 
 __all__ = [
+    "CUSTOM_PC2_DOWNLOAD_URL",
+    "CUSTOM_PC2_RELEASE_PAGE_URL",
+    "CUSTOM_PC2_RELEASE_TAG",
     "DEFAULT_CONFIG_PATH",
+    "DEFAULT_PC2_DIR_NAME",
     "PROJECT_ROOT",
     "PC2RunResult",
     "SubmissionSpec",
@@ -54,6 +64,7 @@ __all__ = [
     "create_demo_files",
     "extension_to_pc2_language",
     "extract_report",
+    "install_custom_pc2",
     "list_runs",
     "main",
     "parse_solution_arg",
@@ -613,6 +624,14 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_CONFIG_PATH,
         help=f"Path to config.json (default: {DEFAULT_CONFIG_PATH})",
     )
+    parser.add_argument(
+        "--install-pc2",
+        action="store_true",
+        help=(
+            f"Download and install custom PC^2 ({CUSTOM_PC2_RELEASE_TAG}) "
+            f"from {CUSTOM_PC2_RELEASE_PAGE_URL}"
+        ),
+    )
     parser.add_argument("--demo", action="store_true", help="Run built-in AC/WA/RTE demo")
     parser.add_argument("--testcases", type=Path, help="Directory containing .in (and .ans) files")
     parser.add_argument(
@@ -640,8 +659,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--keep-temp", action="store_true", help="Keep temporary PC^2 work directory")
     args = parser.parse_args(argv)
 
+    if args.install_pc2:
+        installed = install_custom_pc2(
+            dest_dir=args.pc2_dir,
+            on_progress=lambda _p, msg: print(f"[pc2-install] {msg}"),
+        )
+        if args.config and args.config.is_file():
+            with contextlib.suppress(OSError, json.JSONDecodeError):
+                cfg_data = json.loads(args.config.read_text(encoding="utf-8"))
+                if isinstance(cfg_data, dict):
+                    cfg_data["pc2_dir"] = str(installed)
+                    args.config.write_text(
+                        json.dumps(cfg_data, indent=2, ensure_ascii=False) + "\n",
+                        encoding="utf-8",
+                    )
+        print(f"Custom PC^2 ({CUSTOM_PC2_RELEASE_TAG}) ready at: {installed}")
+        return 0
+
     if not args.demo and (not args.testcases or not args.solution):
-        parser.error("Provide --demo, or both --testcases and at least one --solution.")
+        parser.error(
+            "Provide --install-pc2, --demo, or both --testcases and at least one --solution."
+        )
 
     demo_dir: Path | None = None
     try:

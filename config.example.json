@@ -9,7 +9,7 @@
   "solutions_tle_count": 2,
   "solutions_re_count": 2,
   "solution_languages": "",
-  "pc2_dir": "pc2-9.10.0",
+  "pc2_dir": "pc2-9.11build-6262",
   "max_ac_for_verify": 4,
   "max_repair_cycles": 2,
   "bridge_host": "127.0.0.1",

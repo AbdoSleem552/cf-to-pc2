@@ -1,7 +1,7 @@
 """Framework-agnostic Studio controller and background asyncio bridge runtime."""
 
 from ..core.errors import TaskCancelledError
-from ..core.system import open_path_in_os
+from ..core.system import open_path_in_os, open_url_in_browser
 from .controller import (
     MAX_NOTIFICATION_HISTORY,
     NotificationEntry,
@@ -20,4 +20,5 @@ __all__ = [
     "SystemSubtab",
     "TaskCancelledError",
     "open_path_in_os",
+    "open_url_in_browser",
 ]

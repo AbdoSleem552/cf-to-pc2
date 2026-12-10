@@ -2,6 +2,7 @@ config.json
 dumps/
 problems_db/
 pc2_contests/
+pc2-*/
 __pycache__/
 *.py[cod]
 .pytest_cache/

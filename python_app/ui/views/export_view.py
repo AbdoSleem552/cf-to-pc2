@@ -119,7 +119,7 @@ class ExportView:
             ) as self.right_card:
                 heading_text("3B. PC^2 Contest Builder & Export", themes)
 
-                with card(themes, kind="subcard", height=222) as self.meta_box:
+                with card(themes, kind="subcard", height=258) as self.meta_box:
                     with dpg.table(
                         header_row=False,
                         policy=dpg.mvTable_SizingStretchProp,
@@ -178,11 +178,19 @@ class ExportView:
                                 )
                     with dpg.group(horizontal=True):
                         self.include_subs_chk = dpg.add_checkbox(
-                            label="Include AC/WA submissions", default_value=True
+                            label="Include AC/WA", default_value=True
+                        )
+                        self.include_standings_chk = dpg.add_checkbox(
+                            label="Standings (index.php)", default_value=True
                         )
                         self.create_zip_chk = dpg.add_checkbox(
                             label="Build *_cdp.zip", default_value=True
                         )
+                    self.virtual_teams_input = dpg.add_input_text(
+                        default_value="",
+                        hint="Optional virtual_teams.json path (blank = standard virtual_teams.json)",
+                        width=-1,
+                    )
 
                 with dpg.group(horizontal=True):
                     dpg.add_text("Contest Problem Order", color=PALETTE["teal"])
@@ -242,6 +250,11 @@ class ExportView:
                         callback=self._open_export_folder,
                     )
                     dpg.bind_item_theme(open_exp_btn, themes.secondary_btn)
+                    self.open_standings_btn = dpg.add_button(
+                        label="Standings",
+                        callback=self._open_standings_folder,
+                    )
+                    dpg.bind_item_theme(self.open_standings_btn, themes.secondary_btn)
 
                 self.progress_bar = dpg.add_progress_bar(
                     default_value=0.0,
@@ -260,7 +273,7 @@ class ExportView:
         right_w = max(430, round(545 * scale))
         dpg.configure_item(self.right_card, width=right_w)
         dpg.configure_item(self.left_card, width=-(right_w + 10))
-        dpg.configure_item(self.meta_box, height=max(185, round(222 * scale)))
+        dpg.configure_item(self.meta_box, height=max(216, round(258 * scale)))
         dpg.configure_item(self.sel_host, height=-max(98, round(118 * scale)))
         dpg.configure_item(self.progress_bar, height=max(18, round(20 * scale)))
 
@@ -409,6 +422,7 @@ class ExportView:
                 level="warn",
             )
             return
+        vt_raw = str(dpg.get_value(self.virtual_teams_input) or "").strip()
         self.ctrl.start_build_pc2_contest_export(
             self._resolve_export_dir(),
             contest_name=str(dpg.get_value(self.contest_name_input) or ""),
@@ -417,11 +431,20 @@ class ExportView:
             team_count=int(dpg.get_value(self.teams_input) or 20),
             judge_count=int(dpg.get_value(self.judges_input) or 5),
             include_submissions=bool(dpg.get_value(self.include_subs_chk)),
+            include_standings=bool(dpg.get_value(self.include_standings_chk)),
+            virtual_teams=vt_raw or None,
             create_zip=bool(dpg.get_value(self.create_zip_chk)),
         )
 
     def _open_export_folder(self) -> None:
         target = self.ctrl.last_export_root or self._resolve_export_dir()
+        target.mkdir(parents=True, exist_ok=True)
+        open_path_in_os(target)
+
+    def _open_standings_folder(self) -> None:
+        base = self.ctrl.last_export_root or self._resolve_export_dir()
+        html_dir = base / "html"
+        target = html_dir if html_dir.is_dir() else base
         target.mkdir(parents=True, exist_ok=True)
         open_path_in_os(target)
 

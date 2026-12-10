@@ -12,7 +12,11 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from pc2_bridge.cdp import ContestProblemSpec, build_multi_problem_cdp
+from pc2_bridge.cdp import (
+    ContestProblemSpec,
+    build_multi_problem_cdp,
+    validate_virtual_teams_payload,
+)
 from pc2_bridge.runner import verify_pc2_contest_load, wait_for_verdicts
 from python_app.cf import DetectedContest, DetectedProblem
 from python_app.library import (
@@ -363,6 +367,27 @@ def test_build_multi_problem_cdp_non_deferred_and_deferred_bridges(tmp_path: Pat
         names = zf.namelist()
         assert "config/contest.yaml" in names
         assert f"config/{std_short}/data/secret/1.ans" in names
+        assert "data/xsl/onesite.xsl" in names
+        assert "html/index.php" in names
+        assert "html/virtual_teams.json" in names
+
+    # Standings kit files exist on disk with contest settings & standard virtual_teams format
+    assert (export_std / "data" / "xsl" / "onesite.xsl").is_file()
+    index_php_txt = (export_std / "html" / "index.php").read_text(encoding="utf-8")
+    assert "$CONTEST_DURATION_MINUTES = 300;" in index_php_txt
+    assert "$FREEZE_MINUTES        = 240;" in index_php_txt
+    assert "'Regional Warmup'" in index_php_txt
+    vt_data = json.loads(
+        (export_std / "html" / "virtual_teams.json").read_text(encoding="utf-8")
+    )
+    assert len(vt_data["virtual_teams"]) == 2
+    assert vt_data["virtual_teams"][0]["team"] == "tourist (ITMO)"
+    assert vt_data["virtual_teams"][0]["group"] == "Unofficial"
+    assert vt_data["virtual_teams"][0]["solves"]["A"] == {
+        "accepted": True,
+        "time": 4,
+        "wrong": 0,
+    }
 
     # 2. Mixed deferred CDP (+ interactive) + execute built JAR validators directly
     export_mix = tmp_path / "export_mix"
@@ -556,8 +581,14 @@ def test_problem_db_gui_page_save_reorder_and_export(tmp_path: Path) -> None:
 
         cfg_out = tmp_path / "exported_cdp" / "config"
         assert (cfg_out / "contest.yaml").is_file()
+        assert (tmp_path / "exported_cdp" / "html" / "index.php").is_file()
+        assert (tmp_path / "exported_cdp" / "html" / "virtual_teams.json").is_file()
+        assert (tmp_path / "exported_cdp" / "data" / "xsl" / "onesite.xsl").is_file()
         assert (tmp_path / "exported_cdp" / "my900_cdp.zip").is_file()
         assert "Generated 2 problem(s)" in str(dpg.get_value(ev.export_status_txt))
+        assert "Standings: php -S localhost:8000" in str(
+            dpg.get_value(ev.export_status_txt)
+        )
         assert float(dpg.get_value(ev.progress_bar)) == 1.0
         assert dpg.get_item_configuration(ev.progress_bar)["overlay"] == "Complete 100%"
         assert dpg.get_item_configuration(ev.build_btn)["label"] == "Build PC^2 CDP & ZIP"
@@ -607,3 +638,67 @@ def test_problem_db_gui_page_save_reorder_and_export(tmp_path: Path) -> None:
             app.close()
             app = None
         gc.collect()
+
+
+def test_standings_virtual_teams_override_and_preserve(tmp_path: Path) -> None:
+    tc = tmp_path / "tc"
+    tc.mkdir()
+    (tc / "1.in").write_text("1\n", encoding="utf-8")
+    (tc / "1.ans").write_text("1\n", encoding="utf-8")
+    specs = [
+        ContestProblemSpec(letter="A", name="First", short_name="first", testcases_dir=tc),
+        ContestProblemSpec(letter="B", name="Second", short_name="second", testcases_dir=tc),
+    ]
+
+    custom_vt_file = tmp_path / "my_virtual.json"
+    custom_payload = {
+        "virtual_teams": [
+            {
+                "team": "ACPC Legend (Cairo)",
+                "group": "Unofficial",
+                "solves": {
+                    "A": {"accepted": True, "time": 12, "wrong": 1},
+                    "B": {"accepted": False, "time": 0, "wrong": 3},
+                },
+            }
+        ]
+    }
+    custom_vt_file.write_text(json.dumps(custom_payload), encoding="utf-8")
+
+    exp_dir = tmp_path / "exp_custom"
+    res = build_multi_problem_cdp(
+        exp_dir,
+        specs,
+        contest_name="4h Practice",
+        duration="4:00:00",
+        freeze_length="0:45:00",
+        penalty_time=15,
+        virtual_teams=custom_vt_file,
+        create_zip=False,
+    )
+    php_out = Path(res["standings_index_php"]).read_text(encoding="utf-8")
+    assert "$CONTEST_DURATION_MINUTES = 240;" in php_out
+    assert "$FREEZE_MINUTES        = 195;" in php_out
+    assert "$PENALTY_PER_WRONG  = 15;" in php_out
+    written_vt = json.loads(Path(res["virtual_teams_path"]).read_text(encoding="utf-8"))
+    assert written_vt["virtual_teams"][0]["team"] == "ACPC Legend (Cairo)"
+
+    # Re-exporting without virtual_teams override preserves user's edited virtual_teams.json
+    res_again = build_multi_problem_cdp(
+        exp_dir, specs, contest_name="4h Practice", create_zip=False
+    )
+    preserved_vt = json.loads(
+        Path(res_again["virtual_teams_path"]).read_text(encoding="utf-8")
+    )
+    assert preserved_vt["virtual_teams"][0]["team"] == "ACPC Legend (Cairo)"
+
+    # Opting out of standings omits html/ and data/xsl/
+    exp_no_st = tmp_path / "exp_no_standings"
+    res_no = build_multi_problem_cdp(
+        exp_no_st, specs, include_standings=False, create_zip=False
+    )
+    assert res_no["standings_dir"] == ""
+    assert not (exp_no_st / "html").exists()
+
+    with pytest.raises(ValueError, match="missing 'team'"):
+        validate_virtual_teams_payload({"virtual_teams": [{"solves": {}}]})
