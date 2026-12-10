@@ -76,9 +76,32 @@ def extension_to_pc2_language(path: Path) -> str:
 
 
 def _is_valid_pc2_root(candidate: Path) -> bool:
-    return (candidate / "bin" / "pc2server.bat").is_file() and (
-        candidate / "pc2v9.ini"
-    ).is_file()
+    if not (candidate / "pc2v9.ini").is_file():
+        return False
+    bin_dir = candidate / "bin"
+    return (bin_dir / "pc2server.bat").is_file() or (bin_dir / "pc2server").is_file()
+
+
+def resolve_pc2_script(
+    pc2_bin: Path, base_name: str, *, require_exists: bool = False
+) -> Path:
+    """Resolve a PC^2 launcher script across 9.10 (`pc2submit.bat`) and 9.11 (`pc2submit-orig.bat`)."""
+    stem = base_name[:-4] if base_name.lower().endswith(".bat") else base_name
+    candidates = (
+        (f"{stem}.bat", f"{stem}-orig.bat", f"{stem}.cmd")
+        if os.name == "nt"
+        else (stem, f"{stem}-orig", f"{stem}.sh")
+    )
+    for fname in candidates:
+        p = pc2_bin / fname
+        if p.is_file():
+            return p
+    if require_exists:
+        checked = ", ".join(candidates)
+        raise FileNotFoundError(
+            f"PC^2 launcher '{stem}' not found in '{pc2_bin}' (checked: {checked})."
+        )
+    return pc2_bin / candidates[0]
 
 
 def resolve_pc2_dir(
@@ -94,6 +117,8 @@ def resolve_pc2_dir(
         data = json.loads(config_path.read_text(encoding="utf-8"))
         raw = data.get("pc2_dir")
         from_config = bool(raw)
+    if isinstance(raw, str):
+        raw = raw.strip().strip('"').strip("'")
     if not raw:
         for fallback_base in (config_path.parent, PROJECT_ROOT):
             candidate = (fallback_base / DEFAULT_PC2_DIR_NAME).resolve()
@@ -111,6 +136,12 @@ def resolve_pc2_dir(
         pc2_root = cfg_rel if cfg_rel.exists() else raw_path.resolve()
     else:
         pc2_root = raw_path.resolve()
+
+    if not _is_valid_pc2_root(pc2_root) and pc2_root.is_dir():
+        # Handle ZIP extracts that wrap PC^2 inside one nested folder (e.g. pc2-9.11/pc2-9.11build-6262)
+        for child in sorted(pc2_root.iterdir()):
+            if child.is_dir() and _is_valid_pc2_root(child):
+                return child
 
     if not _is_valid_pc2_root(pc2_root):
         raise FileNotFoundError(

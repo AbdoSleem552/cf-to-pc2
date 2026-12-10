@@ -40,6 +40,7 @@ from .models import (
     extension_to_pc2_language,
     install_custom_pc2,
     resolve_pc2_dir,
+    resolve_pc2_script,
     run_cmd,
 )
 from .validator import (
@@ -69,6 +70,7 @@ __all__ = [
     "main",
     "parse_solution_arg",
     "resolve_pc2_dir",
+    "resolve_pc2_script",
     "run_cmd",
     "run_communication_in_pc2",
     "run_custom_checker_in_pc2",
@@ -91,7 +93,7 @@ def _shutdown_pc2_processes(
     try:
         run_cmd(
             [
-                str(pc2_bin / "pc2tools.bat"),
+                str(resolve_pc2_script(pc2_bin, "pc2tools")),
                 "--login",
                 "administrator1",
                 "--password",
@@ -131,7 +133,7 @@ def wait_for_server(
     """Poll pc2submit --list until the PC^2 server accepts logins."""
     start_ts = time.time()
     deadline = start_ts + max_wait_sec
-    submit_bat = str(pc2_bin / "pc2submit.bat")
+    submit_bat = str(resolve_pc2_script(pc2_bin, "pc2submit"))
     last_err = ""
     attempt = 0
     while time.time() < deadline:
@@ -161,7 +163,7 @@ def wait_for_server(
 
 def list_runs(pc2_bin: Path, work_dir: Path) -> dict[int, str]:
     """Return {run_id: raw_line} from pc2submit --listruns."""
-    submit_bat = str(pc2_bin / "pc2submit.bat")
+    submit_bat = str(resolve_pc2_script(pc2_bin, "pc2submit"))
     res = run_cmd(
         [submit_bat, "--login", "team1", "--password", "team1", "--listruns"],
         cwd=work_dir,
@@ -191,7 +193,7 @@ def submit_solution(
 ) -> int:
     """Submit a solution via pc2submit.bat and return the assigned run ID."""
     lang = language or extension_to_pc2_language(solution_path)
-    submit_bat = str(pc2_bin / "pc2submit.bat")
+    submit_bat = str(resolve_pc2_script(pc2_bin, "pc2submit"))
     res = run_cmd(
         [
             submit_bat,
@@ -253,7 +255,7 @@ def wait_for_verdicts(
 
 def extract_report(pc2_bin: Path, work_dir: Path, report_name: str) -> str:
     """Run pc2extract.bat for a report (submission, scoreboard, results, standings.json)."""
-    extract_bat = str(pc2_bin / "pc2extract.bat")
+    extract_bat = str(resolve_pc2_script(pc2_bin, "pc2extract"))
     res = run_cmd(
         [
             extract_bat,
@@ -339,7 +341,7 @@ def run_solutions_in_pc2(
                 )
                 server_proc = subprocess.Popen(
                     [
-                        str(pc2_bin / "pc2server.bat"),
+                        str(resolve_pc2_script(pc2_bin, "pc2server")),
                         "--nogui",
                         "--login",
                         "site1",
@@ -362,7 +364,7 @@ def run_solutions_in_pc2(
 
                 run_cmd(
                     [
-                        str(pc2_bin / "pc2tools.bat"),
+                        str(resolve_pc2_script(pc2_bin, "pc2tools")),
                         "--login",
                         "administrator1",
                         "--password",
@@ -378,7 +380,7 @@ def run_solutions_in_pc2(
                 )
                 aj_proc = subprocess.Popen(
                     [
-                        str(pc2_bin / "pc2aj.bat"),
+                        str(resolve_pc2_script(pc2_bin, "pc2aj")),
                         "--ini",
                         str(ini_path),
                         "--login",
@@ -495,7 +497,7 @@ def verify_pc2_contest_load(
         with (work_dir / "server.log").open("w", encoding="utf-8") as server_log:
             server_proc = subprocess.Popen(
                 [
-                    str(pc2_bin / "pc2server.bat"),
+                    str(resolve_pc2_script(pc2_bin, "pc2server")),
                     "--nogui",
                     "--login",
                     "site1",
@@ -529,7 +531,7 @@ def verify_pc2_contest_load(
             emit_prog(0.78, "Querying loaded problems via pc2submit --list...")
             res = run_cmd(
                 [
-                    str(pc2_bin / "pc2submit.bat"),
+                    str(resolve_pc2_script(pc2_bin, "pc2submit")),
                     "--login",
                     "team1",
                     "--password",

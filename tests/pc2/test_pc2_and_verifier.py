@@ -918,3 +918,44 @@ def test_install_custom_pc2_and_settings_button(
             app.close()
             app = None
         gc.collect()
+
+
+def test_resolve_pc2_script_handles_pc2_911_orig_bat_and_nested_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pc2_bridge import resolve_pc2_dir, resolve_pc2_script
+
+    # Simulate PC^2 v9.11build-6262 nested inside one extracted parent folder,
+    # where Windows bin/ has pc2submit-orig.bat instead of pc2submit.bat.
+    wrapper = tmp_path / "pc2-9.11-wrapper"
+    inner = wrapper / "pc2-9.11build-6262"
+    bin_dir = inner / "bin"
+    bin_dir.mkdir(parents=True)
+    (inner / "pc2v9.ini").write_text("server=localhost:50002\n", encoding="utf-8")
+    (bin_dir / "pc2server.bat").write_text("@echo off\n", encoding="utf-8")
+    (bin_dir / "pc2submit-orig.bat").write_text("@echo off\n", encoding="utf-8")
+    (bin_dir / "pc2submit-orig").write_text("#!/bin/sh\n", encoding="utf-8")
+
+    # Quoted path to wrapper resolves automatically to inner valid PC^2 root
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(json.dumps({"pc2_dir": f'"{wrapper}"'}), encoding="utf-8")
+    monkeypatch.delenv("PC2_DIR", raising=False)
+    resolved_root = resolve_pc2_dir(None, config_path=cfg)
+    assert resolved_root == inner.resolve()
+
+    # Windows resolves pc2submit -> pc2submit-orig.bat
+    monkeypatch.setattr("pc2_bridge.models.os.name", "nt")
+    assert resolve_pc2_script(bin_dir, "pc2submit") == bin_dir / "pc2submit-orig.bat"
+    assert resolve_pc2_script(bin_dir, "pc2server") == bin_dir / "pc2server.bat"
+
+    # If pc2submit.bat also exists (e.g. PC^2 9.10), prefer pc2submit.bat
+    (bin_dir / "pc2submit.bat").write_text("@echo off\n", encoding="utf-8")
+    assert resolve_pc2_script(bin_dir, "pc2submit") == bin_dir / "pc2submit.bat"
+
+    # Unix resolves pc2submit -> pc2submit-orig when pc2submit is absent
+    monkeypatch.setattr("pc2_bridge.models.os.name", "posix")
+    assert resolve_pc2_script(bin_dir, "pc2submit") == bin_dir / "pc2submit-orig"
+
+    with pytest.raises(FileNotFoundError, match="pc2missing"):
+        resolve_pc2_script(bin_dir, "pc2missing", require_exists=True)
+

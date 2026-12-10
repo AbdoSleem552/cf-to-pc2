@@ -14,6 +14,7 @@ from .models import (
     CUSTOM_PC2_RELEASE_TAG,
     DEFAULT_PC2_DIR_NAME,
     install_custom_pc2,
+    resolve_pc2_script,
 )
 from .runner import (
     PC2RunResult,
@@ -44,6 +45,7 @@ __all__ = [
     "extension_to_pc2_language",
     "install_custom_pc2",
     "resolve_pc2_dir",
+    "resolve_pc2_script",
     "run_communication_in_pc2",
     "run_custom_checker_in_pc2",
     "run_custom_validator",
