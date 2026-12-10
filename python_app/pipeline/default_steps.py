@@ -135,7 +135,11 @@ def merge_statement(target_prob: DetectedProblem, parsed: DetectedProblem) -> No
 async def _step_fetch_statement(ctx: ProblemContext) -> str:
     prob = ctx.problem
     if prob.has_statement:
+        if ctx.contest.kind == "local_pdf":
+            return f"Loaded from PDF ({len(prob.samples)} sample(s))"
         return f"Loaded ({len(prob.samples)} sample(s))"
+    if ctx.contest.kind == "local_pdf":
+        raise SkipStep("Local PDF problem (extracted by Extract PDF step)")
 
     resp = await ctx.server.get(f"{ctx.contest.base_path}/problem/{prob.index}")
     wall = is_cloudflare_or_login_wall(resp.body, resp.status)
@@ -252,6 +256,8 @@ def make_dump_solutions_pipeline_step(
     shared_fetcher = fetcher or SolutionFetcher(server)
 
     async def _step_dump_solutions(ctx: ProblemContext) -> str:
+        if ctx.contest.kind == "local_pdf":
+            raise SkipStep("Local PDF contest (add reference solutions in solutions/AC/)")
         def _log(msg: str) -> None:
             ctx.emit_chat("tool", msg, step_label="Dump Solutions")
 

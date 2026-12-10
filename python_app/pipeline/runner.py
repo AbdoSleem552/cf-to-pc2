@@ -95,9 +95,15 @@ class ContestDumper:
         self.extra_steps: list[PipelineStep] = list(extra_steps or [])
 
     def get_pipeline_steps(
-        self, extra_steps: list[PipelineStep] | None = None
+        self,
+        extra_steps: list[PipelineStep] | None = None,
+        *,
+        contest_kind: str = "contest",
     ) -> list[PipelineStep]:
-        return [*DEFAULT_STEPS, *self.extra_steps, *(extra_steps or [])]
+        extra = list(extra_steps or [])
+        if contest_kind == "local_pdf" and extra and extra[0].key == "pdf_extract":
+            return [*self.extra_steps, *extra]
+        return [*DEFAULT_STEPS, *self.extra_steps, *extra]
 
     @staticmethod
     def get_pipeline_edges(steps: list[PipelineStep]) -> list[PipelineEdge]:
@@ -116,7 +122,7 @@ class ContestDumper:
     ) -> dict[str, ProblemFlowState]:
         opts = options or DumpOptions(use_cache=use_cache)
         contest_dir = self.contest_output_dir(contest, output_dir)
-        steps = self.get_pipeline_steps(extra_steps)
+        steps = self.get_pipeline_steps(extra_steps, contest_kind=contest.kind)
         return build_initial_problem_flows(
             contest,
             contest_dir,
@@ -446,7 +452,7 @@ class ContestDumper:
         contest_dir = self.contest_output_dir(contest, output_dir)
         contest_dir.mkdir(parents=True, exist_ok=True)
 
-        steps = self.get_pipeline_steps(extra_steps)
+        steps = self.get_pipeline_steps(extra_steps, contest_kind=contest.kind)
         flows = self.build_initial_flows(
             contest,
             output_dir,

@@ -311,7 +311,7 @@ def main(argv: list[str] | None = None) -> int:
             generate_output_only_suite_with_ai,
         )
 
-        setup_dispatch = {
+        setup_dispatch: dict[str, Any] = {
             "setup-interactive": generate_interactive_suite_with_ai,
             "setup-checker": generate_custom_checker_suite_with_ai,
             "setup-comm": generate_communication_suite_with_ai,

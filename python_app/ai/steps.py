@@ -6,6 +6,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from ..cf import SampleTest
 from ..core.errors import SkipStep
 from ..pipeline.models import PipelineStep, ProblemContext
 from . import generation
@@ -206,7 +207,7 @@ def make_pdf_extract_pipeline_step(
     model: str | None = None,
     prompts_dir: Path | None = None,
 ) -> PipelineStep:
-    """Create a trunk PipelineStep extracting statement & samples when `problem_type == 'pdf_only'`."""
+    """Create a trunk PipelineStep extracting statement, samples & images when `problem_type == 'pdf_only'`."""
 
     async def _step_pdf_extract(ctx: ProblemContext) -> str:
         def _forward_chat(role: str, text: str, append: bool) -> None:
@@ -221,18 +222,106 @@ def make_pdf_extract_pipeline_step(
             prompts_dir=prompts_dir,
             on_chat_event=_forward_chat,
         )
-        for rel in (
+        # Keep in-memory DetectedProblem synchronized so Workbench Statement/Limits refresh immediately
+        stmt_md = str(res.get("statement_markdown") or "").strip()
+        if stmt_md:
+            ctx.problem.statement_text = stmt_md
+        if res.get("problem_name") and not ctx.problem.name:
+            ctx.problem.name = str(res["problem_name"]).strip()
+        if res.get("time_limit") and not ctx.problem.time_limit:
+            ctx.problem.time_limit = str(res["time_limit"]).strip()
+        if res.get("memory_limit") and not ctx.problem.memory_limit:
+            ctx.problem.memory_limit = str(res["memory_limit"]).strip()
+        if res.get("input_output") and not ctx.problem.input_output:
+            ctx.problem.input_output = str(res["input_output"]).strip()
+        samples_raw = res.get("samples") or []
+        if isinstance(samples_raw, list) and samples_raw:
+            ctx.problem.samples = [
+                SampleTest(
+                    index=i,
+                    input_text=str(item.get("input") or ""),
+                    output_text=str(item.get("output") or ""),
+                )
+                for i, item in enumerate(samples_raw, start=1)
+                if isinstance(item, dict)
+            ]
+        saved_images = list(res.get("saved_images") or [])
+        if saved_images:
+            ctx.problem.image_urls = saved_images
+
+        saved_rels = [
+            "problem.json",
             "statement.md",
             "problem_type.json",
+            *(["statement.html"] if res.get("statement_html_saved") else []),
             *(res.get("saved_samples") or []),
-        ):
+            *saved_images,
+        ]
+        for rel in saved_rels:
             if rel not in ctx.flow.saved_files:
                 ctx.flow.saved_files.append(rel)
-        detail = f"Extracted {res.get('problem_type', 'standard')} statement from PDF"
+
+        n_samples = len(res.get("samples") or [])
+        n_imgs = len(saved_images)
+        extra_bits = [f"{n_samples} sample(s)"]
+        if n_imgs:
+            extra_bits.append(f"{n_imgs} image(s)")
+        detail = f"Extracted statement ({', '.join(extra_bits)}) from PDF"
         ctx.emit_chat("step", detail, step_label="Extract PDF (AI)", force_emit=True)
         return detail
 
     return PipelineStep("pdf_extract", "Extract PDF (AI)", _step_pdf_extract)
+
+
+def make_generate_solution_pipeline_step(
+    *,
+    api_key: str | None = None,
+    model: str | None = None,
+    prompts_dir: Path | None = None,
+) -> PipelineStep:
+    """Create a trunk PipelineStep generating a verified AC C++17 solution and filling missing limits."""
+
+    async def _step_generate_solution(ctx: ProblemContext) -> str:
+        def _forward_chat(role: str, text: str, append: bool) -> None:
+            ctx.emit_chat(
+                role, text, step_label="Generate Solution (AI)", append_to_last=append
+            )
+
+        res = await generation.generate_reference_solution_with_ai(
+            ctx.problem_dir,
+            api_key=api_key,
+            model=model,
+            prompts_dir=prompts_dir,
+            on_chat_event=_forward_chat,
+        )
+        if res.get("time_limit") and not ctx.problem.time_limit:
+            ctx.problem.time_limit = str(res["time_limit"])
+        if res.get("memory_limit") and not ctx.problem.memory_limit:
+            ctx.problem.memory_limit = str(res["memory_limit"])
+        if res.get("input_output") and not ctx.problem.input_output:
+            ctx.problem.input_output = str(res["input_output"])
+
+        for rel in res.get("saved_files") or []:
+            if rel not in ctx.flow.saved_files:
+                ctx.flow.saved_files.append(rel)
+
+        tl = str(res.get("time_limit") or "")
+        ml = str(res.get("memory_limit") or "")
+        v_cnt = int(res.get("verified_samples") or 0)
+        parts = ["ai_solution.cpp"]
+        if v_cnt > 0:
+            parts.append(f"{v_cnt} sample(s) OK")
+        elif res.get("compiled"):
+            parts.append("compiled OK")
+        if tl or ml:
+            parts.append(f"{tl} / {ml}".strip(" /"))
+        detail = " · ".join(parts)
+        ctx.emit_chat("step", detail, step_label="Generate Solution (AI)", force_emit=True)
+        return detail
+
+    return PipelineStep(
+        "generate_solution", "Generate Solution (AI)", _step_generate_solution
+    )
 
 
 def make_checker_setup_pipeline_step(
@@ -343,6 +432,7 @@ __all__ = [
     "make_checker_setup_pipeline_step",
     "make_comm_setup_pipeline_step",
     "make_detect_type_pipeline_step",
+    "make_generate_solution_pipeline_step",
     "make_generate_tests_pipeline_step",
     "make_interactive_setup_pipeline_step",
     "make_output_only_setup_pipeline_step",
