@@ -271,6 +271,7 @@ def _parse_time_limit_ms(raw: str, default_ms: int = 2000) -> int:
     val = float(m.group(1))
     unit = (m.group(2) or "s").lower()
     ms = round(val) if unit.startswith("ms") else round(val * 1000)
+    ms = round(ms / 50) * 50
     return max(250, min(15000, ms))
 
 
@@ -741,6 +742,7 @@ def build_polygon_steps(
             "type": "source",
             "name": name,
             "file": full.read_text(encoding="utf-8", errors="replace"),
+            "checkExisting": False,
         }
         if src.get("sourceType"):
             params["sourceType"] = str(src["sourceType"])
@@ -799,10 +801,10 @@ def build_polygon_steps(
         for idx, tf in enumerate(test_files, start=1):
             t_params: dict[str, Any] = {
                 "testset": testset,
+                "testIndex": idx,
                 "testInput": tf.read_text(encoding="utf-8", errors="replace"),
+                "checkExisting": False,
             }
-            if idx <= existing_tests:
-                t_params["testIndex"] = idx
             desc_file = tf.with_suffix(".desc")
             if desc_file.is_file():
                 t_params["testDescription"] = desc_file.read_text(
@@ -815,7 +817,8 @@ def build_polygon_steps(
                     "problem.saveTest",
                     t_params,
                     f"Upload test {idx}/{len(test_files)}"
-                    + (" [sample]" if idx <= sample_count else ""),
+                    + (" [sample]" if idx <= sample_count else "")
+                    + (" (overwrite)" if idx <= existing_tests else ""),
                 )
             )
 
@@ -826,6 +829,7 @@ def build_polygon_steps(
         sol_params: dict[str, Any] = {
             "name": name,
             "file": full.read_text(encoding="utf-8", errors="replace"),
+            "checkExisting": False,
         }
         if sol.get("sourceType"):
             sol_params["sourceType"] = str(sol["sourceType"])

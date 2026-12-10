@@ -185,6 +185,8 @@ def test_push_polygon_folder_verifies_signatures_against_mock_http_server(
 
             if params.get("apiKey") != api_key or got_sig != expected_sig:
                 resp: dict[str, Any] = {"status": "FAILED", "comment": "wrong apiSig"}
+            elif method == "problem.saveTest" and not str(params.get("testIndex") or "").strip():
+                resp = {"status": "FAILED", "comment": "testIndex: Field should not be empty"}
             else:
                 received.append((method, params))
                 if method == "problem.create":
